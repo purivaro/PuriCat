@@ -742,6 +742,22 @@ For the SQL console it covers MySQL only, with the text set programmatically. No
 - The unit tests of the agent chat use a shell script written to a fresh directory under the system temporary directory as the CLI, and remove it. Only the ignored `real_claude_cli_answers` starts the real Claude Code CLI: it sends one prompt ("Reply with exactly the word: pong") with the `haiku` alias on the account that CLI is signed in to, in a temporary working directory it removes. It sends no schema and touches no database.
 - Never point `PURICAT_TEST_*` at a server that holds real data. The tests need broad privileges and the guarantees above are only as good as the code.
 
+## Results — 2026-12-10 (SSH tunnels)
+
+macOS, OpenSSH 10.3 (client and the system's `sshd`, run as the user on 127.0.0.1), local MySQL 9.3.0 and PostgreSQL 16.13. Design: [ADR 0031](docs/adr/0031-ssh-tunnels-through-system-ssh.md). On commit 24b5342.
+
+| Check | Result |
+|---|---|
+| `live_ssh`: `databases_are_reached_through_an_ssh_tunnel`, MySQL and PostgreSQL | Pass (both engines; no skip message). Every row of the `live_ssh` table above: the unknown server refused as `host_key`, its fingerprint read and trusted, a token used twice refused; the stranger key, a `.invalid` host and port 1 behind the server refused with their own messages; query, cancel, backup and restore through tunnels sshd's log shows; the tunnel gone after the session closes and after `close_all`; the server restarted with a new host key refused as `database`; `~/.ssh/known_hosts` unchanged. No test `sshd` left running afterwards |
+| The changed-key test catches the old order | With the check for a changed key moved back after the one for an unknown key, `live_ssh` fails at the changed-key step (run once, then restored) |
+| Unit tests | `ssh::tests` (3): what ssh said becomes which error (ssh 10.3's full output for a changed key, a revoked key, a DNS mismatch, an unknown key, an empty last line); the options a profile gives, the forced ones first (`BatchMode`, `StrictHostKeyChecking`, `UpdateHostKeys`, `ControlMaster`, `ControlPath`); a server behind `ProxyJump`, `ProxyCommand` or `HostKeyAlias` in `ssh -G` output not scanned, and the Terminal command given instead. `connection.test.ts`: the place of a profile through a tunnel |
+| Shared connections (by hand) | With `ControlMaster auto` and a `ControlPath` in a config and without the two options, the forward stayed open after its `ssh` was ended; with them, it closed |
+| The jump hop (by hand, no server) | `ssh -v` with a `ProxyJump` in a config starts the hop as `ssh -W '[host]:port' <jump host>`: none of the `-o` options reaches it (see [SECURITY.md](SECURITY.md), "SSH tunnels") |
+| End-to-end stages `ssh-unknown-server`, `ssh-check-key`, `ssh-browse` | **Not run yet.** Written, and the runner starts its own `sshd`; the run waits for the Mac to be awake, unlocked and idle, and the screen was locked. The SSH form, the fingerprint panel and the dialog from the side bar have not been seen in a window |
+| `pnpm check` | Pass (Vitest 137, core unit 168) |
+
+Not verified: anything through the window; a remote SSH server, a `~/.ssh/config` alias, the agent, a key with a passphrase, a jump host, a scheduled backup through a tunnel, TLS inside the tunnel, Windows.
+
 ## Results — 2026-11-21 (explain and parameters)
 
 macOS, local MySQL 9.3.0 and PostgreSQL 16.13. Design: [ADR 0029](docs/adr/0029-explain-and-query-parameters.md).
