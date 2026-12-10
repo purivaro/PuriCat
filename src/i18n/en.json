@@ -428,7 +428,7 @@
       "noTab": "No context",
       "closed": "Not connected",
       "noDatabase": "No database selected",
-      "engine": "Not for SQL Server yet"
+      "engine": "No context yet"
     },
     "contextMissingBody": {
       "noTab": "Open a table or a query tab to give the AI the schema of that database. Without one, it answers from general knowledge only.",
