@@ -49,6 +49,23 @@ pub enum TlsMode {
     VerifyFull,
 }
 
+/// Reach the database through an SSH tunnel: the system's `ssh` forwards a local port to the
+/// database's host and port as the SSH server sees them. `ssh` reads the user's own settings
+/// (`~/.ssh/config` aliases, keys, agent, jump hosts); only keys are used, never a password.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SshTunnel {
+    /// A host name, an address, or a `Host` alias of `~/.ssh/config`.
+    pub host: String,
+    #[serde(default)]
+    pub port: Option<u16>,
+    #[serde(default)]
+    pub user: Option<String>,
+    /// A private key file; without one, ssh's own settings choose the key.
+    #[serde(default)]
+    pub identity_file: Option<String>,
+}
+
 /// A saved connection. Secrets are *not* part of the profile; they live in the OS
 /// credential store keyed by the profile id (see `secrets`).
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -78,6 +95,10 @@ pub struct ConnectionProfile {
     /// Extra CA bundle (PEM) used with `verify-ca` / `verify-full`.
     #[serde(default)]
     pub tls_ca_path: Option<String>,
+    /// Connect through an SSH tunnel. The host and port above are then as the SSH server
+    /// sees them (often `127.0.0.1`).
+    #[serde(default)]
+    pub ssh: Option<SshTunnel>,
     /// Ask the server to reject writes for every session PuriCat opens.
     #[serde(default)]
     pub read_only: bool,
@@ -145,6 +166,7 @@ impl ConnectionProfile {
             self.database = None;
             self.tls = TlsMode::Disable;
             self.tls_ca_path = None;
+            self.ssh = None;
             return Ok(self);
         }
         self.file = None;
@@ -157,7 +179,66 @@ impl ConnectionProfile {
         if self.username.is_empty() {
             return Err(Error::Invalid("Username is required".into()));
         }
+        self.ssh = match self.ssh.take() {
+            Some(ssh) => ssh.normalized()?,
+            None => None,
+        };
+        // The certificate names the database server; through a tunnel PuriCat reaches it at
+        // 127.0.0.1, so a check of the name would always fail.
+        if self.ssh.is_some() && self.tls == TlsMode::VerifyFull {
+            return Err(Error::Invalid(
+                "Checking the server's name in its certificate cannot work through an SSH tunnel: \
+                 choose “Verify the certificate” or “Require” instead"
+                    .into(),
+            ));
+        }
         Ok(self)
+    }
+}
+
+impl SshTunnel {
+    /// Trimmed and checked; `None` when no SSH host is given. A value that `ssh` would read
+    /// as an option (starting with `-`) or that holds spaces is refused.
+    pub fn normalized(mut self) -> Result<Option<Self>> {
+        self.host = self.host.trim().to_string();
+        self.user = clean_opt(self.user);
+        self.identity_file = clean_opt(self.identity_file);
+        if self.host.is_empty() {
+            return Ok(None);
+        }
+        let word = |what: &str, v: &str| -> Result<()> {
+            if v.starts_with('-') || v.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(Error::Invalid(format!(
+                    "The SSH {what} cannot start with “-” or hold spaces"
+                )));
+            }
+            Ok(())
+        };
+        word("host", &self.host)?;
+        if let Some(user) = &self.user {
+            word("user", user)?;
+            if user.contains('@') {
+                return Err(Error::Invalid("The SSH user is a name, without “@”".into()));
+            }
+        }
+        if let Some(key) = &self.identity_file {
+            if key.starts_with('-') || key.chars().any(char::is_control) {
+                return Err(Error::Invalid(
+                    "The SSH key file is not a usable path".into(),
+                ));
+            }
+            if !(key.starts_with('/') || key.starts_with("~/")) {
+                return Err(Error::Invalid(
+                    "Give the SSH key file's full path (starting with / or ~/)".into(),
+                ));
+            }
+        }
+        if self.port == Some(0) {
+            return Err(Error::Invalid(
+                "The SSH port must be between 1 and 65535".into(),
+            ));
+        }
+        Ok(Some(self))
     }
 }
 
@@ -242,5 +323,51 @@ mod tests {
         assert_eq!(json["readOnly"], false);
         let tls: TlsMode = serde_json::from_str("\"verify-full\"").unwrap();
         assert_eq!(tls, TlsMode::VerifyFull);
+    }
+
+    #[test]
+    fn an_ssh_tunnel_is_checked_and_never_reads_as_an_option() {
+        let with = |ssh: serde_json::Value| {
+            let mut p = sample();
+            p.ssh = Some(serde_json::from_value(ssh).unwrap());
+            p.normalized()
+        };
+        let ok = with(serde_json::json!({ "host": " bastion ", "user": " me ", "identityFile": " ~/.ssh/id_ed25519 " })).unwrap();
+        let ssh = ok.ssh.unwrap();
+        assert_eq!(
+            (
+                ssh.host.as_str(),
+                ssh.user.as_deref(),
+                ssh.identity_file.as_deref()
+            ),
+            ("bastion", Some("me"), Some("~/.ssh/id_ed25519"))
+        );
+        // No host: no tunnel.
+        assert_eq!(with(serde_json::json!({ "host": "  " })).unwrap().ssh, None);
+        for bad in [
+            serde_json::json!({ "host": "-oProxyCommand=touch /tmp/x" }),
+            serde_json::json!({ "host": "two words" }),
+            serde_json::json!({ "host": "h", "user": "-l" }),
+            serde_json::json!({ "host": "h", "user": "me@h" }),
+            serde_json::json!({ "host": "h", "identityFile": "id_rsa" }),
+            serde_json::json!({ "host": "h", "identityFile": "-F/x" }),
+            serde_json::json!({ "host": "h", "port": 0 }),
+        ] {
+            assert!(with(bad.clone()).is_err(), "{bad}");
+        }
+        // Checking the certificate's name cannot work through a tunnel.
+        let mut p = sample();
+        p.tls = TlsMode::VerifyFull;
+        p.ssh = Some(SshTunnel {
+            host: "bastion".into(),
+            ..Default::default()
+        });
+        assert!(p.normalized().is_err());
+        // A file has no tunnel.
+        let lite: ConnectionProfile = serde_json::from_value(serde_json::json!({
+            "name": "f", "engine": "sqlite", "file": "/tmp/x.db", "ssh": { "host": "bastion" }
+        }))
+        .unwrap();
+        assert_eq!(lite.normalized().unwrap().ssh, None);
     }
 }

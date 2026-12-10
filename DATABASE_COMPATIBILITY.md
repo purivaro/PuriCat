@@ -24,7 +24,7 @@ SQLite has its own section, "SQLite — a database file", further down: what app
 | TLS `prefer` (default) | Implemented & verified (local; session encrypted) | Implemented & verified (local; session not encrypted) | Planned (Phase 2b) |
 | TLS `disable` / `require` / `verify-ca` / `verify-full`, custom CA | Implemented, not yet verified | Implemented, not yet verified | Planned (Phase 2b) |
 | Server-enforced read-only session | Implemented & verified | Implemented & verified | Planned (Phase 2b) |
-| SSH tunnel | Planned (Phase 2b) | Planned (Phase 2b) | Planned (Phase 2b) |
+| SSH tunnel (the system's `ssh`, [ADR 0031](docs/adr/0031-ssh-tunnels-through-system-ssh.md)) | Implemented & verified (the system's `sshd` on 127.0.0.1: connect, query, cancel, backup, restore) | Implemented & verified (the same) | Planned (Phase 2b) |
 | Several open connections at once, mixed engines | Implemented & verified | Implemented & verified | — |
 | List databases | Implemented & verified | Implemented & verified | Planned (Phase 2b) |
 | List schemas | Not applicable (no schemas inside a database) | Implemented & verified | Planned (Phase 2b) |

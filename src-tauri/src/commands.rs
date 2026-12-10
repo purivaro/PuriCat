@@ -973,6 +973,25 @@ pub async fn copy_rows(
     result
 }
 
+/// SSH tunnel: read the SSH server's host keys and their fingerprints, for the user to check
+/// before trusting them. Nothing is trusted yet.
+#[tauri::command]
+pub async fn scan_ssh_host_key(
+    ssh: puricat_core::model::SshTunnel,
+) -> Result<puricat_core::ssh::HostKey> {
+    let ssh = ssh
+        .normalized()?
+        .ok_or_else(|| Error::Invalid("Give the SSH host".into()))?;
+    puricat_core::ssh::scan_host_key(&ssh).await
+}
+
+/// SSH tunnel: trust the host keys a scan showed (by its token), in PuriCat's own known-hosts
+/// file. `~/.ssh/known_hosts` is left as it is.
+#[tauri::command]
+pub fn trust_ssh_host_key(token: String) -> Result<()> {
+    puricat_core::ssh::trust_host_key(&token)
+}
+
 /// Structure compare: database (or PostgreSQL schema) A against B, of the same engine. Reads only.
 #[tauri::command]
 pub async fn compare_structure(

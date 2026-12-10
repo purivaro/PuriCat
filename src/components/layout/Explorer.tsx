@@ -39,6 +39,7 @@ import { type KeyboardEvent, type ReactNode, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
+import { HostKeyButton } from "../../features/connections/HostKeyCheck";
 import { clipboard } from "../../lib/clipboard";
 import { cn } from "../../lib/cn";
 import { fullPlace } from "../../lib/connection";
@@ -698,9 +699,13 @@ function ConnectionNode({ connection, query }: { connection: ConnectionView; que
       {open && session.status === "error" && (
         <Note depth={0} tone="danger">
           {session.message}{" "}
-          <button type="button" className="font-medium underline underline-offset-2" onClick={() => void openNode()}>
-            {t("common.retry")}
-          </button>
+          {session.kind === "host_key" && connection.ssh ? (
+            <HostKeyButton look="link" ssh={connection.ssh} name={connection.name} onTrusted={() => void openNode()} />
+          ) : (
+            <button type="button" className="font-medium underline underline-offset-2" onClick={() => void openNode()}>
+              {t("common.retry")}
+            </button>
+          )}
         </Note>
       )}
       {open && connected && <Databases connection={connection} query={query} />}

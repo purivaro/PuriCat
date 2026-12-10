@@ -59,6 +59,13 @@ fi
 
 cleanup() {
   if [ -n "${UPDATE_SERVER_PID:-}" ]; then kill "$UPDATE_SERVER_PID" 2>/dev/null || true; wait "$UPDATE_SERVER_PID" 2>/dev/null || true; fi
+  if [ -n "${SSHD_PID:-}" ]; then
+    # The app's tunnels to it, its connections, then the server itself.
+    pkill -f -- "-p $SSH_PORT " 2>/dev/null || true
+    pkill -P "$SSHD_PID" 2>/dev/null || true
+    kill "$SSHD_PID" 2>/dev/null || true
+    wait "$SSHD_PID" 2>/dev/null || true
+  fi
   rm -rf "$WORK"
   drop_made
   if [ "${KEEP_DB:-0}" != 1 ]; then
@@ -73,6 +80,37 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
+
+# An SSH server of the test's own, for the "ssh" stage: 127.0.0.1 on a free port, its own host
+# key and one authorized key. It runs as this user, so it lets in only this user, with that key.
+# Without an sshd on this computer the stage is skipped (its placeholders stay as they are).
+if [ -x /usr/sbin/sshd ]; then
+  mkdir "$WORK/sshd"
+  ssh-keygen -q -t ed25519 -N "" -C puricat-e2e -f "$WORK/sshd/host"
+  ssh-keygen -q -t ed25519 -N "" -C puricat-e2e -f "$WORK/sshd/client"
+  cp "$WORK/sshd/client.pub" "$WORK/sshd/authorized_keys"
+  SSH_PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+  cat >"$WORK/sshd/config" <<CFG
+Port $SSH_PORT
+ListenAddress 127.0.0.1
+HostKey $WORK/sshd/host
+AuthorizedKeysFile $WORK/sshd/authorized_keys
+PidFile none
+UsePAM no
+StrictModes no
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PubkeyAuthentication yes
+AllowTcpForwarding yes
+CFG
+  /usr/sbin/sshd -D -e -f "$WORK/sshd/config" 2>"$WORK/sshd/log" &
+  SSHD_PID=$!
+  for _ in $(seq 1 50); do grep -q "Server listening" "$WORK/sshd/log" && break; sleep 0.1; done
+  grep -q "Server listening" "$WORK/sshd/log" || { echo "✗ the test's sshd did not start:"; cat "$WORK/sshd/log"; exit 1; }
+  # "ED25519 SHA256:…", as the app shows it.
+  SSH_FINGERPRINT=$(ssh-keygen -lf "$WORK/sshd/host.pub" | awk '{ gsub(/[()]/, "", $NF); print $NF " " $2 }')
+  sed -i '' -e "s|__SSH_PORT__|$SSH_PORT|g" -e "s|__SSH_KEY__|$WORK/sshd/client|g" -e "s|__SSH_FINGERPRINT__|$SSH_FINGERPRINT|g" "$WORK/smoke.js"
+fi
 
 if [ -z "${APP:-}" ] && lsof -ti tcp:1420 >/dev/null 2>&1; then
   echo "✗ port 1420 is already in use; stop the other dev server first" >&2

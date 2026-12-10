@@ -52,6 +52,7 @@ import type {
   StatementOutcome,
 } from "../../lib/types";
 import { nodeKey, sessionOf, useConnections } from "../../stores/connections";
+import { HostKeyButton } from "../connections/HostKeyCheck";
 import { useSettings } from "../../stores/settings";
 import { type SqlTab, sqlEditors, sqlSeed, sqlTextKey, useWorkspace } from "../../stores/workspace";
 import { DataGrid, type Selection } from "../table/DataGrid";
@@ -811,14 +812,18 @@ export default function SqlTabView({ tab, active }: { tab: SqlTab; active: boole
             title={session.status === "error" ? t("explorer.failed") : t("sql.notConnected")}
             body={session.status === "error" ? session.message : t("sql.notConnectedBody", { name: connection.name })}
             action={
-              <Button
-                variant="primary"
-                loading={session.status === "connecting"}
-                icon={<Plug className="size-3.5" />}
-                onClick={() => void useConnections.getState().connect(connection.id)}
-              >
-                {t("explorer.connect")}
-              </Button>
+              session.status === "error" && session.kind === "host_key" && connection.ssh ? (
+                <HostKeyButton ssh={connection.ssh} name={connection.name} onTrusted={() => void useConnections.getState().connect(connection.id)} />
+              ) : (
+                <Button
+                  variant="primary"
+                  loading={session.status === "connecting"}
+                  icon={<Plug className="size-3.5" />}
+                  onClick={() => void useConnections.getState().connect(connection.id)}
+                >
+                  {t("explorer.connect")}
+                </Button>
+              )
             }
           />
         ) : (

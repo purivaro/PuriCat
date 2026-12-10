@@ -297,6 +297,9 @@ pub async fn run(
     }
     let client = client_for(tool, kind)?;
     let started = Instant::now();
+    // Through an SSH tunnel the client tools dial its local end, open for the whole restore.
+    let (reached, _tunnel) = crate::ssh::reach(profile).await?;
+    let profile = &reached;
 
     // ---- the file, before anything is loaded from it ----
     if kind == Kind::Archive {

@@ -22,6 +22,8 @@ pub fn run() {
                 .map(Into::into)
                 .unwrap_or(dir);
             std::fs::create_dir_all(&dir)?;
+            // Host keys the user trusts for SSH tunnels, read along with ~/.ssh/known_hosts.
+            puricat_core::ssh::use_known_hosts(dir.join("known_hosts"));
             let state = tauri::async_runtime::block_on(state::AppState::open(&dir))?;
             app.manage(state);
             // The app may have moved since a schedule was saved: point the background runner
@@ -38,6 +40,8 @@ pub fn run() {
             commands::duplicate_connection,
             commands::delete_connection,
             commands::test_connection,
+            commands::scan_ssh_host_key,
+            commands::trust_ssh_host_key,
             commands::open_connection,
             commands::close_connection,
             commands::list_databases,
@@ -153,8 +157,15 @@ pub fn run() {
     let builder = e2e::install(builder);
 
     builder
-        .run(tauri::generate_context!())
-        .expect("error while running PuriCat");
+        .build(tauri::generate_context!())
+        .expect("error while building PuriCat")
+        .run(|_app, event| {
+            // The app ends without dropping its sessions: their SSH tunnels are ended here,
+            // or the `ssh` processes would go on holding the ports open.
+            if let tauri::RunEvent::Exit = event {
+                puricat_core::ssh::close_all();
+            }
+        });
 }
 
 /// End-to-end test hook, debug builds only. WKWebView has no WebDriver, so the E2E suite

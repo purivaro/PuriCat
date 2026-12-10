@@ -2528,6 +2528,59 @@
       summary: document.querySelector(`${panelSel} [data-sql-summary]`)?.textContent.trim(),
     });
 
+    // ---- SSH tunnel: a server not seen before, its key checked, the database through it --
+    // The runner starts an sshd of its own; without one this computer has no SSH server to
+    // test against, and the placeholders stay as they are.
+    const sshPort = "__SSH_PORT__";
+    if (!sshPort.startsWith("__")) {
+      const flatText = (el) => el.textContent.replace(/\s+/g, " ").trim();
+      await click(document.querySelector('button[aria-label="New connection"]'), "new connection");
+      await waitFor(dialog, "connection dialog");
+      await type(field("Name"), "Shop through SSH");
+      await type(field("Host"), "127.0.0.1");
+      await type(field("Username"), "__MYSQL_USER__");
+      await click(document.querySelector('[role="dialog"] [data-ssh] [role="switch"]'), "connect through SSH");
+      await type(await waitFor(() => document.querySelector("[data-ssh-host]"), "the SSH fields"), "127.0.0.1");
+      await type(document.querySelector("[data-ssh-port]"), sshPort);
+      await type(document.querySelector("[data-ssh-key]"), "__SSH_KEY__");
+      // The host is now as the SSH server sees it, and the certificate's name cannot be
+      // checked through a tunnel: that mode is not offered.
+      const hostLabel = flatText(maybeField("Database host").closest("label").querySelector("span"));
+      const verifyFullOffered = !field("TLS / SSL").querySelector('option[value="verify-full"]').disabled;
+      if (verifyFullOffered) throw new Error("“Verify full” is offered through an SSH tunnel");
+      await click(exact('[role="dialog"] button', "Test connection"), "test through SSH");
+      // Its key is unknown: shown to check, not trusted by itself and not only an error.
+      const fingerprintsIn = (root) => [...root.querySelectorAll("[data-fingerprint]")].map((e) => e.textContent.trim());
+      await waitFor(() => document.querySelector('[role="dialog"] [data-host-key] [data-fingerprint]'), "the unknown server's key", 20000);
+      const unknownKey = flatText(document.querySelector('[role="dialog"] [data-host-key]'));
+      const shownFingerprints = fingerprintsIn(dialog());
+      if (JSON.stringify(shownFingerprints) !== JSON.stringify(["__SSH_FINGERPRINT__"])) throw new Error(`the dialog shows ${shownFingerprints}, not the server's own key`);
+      if (document.querySelector('[role="dialog"] [data-test-result]')) throw new Error("the unknown key was reported as a failure too");
+      await stage("ssh-unknown-server", { hostLabel, unknownKey });
+      // Saved without trusting it: connecting from the side bar asks the same, in a dialog.
+      await save();
+      const sshRow = await waitFor(() => treeRow("Shop through SSH"), "the SSH connection in the tree");
+      const place = sshRow.getAttribute("title") ?? sshRow.querySelector("[title]")?.getAttribute("title");
+      await click(sshRow, "connect through SSH");
+      const checkLink = await waitFor(() => exact("button", "Check the server's key"), "the side bar's offer to check the key", 20000);
+      const refusedInTree = flatText(checkLink.parentElement);
+      await click(checkLink, "check the server's key");
+      await waitFor(() => dialog()?.querySelector("[data-fingerprint]"), "the key in its own dialog", 20000);
+      const treeFingerprints = fingerprintsIn(dialog());
+      if (JSON.stringify(treeFingerprints) !== JSON.stringify(shownFingerprints)) throw new Error(`the side bar's check shows ${treeFingerprints}`);
+      await stage("ssh-check-key", { refusedInTree, place, dialogTitle: flatText(dialog().querySelector("h2")) });
+      await click(exact('[role="dialog"] button', "Trust and connect"), "trust and connect");
+      await waitFor(() => !dialog(), "the key dialog to close");
+      // Trusted: the server's databases, through the tunnel.
+      const sshGroup = () => treeRow("Shop through SSH")?.closest('[role="group"]');
+      const sshDb = await waitFor(() => [...(sshGroup()?.querySelectorAll("[data-tree-row]") ?? [])].find((r) => rowLabel(r) === "puricat_e2e"), "databases through the tunnel", 20000);
+      await click(sshDb, "the database through SSH");
+      const sshOrders = await waitFor(() => [...sshGroup().querySelectorAll("[data-tree-row]")].find((r) => rowLabel(r) === "orders"), "tables through the tunnel");
+      await click(sshOrders, "orders through SSH");
+      await waitFor(() => activePanel()?.textContent.includes("Shop through SSH") && gridCells().includes("SO-10001"), "rows through the tunnel", 20000);
+      await stage("ssh-browse", { firstRow: gridCells(), footer: footer() });
+    }
+
     // ---- duplicate + delete through context menus -----------------------------------
     await rightClick(treeRow("Demo MySQL"));
     await click(await waitFor(() => menuItem("Duplicate"), "context menu"), "duplicate");
@@ -2625,6 +2678,8 @@
     if (problems.length > 0) throw new Error(`the page reported ${problems.length} problem(s); see "problems" in the report`);
     await report("done");
   } catch (e) {
-    await report("FAILED", { error: `${e?.message ?? e}\n${e?.stack ?? ""}`, where: document.querySelector('[role="dialog"]')?.textContent.slice(0, 300) });
+    // What the dialog and the side bar said when it failed: a wait that timed out says only what it waited for.
+    const text = (sel) => document.querySelector(sel)?.innerText.replace(/\s+/g, " ").trim().slice(0, 600);
+    await report("FAILED", { error: `${e?.message ?? e}\n${e?.stack ?? ""}`, where: text('[role="dialog"]'), tree: text('[role="tree"]') });
   }
 })();

@@ -42,7 +42,7 @@ Done:
 |---|---|
 | SQLite follow-ups | Done: a SQLite file as a connection ([ADR 0018](docs/adr/0018-sqlite-files.md)). Open: try files made by other programs (iOS and Android apps, Django, browsers) and by older SQLite versions; a WAL-mode file opened read-only in a folder that cannot be written; an encrypted (SQLCipher) file, at least to confirm the refusal; tables without a primary key edited by row id, with its caveats shown; creating a new database file; opening a file by dropping it on the window; recent files; the JSONB binary format; listing attached databases; the AI chat on a SQLite connection through the UI |
 | SQL Server adapter | Evaluate `tiberius` first ([ADR 0003](docs/adr/0003-database-drivers.md)); needs a disposable test instance (blocker below) |
-| SSH tunnels | `russh`, host-key verification, key / passphrase / agent ([ADR 0009](docs/adr/0009-ssh-tunnels.md)); needs a disposable `sshd` |
+| SSH tunnels, next | Done: tunnels through the system's `ssh` ([ADR 0031](docs/adr/0031-ssh-tunnels-through-system-ssh.md)), tested against the system's `sshd` run on 127.0.0.1, by hand against a Windows SSH server and with a scheduled backup started by launchd. Open: a database behind a remote SSH server; Windows' OpenSSH client; trusting a server behind a jump host from PuriCat (today: once in Terminal); an SSH password or key passphrase asked by PuriCat, if wanted |
 | TLS verification test | Run `require`, `verify-ca`, `verify-full` against a TLS-enforcing server, including the failure cases; decide a stricter default for Production connections |
 | Procedures, functions, indexes in the explorer | Per engine |
 | Query cancellation outside query tabs | A statement in a query tab can be stopped (Phase 4, done). Browse, catalogue and Smart Paste lookup queries cannot; the console's canceller (`KILL QUERY`, `pg_cancel_backend`) shows the way |
@@ -105,7 +105,7 @@ The model now has tools, off by default ([ADR 0017](docs/adr/0017-ai-database-to
 
 After that, the next step for the AI is per-column redaction — rows can now leave the machine, cut for length only — and a policy per connection for what the AI may do.
 
-Files open in Smart Paste (CSV and workbooks, read by `table_file` with `csv` and `calamine`); a file of more than 10,000 rows is imported in batches with a report of the lines not written (2026-11-20, [ADR 0027](docs/adr/0027-large-imports-in-batches.md)). Object editing with DDL preview is the larger remaining Phase 4 item; its first slice, the forms for a database (create, edit, rename, drop), is done (2026-11-19), and the forms for tables, indexes and views can follow on the same rule ([ADR 0019](docs/adr/0019-schema-changes-through-forms.md)). The largest Phase 2b items (SQL Server, SSH tunnels, TLS verification) still wait on test infrastructure that is not available (see the blockers below). Phase 2b items that need none of it — cancelling browse queries with the console's canceller, keyset pagination — can be taken alongside.
+Files open in Smart Paste (CSV and workbooks, read by `table_file` with `csv` and `calamine`); a file of more than 10,000 rows is imported in batches with a report of the lines not written (2026-11-20, [ADR 0027](docs/adr/0027-large-imports-in-batches.md)). Object editing with DDL preview is the larger remaining Phase 4 item; its first slice, the forms for a database (create, edit, rename, drop), is done (2026-11-19), and the forms for tables, indexes and views can follow on the same rule ([ADR 0019](docs/adr/0019-schema-changes-through-forms.md)). The largest Phase 2b items still open (SQL Server, TLS verification) still wait on test infrastructure that is not available (see the blockers below). Phase 2b items that need none of it — cancelling browse queries with the console's canceller, keyset pagination — can be taken alongside.
 
 ## Phase 4 — SQL and schema: partial
 
@@ -246,4 +246,4 @@ Remaining:
 | A way to run a disposable SQL Server (Docker or a test server) | Phase 2b | No adapter work can be verified without one |
 | Hosting for the update channel | Phase 7 | The signed-update design depends on where artifacts and manifests are served |
 
-Not a product decision, but also needed: a TLS-enforcing MySQL and PostgreSQL test server and a disposable SSH server for Phase 2b verification, and a first CI run.
+Not a product decision, but also needed: a TLS-enforcing MySQL and PostgreSQL test server for Phase 2b verification (SSH is tested against the system's own `sshd`, started by the tests), and a first CI run.

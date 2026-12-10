@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (Phase 2b). Not implemented; the connection dialog states that SSH is planned.
+Superseded by [0031](0031-ssh-tunnels-through-system-ssh.md) (2026-12-10): tunnels are made by the system's `ssh`, not `russh`. This record was a proposal and was never built.
 
 ## Context
 

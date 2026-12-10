@@ -2,7 +2,7 @@ import { create } from "zustand";
 
 import i18n from "../i18n";
 import { SQLITE_MAIN } from "../lib/connection";
-import { errorMessage, ipc } from "../lib/ipc";
+import { errorMessage, ipc, toAppError } from "../lib/ipc";
 import type { ConnectionProfile, ConnectionView, DbObject, Namespace, PasswordChange, ServerInfo } from "../lib/types";
 import { useWorkspace } from "./workspace";
 
@@ -10,7 +10,8 @@ export type SessionState =
   | { status: "idle" }
   | { status: "connecting" }
   | { status: "connected"; info: ServerInfo }
-  | { status: "error"; message: string };
+  /** `kind` is the backend's error kind: `host_key` asks the user to check an SSH server's key. */
+  | { status: "error"; message: string; kind?: string };
 
 /** One lazily loaded level of the explorer tree. */
 export type Loadable<T> =
@@ -35,6 +36,7 @@ const SESSION_FIELDS = [
   "file",
   "tls",
   "tlsCaPath",
+  "ssh",
   "readOnly",
   "connectTimeoutSecs",
 ] as const satisfies readonly (keyof ConnectionProfile)[];
@@ -103,7 +105,7 @@ export const useConnections = create<ConnectionsState>((set, get) => {
       // Cosmetic changes (name, label, favorite, tags) leave the session alone and are fine.
       const before = get().connections.find((c) => c.id === profile.id);
       const reconnects =
-        password.action !== "keep" || !before || SESSION_FIELDS.some((k) => before[k] !== profile[k]);
+        password.action !== "keep" || !before || SESSION_FIELDS.some((k) => JSON.stringify(before[k]) !== JSON.stringify(profile[k]));
       if (profile.id && reconnects && useWorkspace.getState().hasUnsavedFor(profile.id)) {
         throw new Error(i18n.t("table.unsavedBlocks"));
       }
@@ -144,7 +146,8 @@ export const useConnections = create<ConnectionsState>((set, get) => {
         }));
         return true;
       } catch (e) {
-        set((s) => ({ sessions: { ...s.sessions, [id]: { status: "error", message: errorMessage(e) } } }));
+        const { kind, message } = toAppError(e);
+        set((s) => ({ sessions: { ...s.sessions, [id]: { status: "error", message, kind } } }));
         return false;
       }
     },
