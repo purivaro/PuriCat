@@ -7,12 +7,12 @@
 | Rust unit tests | `crates/core/src/**` (`#[cfg(test)]`) | Nothing | Yes | Yes |
 | Frontend unit tests (Vitest) | `src/**/*.test.ts` | Nothing | Yes | Yes |
 | Static checks | `tsc`, `cargo fmt`, `cargo clippy -D warnings` | Nothing | Yes | Yes |
-| Live database tests | `crates/core/tests/live_table_design.rs` (the table form), `crates/core/tests/live_monitor.rs` (server sessions), `crates/core/tests/live_backup.rs` (backups: the dump tools installed on the computer are needed too), `crates/core/tests/live_db.rs` (connect, browse), `crates/core/tests/live_write.rs` (save edits, Smart Paste), `crates/core/tests/live_console.rs` (SQL console), `crates/core/tests/live_agent_tools.rs` (the AI's database tools; its whole-turn part also needs `python3` and `/usr/bin/nc`, and uses the stand-in `claude` of `e2e/fixtures/bin`), `crates/core/tests/live_ddl.rs` (creating, changing and dropping a database and MySQL's `FLUSH`, through the backend of the database forms; the definition, rename, empty and drop of a table or a view, through the backend of the table menu; creating a view, changing its query and previewing a query, through the backend of the view form; its SQLite test needs no server), `crates/core/tests/live_users.rs` (the accounts of a server, a new user from each template, another password and a drop, through the backend of the users dialog; the new accounts are then used; its SQLite test needs no server) | Disposable MySQL and PostgreSQL servers | Server tests run only if the variables are set | Server tests skip (variables unset) |
+| Live database tests | `crates/core/tests/live_table_design.rs` (the table form), `crates/core/tests/live_monitor.rs` (server sessions), `crates/core/tests/live_backup.rs` (backups: the dump tools installed on the computer are needed too), `crates/core/tests/live_db.rs` (connect, browse), `crates/core/tests/live_write.rs` (save edits, Smart Paste), `crates/core/tests/live_console.rs` (SQL console), `crates/core/tests/live_agent_tools.rs` (the AI's database tools; its whole-turn part also needs `python3` and `/usr/bin/nc`, and uses the stand-in `claude` of `e2e/fixtures/bin`), `crates/core/tests/live_ddl.rs` (creating, changing and dropping a database and MySQL's `FLUSH`, through the backend of the database forms; the definition, rename, empty and drop of a table or a view, through the backend of the table menu; creating a view, changing its query and previewing a query, through the backend of the view form; its SQLite test needs no server), `crates/core/tests/live_users.rs` (the accounts of a server, a new user from each template, another password and a drop, through the backend of the users dialog; the new accounts are then used; its SQLite test needs no server), `crates/core/tests/live_sqlserver.rs` and `live_sqlserver_ring.rs` (SQL Server: connect, TLS, browse, read, count; the second with the TLS provider the app's updater installs) | Disposable MySQL and PostgreSQL servers; for the SQL Server tests a disposable SQL Server ("A disposable SQL Server" below) | Server tests run only if the variables are set | Server tests skip (variables unset) |
 | SQLite tests | `crates/core/tests/sqlite.rs` | Nothing: each test makes its own database file in the system's temporary folder and removes it | Yes | Yes |
 | OS credential store test | `secrets::tests::os_keychain_round_trip` (ignored by default) | A real Keychain / Credential Manager | No | No |
 | Real AI CLI test | `agent::tests::real_claude_cli_answers` (ignored by default) | The real Claude Code CLI, installed and signed in; sends one small prompt on that account | No | No |
 | Real AI CLI test with the database tools | `real_claude_cli_uses_the_tools` in `crates/core/tests/live_agent_tools.rs` (ignored by default) | The real Claude Code CLI, installed and signed in, and a disposable PostgreSQL server (`PURICAT_TEST_POSTGRES`); one turn with several tool calls on that account | No | No |
-| End-to-end smoke test | `e2e/run.sh`, `e2e/smoke.js`, stand-in AI CLIs in `e2e/fixtures/bin` | macOS desktop session, local MySQL and PostgreSQL, `python3` (the stand-in for a turn with tools). No AI account, network or quota | No | No |
+| End-to-end smoke test | `e2e/run.sh`, `e2e/smoke.js`, stand-in AI CLIs in `e2e/fixtures/bin` | macOS desktop session, local MySQL and PostgreSQL, `python3` (the stand-in for a turn with tools); for the SQL Server stages, the container of "A disposable SQL Server" and `MSSQL_SA_PASSWORD`. No AI account, network or quota | No | No |
 | Updater test | `e2e/update.sh`, `e2e/update.js`, the stand-in release server `e2e/fixtures/update-server.py` | macOS desktop session, the Rust and Node toolchains (it builds the app twice as a bundled debug build), `python3`. No database server and no network | No | No |
 | Manual run of the real Claude Code CLI through the window | **Not in the repository and not a test**: the end-to-end runner with a throwaway variant of the script and without the stand-in `claude` on `PATH`, done once by hand (see "Results") | The bundled debug app, the installed and signed-in Claude Code CLI, the end-to-end PostgreSQL database; one turn with tools on that account | No | No |
 
@@ -55,6 +55,12 @@ e2e/update.sh
 PURICAT_TEST_MYSQL=you@127.0.0.1:3306      PURICAT_TEST_MYSQL_PASSWORD=...      \
 PURICAT_TEST_POSTGRES=you@127.0.0.1:5432   PURICAT_TEST_POSTGRES_PASSWORD=...   \
   cargo test -p puricat-core --test live_db --test live_write --test live_console --test live_agent_tools --test live_ddl --test live_users --test live_ssh -- --nocapture
+
+# SQL Server, on the container of "A disposable SQL Server" below (the password from the Keychain):
+PURICAT_TEST_SQLSERVER=sa@127.0.0.1:1433 \
+PURICAT_TEST_SQLSERVER_PASSWORD="$(security find-generic-password -s puricat-test-mssql -a sa -w)" \
+PURICAT_TEST_SQLSERVER_CA=$HOME/.puricat-test/mssql-tls/ca.pem \
+  cargo test -p puricat-core --test live_sqlserver --test live_sqlserver_ring --test live_ssh -- --nocapture
 ```
 
 `live_db` covers connecting and browsing; `live_write` covers the save path and Smart Paste; `live_console` covers the SQL console; `live_agent_tools` covers the AI's database tools; `live_ddl` covers creating, changing and dropping a database and MySQL's `FLUSH`, through the backend of the database forms, the definition, rename, empty and drop of a table or a view, through the backend of the table menu, and creating a view, changing its query and previewing a query, through the backend of the view form; `live_users` covers the users dialog's backend: the list of accounts, what one may do, a new user from each template, another password and a drop. Each can be run alone with a single `--test`.
@@ -65,10 +71,57 @@ PURICAT_TEST_POSTGRES=you@127.0.0.1:5432   PURICAT_TEST_POSTGRES_PASSWORD=...   
 | `PURICAT_TEST_MYSQL_PASSWORD` | Password | Only if the account has one |
 | `PURICAT_TEST_POSTGRES` | `user@host:port` | To run the PostgreSQL tests |
 | `PURICAT_TEST_POSTGRES_PASSWORD` | Password | Only if the account has one |
+| `PURICAT_TEST_SQLSERVER` | `user@host:port` | To run the SQL Server tests (`live_sqlserver`, `live_sqlserver_ring`, and the SQL Server part of `live_ssh`) |
+| `PURICAT_TEST_SQLSERVER_PASSWORD` | Password | With it: a SQL Server login always has one |
+| `PURICAT_TEST_SQLSERVER_CA` | Path of the CA file that signed the server's certificate | For the cases where the certificate is verified; without it they are left out |
 
 The account must be allowed to create and drop databases. PostgreSQL must support `DROP DATABASE ... WITH (FORCE)`. `live_console` also interrupts and kills its own connections (`KILL QUERY`, `KILL`, `pg_cancel_backend`, `pg_terminate_backend`), which an account may do to its own sessions. `live_agent_tools` cancels its own queries the same way, and on MySQL tries to create a stored function (`bump`) in its scratch database; if the account may not, the one case that needs it is left out. `live_users` creates accounts and roles and grants privileges on its scratch databases, so on MySQL the account must be allowed to create users and to grant everything on a database; on PostgreSQL it must be a superuser (the test reads `pg_authid`, creates a superuser role and gives one of its databases another owner). On PostgreSQL the new roles connect **without a password** — the test sends none for them — so the server must let them, as Homebrew's default `trust` for local connections does; there the passwords are checked by comparing what the server stored, not by logging in (see `live_users` below).
 
+The SQL Server account must be a `sysadmin` (the test creates and drops databases, a schema and an alias type, and holds a lock from a second connection); `sa` of the container below is one.
+
 **A test whose variable is unset prints "skipped" to stderr and passes.** A green `cargo test` therefore does not prove the live tests ran; use `--nocapture` and check for the absence of "skipped" lines.
+
+### A disposable SQL Server
+
+SQL Server runs in a container on the development Mac. Microsoft publishes it for `amd64` only, so on Apple Silicon the Linux VM runs it through Rosetta. With [Colima](https://github.com/abiosoft/colima) and the Docker CLI from Homebrew:
+
+```sh
+colima start --vm-type vz --vz-rosetta --arch aarch64 --cpu 2 --memory 4 --disk 20
+
+# A password of your own for `sa`, kept in the Keychain and never typed into a file:
+security add-generic-password -U -a sa -s puricat-test-mssql -l "PuriCat test SQL Server" -w "<password>"
+docker run -d --name puricat-mssql --platform linux/amd64 \
+  -e ACCEPT_EULA=Y -e MSSQL_PID=Developer \
+  -e MSSQL_SA_PASSWORD="$(security find-generic-password -s puricat-test-mssql -a sa -w)" \
+  -p 127.0.0.1:1433:1433 mcr.microsoft.com/mssql/server:2022-latest
+```
+
+The password must meet SQL Server's policy (eight characters or more, from three of: upper case, lower case, digits, symbols); otherwise the container stops at start. Port 1433 is bound to 127.0.0.1 only. `MSSQL_PID=Developer` is the free edition for development and testing, under Microsoft's licence, which `ACCEPT_EULA=Y` accepts.
+
+**A certificate the tests can verify.** Out of the box the server presents a self-signed certificate it made itself, which only `disable`, `prefer` and `require` accept. For the verified cases, make a CA and a certificate for `localhost` signed by it, and give them to the server:
+
+```sh
+mkdir -p ~/.puricat-test/mssql-tls && cd ~/.puricat-test/mssql-tls
+openssl req -x509 -newkey rsa:2048 -nodes -keyout ca.key -out ca.pem -days 3650 -subj "/CN=PuriCat test CA" \
+  -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign"
+openssl req -newkey rsa:2048 -nodes -keyout server.key -out server.csr -subj "/CN=localhost"
+printf '%s\n' 'basicConstraints=CA:FALSE' 'keyUsage=critical,digitalSignature,keyEncipherment' \
+  'extendedKeyUsage=serverAuth' 'subjectAltName=DNS:localhost' > ext.cnf
+openssl x509 -req -in server.csr -CA ca.pem -CAkey ca.key -CAcreateserial -out server.pem -days 3650 -extfile ext.cnf
+printf '%s\n' '[network]' 'tlscert = /var/opt/mssql/puricat-tls/server.pem' \
+  'tlskey = /var/opt/mssql/puricat-tls/server.key' 'forceencryption = 0' > mssql.conf
+
+docker exec -u root puricat-mssql mkdir -p /var/opt/mssql/puricat-tls
+docker cp server.pem puricat-mssql:/var/opt/mssql/puricat-tls/server.pem
+docker cp server.key puricat-mssql:/var/opt/mssql/puricat-tls/server.key
+docker cp mssql.conf puricat-mssql:/var/opt/mssql/mssql.conf
+docker exec -u root puricat-mssql sh -c 'chown -R mssql:mssql /var/opt/mssql/puricat-tls /var/opt/mssql/mssql.conf && chmod 600 /var/opt/mssql/puricat-tls/server.key'
+docker restart puricat-mssql
+```
+
+`PURICAT_TEST_SQLSERVER_CA` then names `ca.pem`. The certificate names `localhost` only, so the test that connects to `127.0.0.1` with verification expects the name to be refused. `forceencryption = 0` keeps `disable` possible; the server still encrypts every login.
+
+`sqlcmd` is inside the container: `docker exec -it puricat-mssql /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C` (it asks for the password; `-C` trusts the server's certificate).
 
 ### End-to-end smoke test
 
@@ -84,6 +137,8 @@ APP=<binary> e2e/run.sh # run against a bundled debug build instead of the dev s
 | `MYSQL_USER` | `root` | MySQL account, connecting to `127.0.0.1` without a password |
 | `PG_USER` | `$USER` | PostgreSQL account, connecting to `127.0.0.1` without a password |
 | `MYSQL`, `PSQL` | `mysql`, `psql` | Client binaries used to load fixtures. **For a full run, give `PSQL` as an absolute path** (see below) |
+| `MSSQL_SA_PASSWORD` | — | The `sa` password of the SQL Server container. Set, the runner adds the SQL Server stages; unset, they are skipped. For example `MSSQL_SA_PASSWORD="$(security find-generic-password -s puricat-test-mssql -a sa -w)" e2e/run.sh` |
+| `MSSQL_CONTAINER`, `MSSQL_PORT` | `puricat-mssql`, `1433` | The container the runner reaches with `docker exec`, and the port the app connects to on 127.0.0.1 |
 
 **`PSQL` and the backup check.** After a full run the runner lists PostgreSQL's backup archive with `pg_restore`, which it looks for in the folder of `PSQL`: `"$(dirname "$PSQL")/pg_restore"`. With `PSQL` left at its default, or set to a bare name that is only on `PATH`, that folder is `.`, and the check stops with `./pg_restore: No such file or directory` after the app itself has reached `done`. So for a full run set `PSQL` to the absolute path of `psql`, in a folder that also holds `pg_restore` — for example `PSQL="$(command -v psql)" e2e/run.sh`. Loading the fixtures works with a bare name; only this check needs the path. (Seen on 2026-11-20: see "Results — 2026-11-20 (Table menu)".)
 
@@ -123,6 +178,10 @@ Changes to the runner made with SSH tunnels (2026-12-10):
 
 - When `/usr/sbin/sshd` exists, the runner starts one of its own before the app: run as the user on a free port of 127.0.0.1, with a host key and one authorized client key made in the work directory, passwords off. It writes the port, the client key's path and the host key's fingerprint into the prepared `smoke.js` (`__SSH_PORT__`, `__SSH_KEY__`, `__SSH_FINGERPRINT__`); without `sshd` the placeholders stay and the stage is skipped. On exit it ends the app's tunnels to that port, the server's connections and the server.
 
+Changes to the runner made with SQL Server (2026-12-10):
+
+- With `MSSQL_SA_PASSWORD` set, the runner uses `sqlcmd` inside the container (as `sa`, through `docker exec`, the password in the environment) to create a database `puricat_e2e` and a login `puricat_e2e` with a password made for the run, a reader of that database only (`db_datareader`). It loads `e2e/fixtures/sqlserver.sql` (a schema `sales`, a table `orders` of three rows with Thai, Japanese and Spanish names and one value of 1,802 characters, and a view) and writes the port and the login's password into the prepared `smoke.js` (`__MSSQL_PORT__`, `__MSSQL_PASSWORD__`). On exit, after the app has stopped, it ends that login's sessions and drops the database and the login, also with `KEEP_DB=1`. Without the variable the placeholders stay and the stages are skipped.
+
 The report carries a `problems` list: every Content-Security-Policy violation, uncaught error and unhandled promise rejection the page saw while the test ran (Monaco's own "Canceled" rejections, raised when focus moves, are ignored). **The run fails if the list is not empty**, so a resource blocked by the production CSP cannot pass unnoticed.
 
 Side effects to know about:
@@ -138,6 +197,7 @@ Side effects to know about:
 - The users stages create one account on the MySQL server through the app, `'puricat_e2e_user'@'localhost'`, with `SELECT` and `SHOW VIEW` on `puricat_e2e` and a generated password, and drop it through the app. An account belongs to the whole server, not to the test database; the runner drops it before the run and on exit, also with `KEEP_DB=1`. The stages also read the list of the server's accounts and the grants of the account the test connects as: the report records that account's name, the number of accounts listed and the first 120 characters of its grants, and of the server's databases only how many the form offered, not their names.
 - In end-to-end mode the app's window stays on top of other windows until the run ends.
 - The SSH stage saves one more connection, "Shop through SSH", in the run's throwaway settings, and trusts the runner's `sshd` into the throwaway known-hosts file there. Nothing is written to `~/.ssh`.
+- The SQL Server stages, when they run, save one more connection, "Shop on SQL Server", in the run's throwaway settings, and only read: the login the app uses can do nothing else. The runner creates and drops the database `puricat_e2e` and the login `puricat_e2e` on the container, as `sa`.
 - The smoke test exports three files (`export.csv`, `export.json`, `export.xlsx`) into the runner's temporary work directory. The runner checks them and deletes the directory on exit.
 
 ## What each suite covers
@@ -478,9 +538,25 @@ Not covered by `live_users`: the IPC commands — the read-only refusals of `cre
 | A server's key changes | The `sshd` is restarted on the same port with a new host key, after the first one was trusted: the connect is refused as `database`, not `host_key` (so the UI never offers to trust it), and the message says the key is different. Run with the check for a changed key moved after the one for an unknown key, the test fails here |
 | The user's files | `~/.ssh/known_hosts` is byte for byte the same afterwards |
 
+With `PURICAT_TEST_SQLSERVER` set (it may be the only variable set), the test also connects to SQL Server through a tunnel of the same `sshd`: the session's `forwarded_to` names the server's address and one `ssh` runs for it; the version, an encrypted session and the list of databases come through the tunnel. With `PURICAT_TEST_SQLSERVER_CA`, a profile with the host `localhost` and `verify-full` connects through the tunnel, the certificate checked against `localhost` while the driver dials `127.0.0.1`. Closing the session ends its `ssh`; a port nothing listens on behind the server gives "could not reach the database at 127.0.0.1:1".
+
 Not covered by `live_ssh` (the first two were tried by hand, "Results — 2026-12-10 (SSH tunnels)"): a remote SSH server, an alias of `~/.ssh/config`, `ProxyJump` (the refusal to scan behind a jump host is unit-tested on `ssh -G` output), the agent, a key with a passphrase, a scheduled backup through a tunnel, TLS inside the tunnel, the connect timeout, Windows.
 
 Checked by hand, not in a test: with `ControlMaster auto` and a `ControlPath` in an `ssh` config, and without `ControlMaster=no` / `ControlPath=none` on the command line, the forward stayed open after the `ssh` that made it was ended (it lived in the master); with the two options, it closed with it. Both options are asserted by the unit test on `options()`.
+
+### Live database tests: `live_sqlserver` (4 tests) and `live_sqlserver_ring` (1 test)
+
+Added with SQL Server ([ADR 0032](docs/adr/0032-sql-server.md)). Each test makes a database `puricat_it_<random>` through an admin connection of the driver (`tiberius`, as `PURICAT_TEST_SQLSERVER`'s account) and drops it afterwards. The fixture holds a schema `sales`, an alias type `dbo.Phone`, a table `sales.orders` with a column of nearly every type (`datetime2(3)`, `datetime`, `smalldatetime`, `money`, `float`, `real`, `decimal`, `bigint` beyond 2^53, `bit`, `uniqueidentifier`, `varbinary`, `date`, `time`, `datetimeoffset`, the alias type, `geography`, `nvarchar(max)` of 1,500 Thai characters, a computed column, `rowversion`), a view, a table of 250 rows without a key, a table whose key is a `datetime` and a `varchar`, and a table of messages with emoji (one whose preview the server cuts inside an emoji, one that holds half of one alone, one whole).
+
+| Test | What is checked |
+|---|---|
+| `sql_server_connects_browses_and_reads_rows` | The server as the status bar shows it: the version starts with the release (`2022 (16.0…`), the session encrypted, not read-only, schemas on. Databases with the system ones last; schemas with `sys` marked as a system one; the table and the view. Columns spelled as in a definition (`nvarchar(50)`, `datetime2(3)`, `decimal(12,2)`, `time(0)`, the alias type's own name, `timestamp`), the key, identity, computed and `rowversion` columns marked generated, the default as the server keeps it, nullability, nothing editable. Every value of the first row as text (`2026-12-10 21:15:00.123`, `12.5000`, `0.1` for both `float` and `real`, `9007199254740993`, `0x0A0B0C`, `2026-12-10 21:15:00 +07:00`, `POINT (100.5 13.75)`, …), the long value marked as shortened, NULL kept apart from text. A cell read whole by the key (1,500 characters; the binary one with `0x`); a key that matches no row is a conflict; the row of the `datetime`-and-`varchar` key found with the text the page showed (`2026-12-10 08:00:00.003`). The page of messages with emoji loads: the cut one marked shortened, half an emoji shown as U+FFFD, the whole one as stored, and the cut one read whole (1,002 characters ending in the emoji and the letter after it). Sorting both ways, NULL first; a view; the keyless table paged by `OFFSET` in the server's order and counted (250); a filter refused |
+| `a_cancelled_count_leaves_its_connection_clean` | An admin connection holds a row in an open transaction; a count of that table waits on it. Stopped after 0.5 s, the count returns as cancelled within 5 s. The same connection then serves four reads in turn with the right answers (nothing of the cancelled count left in it), and six reads run at once on the session's pool |
+| `what_this_version_does_not_do_is_refused_plainly` | The console, indexes, foreign keys, unique keys, column definitions, a table's definition, structure compare, server sessions, database options, accounts and find in database are each refused as not available for SQL Server |
+| `tls_modes_and_the_errors_a_user_sees` | `disable`: the session not encrypted; `prefer` and `require`: encrypted. `verify-ca` without a CA: refused with an error about the certificate. With `PURICAT_TEST_SQLSERVER_CA`: `verify-ca` and `verify-full` to `localhost` connect, and to `127.0.0.1` the error names `127.0.0.1` (not in the certificate). A wrong password ("Login failed for user"), a port nothing listens on ("refused"), a database that does not exist (its name in the error), a read-only profile (refused before connecting, with `db_datareader` in the advice) |
+| `live_sqlserver_ring`: `sql_server_connects_with_ring_as_the_provider` | Installs `ring` as the process's rustls provider, as the app's updater does, then connects with `disable`, `prefer` and `require` and lists databases. A test binary of its own, because the provider is for the whole process |
+
+Not covered: other releases than the server the tests ran on, a server on Windows, Azure SQL, a named instance, a login that may only read (in the end-to-end test only), the count of a view, a table without a key sorted by a column with repeated values, the old `text`, `ntext` and `image` types, `xml`, `sql_variant`, `hierarchyid`.
 
 ### Frontend unit tests (107 cases in 15 files)
 
@@ -532,6 +608,13 @@ Restore (stages `restore-plan`, `restore-done`, inside the backup stages: right 
 After a full run the runner asks the servers: MySQL's restored database has 1,250 orders, the view and the source's character set; PostgreSQL's has 1,250 orders. Both are dropped by the runner afterwards. Not covered here: Stop, a restore that fails, a Production-labelled or read-only connection, a SQL dump on PostgreSQL, the dialog in Thai and dark.
 
 After a full run the runner checks the two files: exactly two in the folder, mode 0600; the MySQL dump gunzips to a complete dump with the `orders` table; `pg_restore --list` finds the `orders` data in the archive; and no LaunchAgent was installed. Not covered here: Stop, a failure through the UI, a weekly schedule, "Show in Finder", the dialog in Thai and dark.
+
+SQL Server (stages `sqlserver-dialog`, `sqlserver-browse`, `sqlserver-cell`, before the duplicate-and-delete stage; only with `MSSQL_SA_PASSWORD` set, see the runner's changes above). The app connects as the runner's login, which may only read `puricat_e2e`.
+
+1. The connection form: choosing SQL Server shows the note on what this version does, the read-only switch is disabled and off, and the port offered is 1433. "Test connection" must answer "Connected to SQL Server 20…". The connection is saved as "Shop on SQL Server".
+2. The tree: the database, the schema `sales`, the table `orders` and, after "Views" is opened, the view `big_orders`. Each level's menu, the connection's included, offers only what works — the table "Open data" and "Copy name", the schema "Refresh", the database "Copy name" and "Refresh" — and none of the entries that would be refused (new query, definition, back up, users, sessions, find, and the like).
+3. `sales.orders` opens with `สมชาย ใจดี`, `1250.00` and `2026-12-01 09:30:00` in the first row, read-only, and without the filter button.
+4. A double-click on the long note of the second row opens it whole: 1,802 characters, read-only.
 
 ### Updater test: `e2e/update.sh`
 
@@ -742,6 +825,24 @@ For the SQL console it covers MySQL only, with the text set programmatically. No
 - The unit tests of the agent chat use a shell script written to a fresh directory under the system temporary directory as the CLI, and remove it. Only the ignored `real_claude_cli_answers` starts the real Claude Code CLI: it sends one prompt ("Reply with exactly the word: pong") with the `haiku` alias on the account that CLI is signed in to, in a temporary working directory it removes. It sends no schema and touches no database.
 - Never point `PURICAT_TEST_*` at a server that holds real data. The tests need broad privileges and the guarantees above are only as good as the code.
 
+## Results — 2026-12-10 (SQL Server)
+
+macOS on Apple Silicon. SQL Server 2022 Developer Edition 16.0.4335.5 (`mcr.microsoft.com/mssql/server:2022-latest`, `amd64` under Rosetta in Colima), on 127.0.0.1:1433, with the certificate of "A disposable SQL Server"; local MySQL 9.3.0 and PostgreSQL 16.13; the system's `sshd` for the tunnel. Design: [ADR 0032](docs/adr/0032-sql-server.md). The live tests and `pnpm check` on 4d36973, and again after the emoji fix (next table).
+
+| Check | Result |
+|---|---|
+| `live_sqlserver` (4 tests) and `live_sqlserver_ring` (1) | Pass, no skip message, with `PURICAT_TEST_SQLSERVER_CA` set: every row of their table above. Both TLS providers reach the server (`aws-lc-rs` when none is installed, `ring` as the updater installs it) |
+| `live_ssh` with MySQL, PostgreSQL and SQL Server | Pass: the SQL Server session through the tunnel, its encrypted session and databases, `verify-full` to `localhost` through the tunnel with the test CA, the tunnel gone after the session closed |
+| `live_db` (MySQL and PostgreSQL) | Pass. It caught a stack overflow on the way (`mysql_browse_and_page`, on a test thread's 2 MB stack): the `Session` future had grown by the size of the driver's connect future. Fixed by boxing that future (ADR 0032, decision 5); the test then passed with the stack cut to 1 MB |
+| The whole core suite with all three servers set (`cargo test -p puricat-core`, every live test) | Pass: 246 passed, 3 ignored (the opt-in ones), no skip message |
+| Unit tests | `db::sqlserver` (5): a page's SQL with `OFFSET … FETCH` and `ORDER BY (SELECT NULL)` without a key; types spelled as in a definition; numbers read as text keep every digit; a row's key turned back into its own type (`CONVERT(datetime, @P1, 121)`, `CONVERT(decimal(12,2), @P2)`, a `varchar` and an alias of one compared as they are, an alias of `int` by its text, `CONVERT(varbinary(max), @P6, 2)`); a release before 2012 told apart. `model`: a read-only SQL Server profile, `HOST\INSTANCE` and `HOST,PORT` refused; `verify-full` through a tunnel allowed for SQL Server only |
+| `pnpm check` | Pass (Vitest 140, core unit 179, `cargo fmt`, `clippy -D warnings`, `tsc`) |
+| A real server, by hand, read-only | SQL Server 2022 Standard Edition (16.0.4135.4) on Windows in the owner's network, with the account a web site uses, through PuriCat's own browse code in a throwaway program outside the repository (it printed counts, types, timings and errors, never a row's contents). `disable`, `prefer` and `require` connect (70–170 ms); `verify-ca` and `verify-full` are refused with "UnknownIssuer" and the advice to choose Require or give the CA (the server's own certificate). The encryption state is not reported: the account may not read `sys.dm_exec_connections`. Eight databases (three system ones); the site's database: schemas `dbo` and one more, 775 tables (150 without a key) and 265 views. Every table described and its first five rows read, 49,498 values: no failure; 4,354 values hold Thai (from `varchar` in a Thai collation and from `nvarchar`); 53 were shortened, and one of them (210,456 characters in a `text` column) read whole. Of the first five views of each schema, three fail on the server itself (they name a table or a column that no longer exists), and the page shows the server's message. A count of a five-row table: 19 ms. The slowest page: 707 ms (a view). Through an SSH tunnel via a Windows SSH server (Win32-OpenSSH 9.8, its alias in `~/.ssh/config`): connected with `require` in 384 ms and listed the databases; `verify-full` through it refused for the certificate as above |
+| Emoji in text (found with the real server) | Six values hold `??`, all names and messages from a chat service: most likely emoji that became `?` when they were saved (three of the columns are `varchar` or `text`, which cannot hold an emoji; the `nvarchar` ones were probably written as non-Unicode text). The page shows what the server holds. Looking at it showed a real fault: the driver decodes UTF-16 strictly by default, and the server cuts a preview by UTF-16 units, so a long value whose 1,001st unit is the first half of an emoji, or a stored half emoji, made the whole page fail ("nvarchar: invalid UTF-16 sequence"). Reproduced with a new case in `live_sqlserver` (failed before the fix), fixed by decoding leniently (U+FFFD for half a character); the case passes, and the four SQL Server and SSH suites and `pnpm check` pass after it |
+| End-to-end stages `sqlserver-dialog`, `sqlserver-browse`, `sqlserver-cell` | Pass on 6db70ee, in a full run (every stage, the late ones after the SQL Server connection was added included: duplicate and delete, dark, Thai). "Test connection" said "Connected to SQL Server 2022 (16.0.4335.5) Developer Edition (64-bit) in 60 ms"; the tree showed `dbo`, `sales` with "Tables (1)" and "Views (1)", and the system schemas and databases marked; the menus held only what works; the first page `SO-20001`, `สมชาย ใจดี`, `2026-12-01 09:30:00`, `1250.00`, read-only, in 269 ms; the note shortened to 1,001 characters and read whole (1,802, `nvarchar(max) · id=2`). Earlier runs: one stopped in `sqlserver-browse` itself, because the stage waited for the view without opening "Views", which starts closed (fixed in the script, 6db70ee); two stopped in unrelated stages while the Mac was being used. Screenshots looked at by hand (the three stages in English and light; the explorer of the Thai, dark screenshot shows the SQL Server tree in Thai). They showed the AI panel's context chip cut to "Not for SQL …"; its label is "No context yet" since c5924b4, not yet seen through the window |
+
+Not verified: any other SQL Server release, a server on Windows older than 2022 (and its TLS settings), Azure SQL, a named instance, the UI in Thai and in the dark theme on a SQL Server connection beyond the explorer (the form, the table and the cell dialog were seen in English and light only), Windows as the client.
+
 ## Results — 2026-12-10 (SSH tunnels)
 
 macOS, OpenSSH 10.3 (client and the system's `sshd`, run as the user on 127.0.0.1), local MySQL 9.3.0 and PostgreSQL 16.13. Design: [ADR 0031](docs/adr/0031-ssh-tunnels-through-system-ssh.md). The live and unit tests on commit 24b5342, again on 742178a; the checks by hand on 742178a; the key-scan change, the unit tests and the end-to-end stages on 907008f; `live_ssh` and the full end-to-end run again on 4243fc2, the final tree.
@@ -760,7 +861,7 @@ macOS, OpenSSH 10.3 (client and the system's `sshd`, run as the user on 127.0.0.
 | Full `e2e/run.sh` | Pass on 4243fc2 (main merged in), with an empty `problems` list and screenshots (109 log entries), run under `caffeinate -d`. The run before it, on 907008f, stopped at `new-query-menu`, most likely because the screen saver locked the screen mid-run ("The screen must stay on", above) |
 | `pnpm check` | Pass on 907008f (Vitest 140, core unit 173); before, on 742178a (Vitest 137, core unit 169) |
 
-Not verified: a database behind a remote SSH server, the agent, a key with a passphrase, a jump host, TLS inside the tunnel, the app's own backup agent and an installed build, Windows as the client.
+Not verified: a database behind a remote SSH server (a SQL Server was reached that way later, by hand: "Results — 2026-12-10 (SQL Server)"), the agent, a key with a passphrase, a jump host, TLS inside the tunnel, the app's own backup agent and an installed build, Windows as the client.
 
 ## Results — 2026-11-21 (structure compare)
 
@@ -1522,8 +1623,8 @@ Known dev-only warning: under `pnpm tauri dev` the web view logs "IPC custom pro
 | Users and privileges: other servers, restricted accounts | MySQL 9.3.0 and PostgreSQL 16.13 only; MariaDB untried. The test accounts may read `mysql.user` and run `SHOW GRANTS` for other accounts; an account that may not was not tried. An existing account whose name or host holds a backslash, and MySQL's anonymous account, cannot be named by the builder (read from the code; not tried) |
 | End-to-end test: `field()` does not wait | The helper throws at once when no label matches. In `database-edit` it is called for "Encoding" inside the wait for PostgreSQL's edit form, so instead of the wait going on, the run failed once (2026-11-20) while the form still showed "Loading…". Not fixed: the stage can fail again in the same way |
 | `FLUSH LOGS`; other servers | `FLUSH LOGS` is in no automated test (run once by hand on MySQL 9.3.0). Everything here was run on MySQL 9.3.0 and PostgreSQL 16.13 only; MariaDB untried |
-| SQL Server | No adapter; no disposable instance available (no Docker on the development machine) |
-| SSH tunnels: what the tests did not reach | The automated tests use only the system's `sshd` on 127.0.0.1 with keys made for the test. By hand, once: a Windows SSH server reached by a `~/.ssh/config` alias (no database behind it), and a scheduled backup through a tunnel started by launchd. Not reached at all: a database behind a remote SSH server, `ProxyJump`, the agent, a passphrase, TLS inside a tunnel, Windows as the client |
+| SQL Server: servers and clients not tried | SQL Server 2022 on Linux in a container is the only server the tests use; 2022 Standard on Windows was tried by hand, browsing only. Not tried: 2012 to 2019 and 2025, an older Windows server (where old TLS settings may stop rustls: [ADR 0032](docs/adr/0032-sql-server.md)), Azure SQL, a named instance, a login with a password that holds characters a connection string would need to escape, Windows as the client |
+| SSH tunnels: what the tests did not reach | The automated tests use only the system's `sshd` on 127.0.0.1 with keys made for the test. By hand, once: a Windows SSH server reached by a `~/.ssh/config` alias (no database behind it at first; later a SQL Server behind it, browsed read-only), and a scheduled backup through a tunnel started by launchd. Not reached at all: MySQL or PostgreSQL behind a remote SSH server, `ProxyJump`, the agent, a passphrase, TLS inside a tunnel, Windows as the client |
 | TLS `require` / `verify-ca` / `verify-full` and custom CA | Only local servers were used; no TLS-enforcing server |
 | Other MySQL / PostgreSQL versions, MariaDB | Not tried. The write path relies on MySQL 9.3 behaviour for `CAST(... AS CHAR)`, strict mode and affected-row counts; older MySQL and MariaDB are unverified |
 | Review dialog on a Production-labelled connection; the bulk-threshold trigger | Only the delete-triggered review was exercised end to end |

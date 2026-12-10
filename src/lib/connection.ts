@@ -1,4 +1,4 @@
-import type { ConnectionProfile } from "./types";
+import type { ConnectionProfile, Engine } from "./types";
 
 /** The database a SQLite file holds, as SQLite itself names it. */
 export const SQLITE_MAIN = "main";
@@ -29,4 +29,12 @@ export function fullPlace(c: ConnectionProfile): string {
 export function homeDatabase(c: ConnectionProfile, hasSchemas: boolean): string | null {
   if (c.engine === "sqlite") return SQLITE_MAIN;
   return c.database ?? (hasSchemas ? "postgres" : null);
+}
+
+/**
+ * SQL Server connects, browses and reads rows so far (ADR 0032): no query tabs, edits,
+ * changes to structure, accounts, sessions, backups, find, compare, copying or AI tools yet.
+ */
+export function browseOnly(engine: Engine): boolean {
+  return engine === "sqlserver";
 }

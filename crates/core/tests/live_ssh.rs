@@ -1,7 +1,8 @@
 //! SSH tunnels against real servers. A private `sshd` is started for the test (its own host
 //! key, one authorized key, a free port on 127.0.0.1) and MySQL and PostgreSQL are reached
 //! through it: the host key is refused until trusted, then a session, a cancel, a backup and
-//! its restore all go through the tunnel, and the tunnel ends with the session.
+//! its restore all go through the tunnel, and the tunnel ends with the session. SQL Server
+//! (`PURICAT_TEST_SQLSERVER`) is browsed through it too.
 //! Same opt-in environment variables and disposable-database rule as `live_db.rs`; skipped
 //! where `/usr/sbin/sshd` is not installed.
 
@@ -412,10 +413,13 @@ async fn databases_are_reached_through_an_ssh_tunnel() {
     .into_iter()
     .filter_map(|(engine, var)| target(engine, var))
     .collect();
-    if targets.is_empty() {
-        eprintln!("skipped: neither PURICAT_TEST_MYSQL nor PURICAT_TEST_POSTGRES is set");
+    let sqlserver = target(Engine::Sqlserver, "PURICAT_TEST_SQLSERVER");
+    let Some(first) = targets.first().or(sqlserver.as_ref()) else {
+        eprintln!(
+            "skipped: none of PURICAT_TEST_MYSQL, PURICAT_TEST_POSTGRES, PURICAT_TEST_SQLSERVER is set"
+        );
         return;
-    }
+    };
     let Some(mut sshd) = Sshd::start().map(Arc::new) else {
         eprintln!("skipped: {SSHD} is not installed");
         return;
@@ -432,7 +436,6 @@ async fn databases_are_reached_through_an_ssh_tunnel() {
         user: std::env::var("USER").ok(),
         identity_file: Some(sshd.key("client")),
     };
-    let first = &targets[0];
 
     // A server never seen is refused until the user trusts its key.
     let unknown =
@@ -542,6 +545,60 @@ async fn databases_are_reached_through_an_ssh_tunnel() {
         if let Err(panic) = ran {
             std::panic::resume_unwind(panic.into_panic());
         }
+    }
+
+    // SQL Server: browsing goes through the tunnel, which ends with the session.
+    if let Some(t) = &sqlserver {
+        let (host, port) = (t.profile.host.as_str(), t.profile.port);
+        let before = sshd.forwarded_to(host, port);
+        let session = Session::connect(&through(t, &tunnel), t.password.as_deref())
+            .await
+            .map_err(|e| e.to_string())
+            .expect("SQL Server through the tunnel");
+        assert!(
+            sshd.forwarded_to(host, port) > before,
+            "SQL Server was not reached through sshd"
+        );
+        assert_eq!(sshd.tunnels(), 1);
+        let info = session.server_info().await.unwrap();
+        assert!(info.version.starts_with("20"), "{}", info.version);
+        assert_eq!(info.tls, Some(true));
+        let dbs = session.list_databases().await.unwrap();
+        assert!(dbs.iter().any(|d| d.name == "master"));
+        session.close().await;
+        drop(session);
+        let started = Instant::now();
+        while sshd.tunnels() > 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the tunnel outlived its SQL Server session"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        // Through the tunnel, a certificate is checked against the host the profile names,
+        // not the tunnel's end on 127.0.0.1 (`PURICAT_TEST_SQLSERVER_CA`: see TESTING.md).
+        if let Ok(ca) = std::env::var("PURICAT_TEST_SQLSERVER_CA") {
+            let mut named = t.clone();
+            named.profile.host = "localhost".into();
+            named.profile.tls = puricat_core::model::TlsMode::VerifyFull;
+            named.profile.tls_ca_path = Some(ca);
+            let session = Session::connect(&through(&named, &tunnel), named.password.as_deref())
+                .await
+                .map_err(|e| e.to_string())
+                .expect("verified through the tunnel");
+            assert_eq!(session.server_info().await.unwrap().tls, Some(true));
+            session.close().await;
+        }
+        let mut closed = t.clone();
+        closed.profile.port = 1;
+        let behind =
+            refused(Session::connect(&through(&closed, &tunnel), closed.password.as_deref()).await)
+                .to_string();
+        assert!(
+            behind.contains("could not reach the database at 127.0.0.1:1"),
+            "{behind}"
+        );
+        assert_eq!(sshd.tunnels(), 0);
     }
 
     // Quitting the app ends the tunnels its sessions still hold (it does not drop them).

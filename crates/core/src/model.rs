@@ -9,7 +9,7 @@ pub enum Engine {
     Postgres,
     /// A database file on this computer. No server, host, user or password.
     Sqlite,
-    /// Declared so saved profiles stay forward compatible; no adapter yet.
+    /// Connect, browse and read rows so far (ADR 0032).
     Sqlserver,
 }
 
@@ -179,13 +179,35 @@ impl ConnectionProfile {
         if self.username.is_empty() {
             return Err(Error::Invalid("Username is required".into()));
         }
+        // PuriCat's read-only mode is the server's own refusal to write; SQL Server has no
+        // such session setting, and an imitation would only look the same.
+        if self.engine == Engine::Sqlserver && self.read_only {
+            return Err(Error::Invalid(
+                "SQL Server has no read-only session for PuriCat to ask for. Turn “Read-only” \
+                 off, and connect with an account that can only read (for example a member of \
+                 db_datareader)"
+                    .into(),
+            ));
+        }
+        // `HOST\INSTANCE` asks the SQL Server Browser for the instance's port, which this
+        // version does not do; `HOST,PORT` is how SQL Server's own tools spell a port.
+        if self.engine == Engine::Sqlserver && self.host.contains(['\\', ',']) {
+            return Err(Error::Invalid(
+                "Enter the server's host alone, and its port under Port. A named instance \
+                 (HOST\\INSTANCE) is reached by its own TCP port: SQL Server Configuration \
+                 Manager shows it under the instance's TCP/IP"
+                    .into(),
+            ));
+        }
         self.ssh = match self.ssh.take() {
             Some(ssh) => ssh.normalized()?,
             None => None,
         };
         // The certificate names the database server; through a tunnel PuriCat reaches it at
-        // 127.0.0.1, so a check of the name would always fail.
-        if self.ssh.is_some() && self.tls == TlsMode::VerifyFull {
+        // 127.0.0.1, so a check of the name would always fail. SQL Server's driver is told the
+        // name to check, the host of the profile, so there it works.
+        if self.ssh.is_some() && self.tls == TlsMode::VerifyFull && self.engine != Engine::Sqlserver
+        {
             return Err(Error::Invalid(
                 "Checking the server's name in its certificate cannot work through an SSH tunnel: \
                  choose “Verify the certificate” or “Require” instead"
@@ -270,6 +292,23 @@ mod tests {
         assert_eq!(p.tls, TlsMode::Prefer);
         assert_eq!(p.connect_timeout_secs, 10);
         assert_eq!(p.bulk_review_rows, 10);
+    }
+
+    #[test]
+    fn sql_server_has_no_read_only_session_to_ask_for() {
+        let mut p = sample();
+        p.engine = Engine::Sqlserver;
+        p.port = 1433;
+        assert!(p.clone().normalized().is_ok());
+        p.read_only = true;
+        let refused = p.clone().normalized().unwrap_err().to_string();
+        assert!(refused.contains("db_datareader"), "{refused}");
+        p.read_only = false;
+        for host in [r"db.example\SQLEXPRESS", "db.example,1433"] {
+            p.host = host.into();
+            let refused = p.clone().normalized().unwrap_err().to_string();
+            assert!(refused.contains("named instance"), "{host}: {refused}");
+        }
     }
 
     #[test]
@@ -362,7 +401,10 @@ mod tests {
             host: "bastion".into(),
             ..Default::default()
         });
-        assert!(p.normalized().is_err());
+        assert!(p.clone().normalized().is_err());
+        p.engine = Engine::Sqlserver;
+        p.port = 1433;
+        assert!(p.normalized().is_ok());
         // A file has no tunnel.
         let lite: ConnectionProfile = serde_json::from_value(serde_json::json!({
             "name": "f", "engine": "sqlite", "file": "/tmp/x.db", "ssh": { "host": "bastion" }

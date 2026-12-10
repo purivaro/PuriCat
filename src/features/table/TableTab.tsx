@@ -26,6 +26,7 @@ import { toast } from "sonner";
 import { EngineTag, EnvBadge } from "../../components/Brand";
 import { Button, IconButton, Segmented, Spinner, StateMessage, Tooltip } from "../../components/ui/primitives";
 import { cn } from "../../lib/cn";
+import { browseOnly } from "../../lib/connection";
 import { errorMessage, ipc, toAppError } from "../../lib/ipc";
 import type { ApplyResult, RowFilter, RowPage, SortSpec } from "../../lib/types";
 import { sessionOf, useConnections } from "../../stores/connections";
@@ -242,13 +243,17 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
 
   const isTable = tab.objectKind === "table";
   const serverReadOnly = connected && session.info.readOnly;
-  const readOnlyReason = !isTable
-    ? "view"
-    : connection?.readOnly || serverReadOnly
-      ? "session"
-      : page && page.primaryKey.length === 0
-        ? "noKey"
-        : null;
+  // SQL Server is browsed and read only in this version: no edits, no filters.
+  const browse = !!connection && browseOnly(connection.engine);
+  const readOnlyReason = browse
+    ? "engine"
+    : !isTable
+      ? "view"
+      : connection?.readOnly || serverReadOnly
+        ? "session"
+        : page && page.primaryKey.length === 0
+          ? "noKey"
+          : null;
   const editable = !!page && readOnlyReason === null;
 
   const save = useCallback(
@@ -287,14 +292,14 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
       } else if (key === "s") {
         e.preventDefault();
         save();
-      } else if (key === "f" && !e.shiftKey && !e.altKey) {
+      } else if (key === "f" && !e.shiftKey && !e.altKey && !browse) {
         e.preventDefault();
         openFilter();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [active, connected, dirty, refresh, save, openFilter]);
+  }, [active, connected, dirty, refresh, save, openFilter, browse]);
 
   if (!connection) {
     return (
@@ -361,7 +366,7 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
           </div>
         </div>
 
-        {page && (
+        {page && !browse && (
           <Tooltip label={`${t("filter.open")} (⌘F)`}>
             <Button
               size="sm"
@@ -493,10 +498,14 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
               loadId={loadId}
               onInspect={setInspect}
               filtered={filters.map((f) => f.column)}
-              onFilter={(f) => {
-                changeFilters([...filters.filter((x) => !sameFilters([x], [f])), f]);
-                setFilterOpen(true);
-              }}
+              onFilter={
+                browse
+                  ? undefined
+                  : (f) => {
+                      changeFilters([...filters.filter((x) => !sameFilters([x], [f])), f]);
+                      setFilterOpen(true);
+                    }
+              }
               editable={editable && !saving}
               pending={pending}
               onChange={commit}

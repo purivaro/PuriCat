@@ -18,6 +18,7 @@ mod postgres;
 pub mod script;
 pub mod smart;
 mod sqlite;
+mod sqlserver;
 pub mod table_design;
 pub mod users;
 pub mod write;
@@ -222,6 +223,14 @@ pub enum Session {
     MySql(mysql::MySqlSession),
     Postgres(Box<postgres::PgSession>),
     Sqlite(Box<sqlite::SqliteSession>),
+    SqlServer(Box<sqlserver::SqlServerSession>),
+}
+
+/// What SQL Server cannot do yet in this version.
+fn not_for_sqlserver() -> Error {
+    Error::Unsupported(
+        "Not available for SQL Server yet: this version connects, browses and reads rows".into(),
+    )
 }
 
 /// The first rows of a query that was only tried, with how long that took.
@@ -237,6 +246,7 @@ impl Session {
     /// Connect and verify the credentials by asking the server for its version.
     pub async fn connect(profile: &ConnectionProfile, password: Option<&str>) -> Result<Session> {
         // Through an SSH tunnel, the session dials the tunnel's local end and keeps it open.
+        let named_host = profile.host.clone();
         let (reached, tunnel) = crate::ssh::reach(profile).await?;
         let profile = &reached;
         match profile.engine {
@@ -250,9 +260,18 @@ impl Session {
             Engine::Sqlite => Ok(Session::Sqlite(Box::new(
                 sqlite::SqliteSession::connect(profile).await?,
             ))),
-            Engine::Sqlserver => Err(Error::Unsupported(
-                "SQL Server connections are not implemented yet".into(),
-            )),
+            Engine::Sqlserver => Ok(Session::SqlServer(Box::new(
+                sqlserver::SqlServerSession::connect(profile, password, tunnel, &named_host)
+                    .await?,
+            ))),
+        }
+    }
+
+    /// For what SQL Server cannot do yet, where nothing else would refuse it first.
+    fn refuse_sqlserver(&self) -> Result<()> {
+        match self {
+            Session::SqlServer(_) => Err(not_for_sqlserver()),
+            _ => Ok(()),
         }
     }
 
@@ -261,6 +280,7 @@ impl Session {
             Session::MySql(_) => mysql::CAPABILITIES,
             Session::Postgres(_) => postgres::CAPABILITIES,
             Session::Sqlite(_) => sqlite::CAPABILITIES,
+            Session::SqlServer(_) => sqlserver::CAPABILITIES,
         }
     }
 
@@ -280,6 +300,8 @@ impl Session {
                 s.read_only().await?,
             ),
             Session::Sqlite(s) => (Engine::Sqlite, s.version().await?, None, s.read_only()),
+            // SQL Server has no session that rejects writes (ADR 0032).
+            Session::SqlServer(s) => (Engine::Sqlserver, s.version().await?, s.tls().await?, false),
         };
         Ok(ServerInfo {
             engine,
@@ -296,6 +318,7 @@ impl Session {
             Session::MySql(s) => s.list_databases().await,
             Session::Postgres(s) => s.list_databases().await,
             Session::Sqlite(s) => Ok(s.list_databases()),
+            Session::SqlServer(s) => s.list_databases().await,
         }
     }
 
@@ -305,6 +328,7 @@ impl Session {
             |row: &[Option<String>], i: usize| row.get(i).cloned().flatten().unwrap_or_default();
         let mut options = ddl::DatabaseOptions::default();
         match self {
+            Session::SqlServer(_) => return Err(not_for_sqlserver()),
             Session::MySql(s) => {
                 let rows = s
                     .query_text(
@@ -402,6 +426,7 @@ impl Session {
 
     /// The exact statement `create_database` would run, for the form's preview.
     pub fn create_database_sql(&self, spec: &ddl::NewDatabase) -> Result<String> {
+        self.refuse_sqlserver()?;
         ddl::create_database(self.engine(), spec)
     }
 
@@ -409,6 +434,7 @@ impl Session {
     pub async fn create_database(&self, spec: &ddl::NewDatabase) -> Result<String> {
         let sql = self.create_database_sql(spec)?;
         match self {
+            Session::SqlServer(_) => return Err(not_for_sqlserver()),
             Session::MySql(s) => s.execute_statement(&sql).await?,
             Session::Postgres(s) => s.execute_statement(&sql).await?,
             Session::Sqlite(_) => unreachable!("refused by create_database_sql"),
@@ -425,6 +451,7 @@ impl Session {
         };
         let wanted = [Some(name.to_string())];
         let rows = match self {
+            Session::SqlServer(_) => return Err(not_for_sqlserver()),
             Session::MySql(s) => {
                 s.query_text(
                     "SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME
@@ -458,6 +485,7 @@ impl Session {
         // What a drop would take with it. Best effort: a database that cannot be looked
         // into (PostgreSQL's `template0`, no privilege) is still shown, without the number.
         let counted = match self {
+            Session::SqlServer(_) => return Err(not_for_sqlserver()),
             Session::MySql(s) => {
                 s.query_text(
                     "SELECT CAST(COUNT(*) AS CHAR) FROM information_schema.TABLES
@@ -498,6 +526,7 @@ impl Session {
 
     /// The exact statement `drop_database` would run.
     pub fn drop_database_sql(&self, name: &str) -> Result<String> {
+        self.refuse_sqlserver()?;
         self.refuse_own_database(name, "drop")?;
         ddl::drop_database(self.engine(), name)
     }
@@ -506,6 +535,7 @@ impl Session {
     pub async fn drop_database(&self, name: &str) -> Result<String> {
         let sql = self.drop_database_sql(name)?;
         match self {
+            Session::SqlServer(_) => return Err(not_for_sqlserver()),
             Session::MySql(s) => s.execute_statement(&sql).await?,
             Session::Postgres(s) => {
                 s.release(name).await;
@@ -518,6 +548,7 @@ impl Session {
 
     /// The exact statements `alter_database` would run, in order.
     pub fn alter_database_sql(&self, spec: &ddl::AlterDatabase) -> Result<Vec<String>> {
+        self.refuse_sqlserver()?;
         let statements = ddl::alter_database(self.engine(), spec)?;
         if statements.iter().any(|s| s.contains(" RENAME TO ")) {
             self.refuse_own_database(&spec.name, "rename")?;
@@ -529,6 +560,7 @@ impl Session {
     pub async fn alter_database(&self, spec: &ddl::AlterDatabase) -> Result<Vec<String>> {
         let statements = self.alter_database_sql(spec)?;
         match self {
+            Session::SqlServer(_) => return Err(not_for_sqlserver()),
             Session::MySql(s) => {
                 for sql in &statements {
                     s.execute_statement(sql).await?;
@@ -551,6 +583,7 @@ impl Session {
     pub async fn create_table(&self, spec: &table_design::NewTable) -> Result<Vec<String>> {
         let statements = table_design::create_table(self.engine(), spec)?;
         match self {
+            Session::SqlServer(_) => return Err(not_for_sqlserver()),
             Session::MySql(s) => s.execute_statement(&statements[0]).await?,
             Session::Postgres(s) => {
                 s.execute_on(&spec.table.database, &statements.join(";\n"))
@@ -564,6 +597,7 @@ impl Session {
     /// The indexes of a table, the primary key first.
     pub async fn indexes(&self, table: &TableRef) -> Result<Vec<table_design::IndexInfo>> {
         let rows = match self {
+            Session::SqlServer(_) => return Err(not_for_sqlserver()),
             Session::MySql(s) => {
                 s.query_text(
                     "SELECT INDEX_NAME, CAST(MIN(NON_UNIQUE) AS CHAR), \
@@ -623,6 +657,7 @@ impl Session {
         table: &TableRef,
     ) -> Result<Vec<table_design::ColumnDefinition>> {
         let rows = match self {
+            Session::SqlServer(_) => return Err(not_for_sqlserver()),
             Session::MySql(s) => {
                 s.query_text(
                     "SELECT COLUMN_NAME, CONVERT(COLUMN_TYPE USING utf8mb4), IS_NULLABLE, CONVERT(COLUMN_DEFAULT USING utf8mb4), \
@@ -675,6 +710,7 @@ impl Session {
     /// catalogue queries, whatever the number of tables.
     pub async fn structure(&self, database: &str, schema: Option<&str>) -> Result<compare::Shape> {
         let (objects, columns, indexes, keys) = match self {
+            Session::SqlServer(_) => return Err(not_for_sqlserver()),
             Session::MySql(s) => {
                 let db = || vec![Some(database.to_string())];
                 (
@@ -869,6 +905,7 @@ impl Session {
         table: &TableRef,
     ) -> Result<Vec<table_design::ForeignKeyInfo>> {
         let rows = match self {
+            Session::SqlServer(_) => return Err(not_for_sqlserver()),
             Session::MySql(s) => {
                 s.query_text(
                     "SELECT k.CONSTRAINT_NAME, GROUP_CONCAT(k.COLUMN_NAME ORDER BY k.ORDINAL_POSITION SEPARATOR '\n'), \
@@ -937,6 +974,7 @@ impl Session {
     /// The statements `alter_table` would run: built with what the server says of the
     /// columns now, which a MySQL change of a column says again.
     pub async fn alter_table_sql(&self, spec: &table_design::AlterTable) -> Result<Vec<String>> {
+        self.refuse_sqlserver()?;
         let changes = spec
             .edits
             .iter()
@@ -953,6 +991,7 @@ impl Session {
     pub async fn alter_table(&self, spec: &table_design::AlterTable) -> Result<Vec<String>> {
         let statements = self.alter_table_sql(spec).await?;
         match self {
+            Session::SqlServer(_) => return Err(not_for_sqlserver()),
             Session::MySql(s) => s.execute_statement(&statements[0]).await?,
             Session::Postgres(s) => {
                 s.execute_on(&spec.table.database, &statements.join(";\n"))
@@ -966,6 +1005,7 @@ impl Session {
     /// The sessions on the server. Not for SQLite, which has none.
     pub async fn processes(&self) -> Result<Vec<monitor::Process>> {
         match self {
+            Session::SqlServer(_) => Err(not_for_sqlserver()),
             Session::MySql(s) => s.processes().await,
             Session::Postgres(s) => s.processes().await,
             Session::Sqlite(_) => Err(Error::Unsupported(
@@ -978,6 +1018,7 @@ impl Session {
     pub async fn end_process(&self, id: u64, what: monitor::End) -> Result<String> {
         let sql = monitor::end_sql(self.engine(), id, what)?;
         match self {
+            Session::SqlServer(_) => return Err(not_for_sqlserver()),
             Session::MySql(s) => s.execute_statement(&sql).await?,
             Session::Postgres(s) => s.signal(&sql).await?,
             Session::Sqlite(_) => unreachable!("refused by monitor::end_sql"),
@@ -986,6 +1027,7 @@ impl Session {
     }
 
     pub async fn flush(&self, what: ddl::Flush) -> Result<&'static str> {
+        self.refuse_sqlserver()?;
         let sql = ddl::flush(self.engine(), what)?;
         match self {
             Session::MySql(s) => s.execute_statement(sql).await?,
@@ -1003,6 +1045,7 @@ impl Session {
     ) -> Result<ddl::Definition> {
         use ddl::DefinitionSource::{Catalogue, File, Server};
         let (sql, source) = match self {
+            Session::SqlServer(_) => return Err(not_for_sqlserver()),
             Session::MySql(s) => (s.table_definition(table, kind).await?, Server),
             Session::Postgres(s) => (s.table_definition(table, kind).await?, Catalogue),
             Session::Sqlite(s) => (s.table_definition(table, kind).await?, File),
@@ -1012,6 +1055,7 @@ impl Session {
 
     /// The exact statement `table_change` would run, for the form's preview.
     pub fn table_change_sql(&self, change: &ddl::TableChange) -> Result<String> {
+        self.refuse_sqlserver()?;
         ddl::table_change(self.engine(), change)
     }
 
@@ -1020,6 +1064,7 @@ impl Session {
         let sql = self.table_change_sql(change)?;
         let database = &change.table().database;
         match self {
+            Session::SqlServer(_) => return Err(not_for_sqlserver()),
             Session::MySql(s) => s.execute_statement(&sql).await?,
             // From inside the database that holds the table, not the one the session opened on.
             Session::Postgres(s) => s.execute_on(database, &sql).await?,
@@ -1031,6 +1076,7 @@ impl Session {
     /// The query of a view as it is kept now, to fill the edit form.
     pub async fn view_select(&self, table: &TableRef) -> Result<String> {
         match self {
+            Session::SqlServer(_) => Err(not_for_sqlserver()),
             Session::MySql(s) => s.view_select(table).await,
             Session::Postgres(s) => s.view_select(table).await,
             Session::Sqlite(s) => s.view_select(table).await,
@@ -1039,6 +1085,7 @@ impl Session {
 
     /// The exact statements `save_view` would run, in order, for the form's preview.
     pub fn view_statements_sql(&self, spec: &ddl::ViewSpec) -> Result<Vec<String>> {
+        self.refuse_sqlserver()?;
         ddl::view_statements(self.engine(), spec)
     }
 
@@ -1051,6 +1098,7 @@ impl Session {
     /// no semicolon but a final one: without a semicolon, no second statement can follow.
     pub async fn execute_one(&self, database: &str, sql: &str) -> Result<()> {
         match self {
+            Session::SqlServer(_) => Err(not_for_sqlserver()),
             // With `database` as the default one: that is where MySQL looks for the tables
             // a view's query names without a database.
             Session::MySql(s) => s.execute_in(database, sql).await,
@@ -1064,6 +1112,7 @@ impl Session {
         let statements = self.view_statements_sql(spec)?;
         let database = &spec.table.database;
         match self {
+            Session::SqlServer(_) => return Err(not_for_sqlserver()),
             Session::MySql(_) | Session::Postgres(_) => {
                 self.execute_one(database, &statements[0]).await?
             }
@@ -1126,6 +1175,7 @@ impl Session {
                 "SQLite has no schemas inside a database".into(),
             )),
             Session::Postgres(s) => s.list_schemas(database).await,
+            Session::SqlServer(s) => s.list_schemas(database).await,
         }
     }
 
@@ -1138,6 +1188,7 @@ impl Session {
             Session::MySql(s) => s.list_objects(database).await,
             Session::Postgres(s) => s.list_objects(database, require_schema(schema)?).await,
             Session::Sqlite(s) => s.list_objects(database).await,
+            Session::SqlServer(s) => s.list_objects(database, require_schema(schema)?).await,
         }
     }
 
@@ -1146,6 +1197,7 @@ impl Session {
             Session::MySql(s) => s.describe_table(table).await,
             Session::Postgres(s) => s.describe_table(table).await,
             Session::Sqlite(s) => s.describe_table(table).await,
+            Session::SqlServer(s) => s.describe_table(table).await,
         }
     }
 
@@ -1167,6 +1219,8 @@ impl Session {
             Session::MySql(s) => s.select_page(table, &meta, &filter, &order, req).await?,
             Session::Postgres(s) => s.select_page(table, &meta, &filter, &order, req).await?,
             Session::Sqlite(s) => s.select_page(table, &meta, &filter, &order, req).await?,
+            // Filters are refused for SQL Server by `where_clause`.
+            Session::SqlServer(s) => s.select_page(table, &meta, &order, req).await?,
         };
         Ok(finish_page(meta, raw, order, req, started))
     }
@@ -1189,6 +1243,12 @@ impl Session {
         }
         let engine = self.engine();
         let filter = filter::where_clause(engine, &meta, filters, match_any)?;
+        if let Session::SqlServer(s) = self {
+            return Ok(RowCount {
+                count: s.count(table, stop).await?,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            });
+        }
         let sql = count_sql(engine, table, &filter)?;
         let answer = self
             .scalar_until_stopped(&table.database, &sql, &filter.params, stop)
@@ -1246,6 +1306,7 @@ impl Session {
         mode: find::FindMode,
         stop: &std::sync::atomic::AtomicBool,
     ) -> Result<find::TableFind> {
+        self.refuse_sqlserver()?;
         let started = Instant::now();
         find::check_text(text)?;
         let meta = self.describe_table(table).await?;
@@ -1289,6 +1350,7 @@ impl Session {
         let pattern = find::name_pattern(text)?;
         let sql = find::names_sql(self.engine())?;
         let rows = match self {
+            Session::SqlServer(_) => return Err(not_for_sqlserver()),
             Session::MySql(s) => {
                 let db = Some(database.to_string());
                 s.query_text(sql, &[db.clone(), Some(pattern.clone()), db, Some(pattern)])
@@ -1319,19 +1381,24 @@ impl Session {
         }
         let col = write::column(&meta, column)?;
         let engine = self.engine();
+        let (chars, bytes) = (MAX_FULL_CHARS + 1, MAX_FULL_BYTES + 1);
         let expr = match self {
-            Session::MySql(_) => mysql::cell_expr(col, MAX_FULL_CHARS + 1, MAX_FULL_BYTES + 1)?,
-            Session::Postgres(_) => {
-                postgres::cell_expr(col, MAX_FULL_CHARS + 1, MAX_FULL_BYTES + 1)?
-            }
-            Session::Sqlite(_) => sqlite::cell_expr(col, MAX_FULL_CHARS + 1, MAX_FULL_BYTES + 1)?,
+            Session::SqlServer(_) => sqlserver::cell_expr(col, chars, bytes)?,
+            Session::MySql(_) => mysql::cell_expr(col, chars, bytes)?,
+            Session::Postgres(_) => postgres::cell_expr(col, chars, bytes)?,
+            Session::Sqlite(_) => sqlite::cell_expr(col, chars, bytes)?,
         };
-        let (clause, params) = write::row_clause(engine, &meta, key)?;
-        let sql = format!(
-            "SELECT {expr} FROM {} WHERE {clause}",
-            write::table_name(engine, table)?
-        );
-        let mut rows = self.query_text(&table.database, &sql, &params).await?;
+        let mut rows = match self {
+            Session::SqlServer(s) => s.cell(table, &meta, &expr, key).await?,
+            _ => {
+                let (clause, params) = write::row_clause(engine, &meta, key)?;
+                let sql = format!(
+                    "SELECT {expr} FROM {} WHERE {clause}",
+                    write::table_name(engine, table)?
+                );
+                self.query_text(&table.database, &sql, &params).await?
+            }
+        };
         if rows.len() != 1 {
             return Err(Error::Conflict(
                 "This row is no longer there. Refresh the table.".into(),
@@ -1371,6 +1438,7 @@ impl Session {
         table: &TableRef,
         changes: &write::ChangeSet,
     ) -> Result<Vec<write::Statement>> {
+        self.refuse_sqlserver()?;
         let meta = self.describe_table(table).await?;
         if meta.columns.is_empty() {
             return Err(Error::NotFound(format!("Table {}", table.name)));
@@ -1387,6 +1455,7 @@ impl Session {
         let started = Instant::now();
         let statements = self.plan_changes(table, changes).await?;
         match self {
+            Session::SqlServer(_) => return Err(not_for_sqlserver()),
             Session::MySql(s) => s.apply(&statements, &|_| true).await?,
             Session::Postgres(s) => s.apply(&table.database, &statements, &|_| true).await?,
             Session::Sqlite(s) => s.apply(&statements, &|_| true).await?,
@@ -1399,6 +1468,7 @@ impl Session {
 
     pub fn engine(&self) -> Engine {
         match self {
+            Session::SqlServer(_) => Engine::Sqlserver,
             Session::MySql(_) => Engine::Mysql,
             Session::Postgres(_) => Engine::Postgres,
             Session::Sqlite(_) => Engine::Sqlite,
@@ -1408,6 +1478,7 @@ impl Session {
     /// A connection of its own for one query tab, on `database` (the default one if `None`).
     pub async fn open_console(&self, database: Option<&str>) -> Result<console::Console> {
         match self {
+            Session::SqlServer(_) => Err(not_for_sqlserver()),
             Session::MySql(s) => s.open_console(database).await,
             Session::Postgres(s) => s.open_console(database).await,
             Session::Sqlite(s) => s.open_console(false).await,
@@ -1427,6 +1498,7 @@ impl Session {
     /// Keys a pasted row can be matched on: the primary key first, then unique indexes.
     pub async fn unique_keys(&self, table: &TableRef) -> Result<Vec<smart::UniqueKey>> {
         match self {
+            Session::SqlServer(_) => Err(not_for_sqlserver()),
             Session::MySql(s) => s.unique_keys(table).await,
             Session::Postgres(s) => s.unique_keys(table).await,
             Session::Sqlite(s) => s.unique_keys(table).await,
@@ -1535,6 +1607,7 @@ impl Session {
         params: &[Option<String>],
     ) -> Result<Vec<Vec<Option<String>>>> {
         match self {
+            Session::SqlServer(_) => Err(not_for_sqlserver()),
             Session::MySql(s) => s.query_text(sql, params).await,
             Session::Postgres(s) => s.query_text(database, sql, params).await,
             Session::Sqlite(s) => s.query_text(sql, params).await,
@@ -1580,6 +1653,7 @@ impl Session {
         table: &TableRef,
         request: &smart::PasteRequest,
     ) -> Result<smart::Analysis> {
+        self.refuse_sqlserver()?;
         Ok(self.prepare_paste(table, request).await?.0)
     }
 
@@ -1627,6 +1701,7 @@ impl Session {
         keep_going: &(dyn Fn(usize) -> bool + Send + Sync),
     ) -> Result<()> {
         match self {
+            Session::SqlServer(_) => Err(not_for_sqlserver()),
             Session::MySql(s) => s.apply(statements, keep_going).await,
             Session::Postgres(s) => s.apply(database, statements, keep_going).await,
             Session::Sqlite(s) => s.apply(statements, keep_going).await,
@@ -1756,6 +1831,7 @@ impl Session {
 
     pub async fn close(&self) {
         match self {
+            Session::SqlServer(s) => s.close().await,
             Session::MySql(s) => s.close().await,
             Session::Postgres(s) => s.close().await,
             Session::Sqlite(s) => s.close().await,

@@ -42,7 +42,7 @@ import { toast } from "sonner";
 import { HostKeyButton } from "../../features/connections/HostKeyCheck";
 import { clipboard } from "../../lib/clipboard";
 import { cn } from "../../lib/cn";
-import { fullPlace } from "../../lib/connection";
+import { browseOnly, fullPlace } from "../../lib/connection";
 import { errorMessage, ipc } from "../../lib/ipc";
 import type { ConnectionView, DbObject, FlushKind, Namespace } from "../../lib/types";
 import { type Loadable, nodeKey, sessionOf, useConnections } from "../../stores/connections";
@@ -193,6 +193,7 @@ function Objects({ connection, database, schema, depth, query }: ObjectsProps) {
   const { toggle, loadObjects } = useConnections.getState();
   const activeId = useWorkspace((s) => s.activeId);
   const openTable = useWorkspace((s) => s.openTable);
+  const browse = browseOnly(connection.engine);
 
   if (state?.status !== "ready" || state.items.length === 0) {
     return (
@@ -232,7 +233,7 @@ function Objects({ connection, database, schema, depth, query }: ObjectsProps) {
               }
               onClick={() => toggle(groupKey, !open)}
               menu={
-                g.id === "views" ? (
+                browse ? undefined : g.id === "views" ? (
                   <ContextMenu.Item className={menuItemClass} onSelect={() => useUi.getState().askViewTask({ kind: "new", connection, database, schema })}>
                     <Eye className="size-3.5" /> {t("schema.newView")}
                   </ContextMenu.Item>
@@ -263,47 +264,54 @@ function Objects({ connection, database, schema, depth, query }: ObjectsProps) {
                         <ContextMenu.Item className={menuItemClass} onSelect={() => openTable(connection.id, table, o.kind)}>
                           <Table2 className="size-3.5" /> {t("explorer.openData")}
                         </ContextMenu.Item>
-                        <ContextMenu.Item className={menuItemClass} onSelect={() => ask("definition")}>
-                          <FileCode2 className="size-3.5" /> {t("schema.definition")}
-                        </ContextMenu.Item>
+                        {!browse && (
+                          <ContextMenu.Item className={menuItemClass} onSelect={() => ask("definition")}>
+                            <FileCode2 className="size-3.5" /> {t("schema.definition")}
+                          </ContextMenu.Item>
+                        )}
                         <ContextMenu.Item
                           className={menuItemClass}
                           onSelect={() => void clipboard.write(o.name).then(() => toast.success(t("common.copied")))}
                         >
                           <Copy className="size-3.5" /> {t("explorer.copyName")}
                         </ContextMenu.Item>
-                        <ContextMenu.Separator className={menuSeparatorClass} />
-                        {/* A view's query; a materialized view is stored data and is not edited here. */}
-                        {o.kind === "view" && (
-                          <ContextMenu.Item className={menuItemClass} onSelect={() => useUi.getState().askViewTask({ kind: "edit", connection, table })}>
-                            <SquarePen className="size-3.5" /> {t("schema.editView")}
-                          </ContextMenu.Item>
+                        {/* SQL Server is browsed and read only in this version. */}
+                        {!browse && (
+                          <>
+                            <ContextMenu.Separator className={menuSeparatorClass} />
+                            {/* A view's query; a materialized view is stored data and is not edited here. */}
+                            {o.kind === "view" && (
+                              <ContextMenu.Item className={menuItemClass} onSelect={() => useUi.getState().askViewTask({ kind: "edit", connection, table })}>
+                                <SquarePen className="size-3.5" /> {t("schema.editView")}
+                              </ContextMenu.Item>
+                            )}
+                            {/* SQLite cannot rename a view. */}
+                            {(o.kind === "table" || connection.engine !== "sqlite") && (
+                              <ContextMenu.Item className={menuItemClass} onSelect={() => ask("rename")}>
+                                <PencilLine className="size-3.5" /> {t("schema.renameTable")}
+                              </ContextMenu.Item>
+                            )}
+                            {o.kind === "table" && connection.engine !== "sqlite" && (
+                              <ContextMenu.Item className={menuItemClass} onSelect={() => useUi.getState().askAlterTable({ connection, table })}>
+                                <Columns3 className="size-3.5" /> {t("schema.alterTable")}
+                              </ContextMenu.Item>
+                            )}
+                            {o.kind === "table" && (
+                              <ContextMenu.Item className={menuItemClass} onSelect={() => useUi.getState().askCopy({ connection, table })}>
+                                <CopyPlus className="size-3.5" /> {t("copy.menu")}
+                              </ContextMenu.Item>
+                            )}
+                            {o.kind === "table" && (
+                              <ContextMenu.Item className={menuItemClass} onSelect={() => ask("empty")}>
+                                <Eraser className="size-3.5" /> {t("schema.emptyTable")}
+                              </ContextMenu.Item>
+                            )}
+                            <ContextMenu.Separator className={menuSeparatorClass} />
+                            <ContextMenu.Item className={cn(menuItemClass, menuDangerClass)} onSelect={() => ask("drop")}>
+                              <Trash2 className="size-3.5" /> {t(o.kind === "table" ? "schema.dropTable" : "schema.dropView")}
+                            </ContextMenu.Item>
+                          </>
                         )}
-                        {/* SQLite cannot rename a view. */}
-                        {(o.kind === "table" || connection.engine !== "sqlite") && (
-                          <ContextMenu.Item className={menuItemClass} onSelect={() => ask("rename")}>
-                            <PencilLine className="size-3.5" /> {t("schema.renameTable")}
-                          </ContextMenu.Item>
-                        )}
-                        {o.kind === "table" && connection.engine !== "sqlite" && (
-                          <ContextMenu.Item className={menuItemClass} onSelect={() => useUi.getState().askAlterTable({ connection, table })}>
-                            <Columns3 className="size-3.5" /> {t("schema.alterTable")}
-                          </ContextMenu.Item>
-                        )}
-                        {o.kind === "table" && (
-                          <ContextMenu.Item className={menuItemClass} onSelect={() => useUi.getState().askCopy({ connection, table })}>
-                            <CopyPlus className="size-3.5" /> {t("copy.menu")}
-                          </ContextMenu.Item>
-                        )}
-                        {o.kind === "table" && (
-                          <ContextMenu.Item className={menuItemClass} onSelect={() => ask("empty")}>
-                            <Eraser className="size-3.5" /> {t("schema.emptyTable")}
-                          </ContextMenu.Item>
-                        )}
-                        <ContextMenu.Separator className={menuSeparatorClass} />
-                        <ContextMenu.Item className={cn(menuItemClass, menuDangerClass)} onSelect={() => ask("drop")}>
-                          <Trash2 className="size-3.5" /> {t(o.kind === "table" ? "schema.dropTable" : "schema.dropView")}
-                        </ContextMenu.Item>
                       </>
                     }
                   />
@@ -325,6 +333,7 @@ function Schemas({ connection, database, depth, query }: Omit<ObjectsProps, "sch
   const expanded = useConnections((s) => s.expanded);
   const objects = useConnections((s) => s.objects);
   const { toggle, loadSchemas, loadObjects } = useConnections.getState();
+  const browse = browseOnly(connection.engine);
 
   if (state?.status !== "ready" || state.items.length === 0) {
     return (
@@ -361,7 +370,7 @@ function Schemas({ connection, database, depth, query }: Omit<ObjectsProps, "sch
               }}
               menu={
                 <>
-                  {!schema.system && (
+                  {!schema.system && !browse && (
                     <ContextMenu.Item
                       className={menuItemClass}
                       onSelect={() => useUi.getState().askFind({ connection, database, schema: schema.name })}
@@ -369,7 +378,7 @@ function Schemas({ connection, database, depth, query }: Omit<ObjectsProps, "sch
                       <TextSearch className="size-3.5" /> {t("find.menu")}
                     </ContextMenu.Item>
                   )}
-                  {!schema.system && (
+                  {!schema.system && !browse && (
                     <ContextMenu.Item
                       className={menuItemClass}
                       onSelect={() => useUi.getState().askCompare({ connection, database, schema: schema.name })}
@@ -378,12 +387,12 @@ function Schemas({ connection, database, depth, query }: Omit<ObjectsProps, "sch
                     </ContextMenu.Item>
                   )}
                   {/* The server's own schemas are shown, not added to. */}
-                  {!schema.system && (
+                  {!schema.system && !browse && (
                     <ContextMenu.Item className={menuItemClass} onSelect={() => useUi.getState().askNewTable({ connection, database, schema: schema.name })}>
                       <Grid2x2Plus className="size-3.5" /> {t("schema.newTable")}
                     </ContextMenu.Item>
                   )}
-                  {!schema.system && (
+                  {!schema.system && !browse && (
                     <ContextMenu.Item
                       className={menuItemClass}
                       onSelect={() => useUi.getState().askViewTask({ kind: "new", connection, database, schema: schema.name })}
@@ -419,7 +428,9 @@ function Databases({ connection, query }: { connection: ConnectionView; query: s
   const schemas = useConnections((s) => s.schemas);
   const { toggle, loadDatabases, loadSchemas, loadObjects } = useConnections.getState();
   const hasSchemas = session.status === "connected" && session.info.capabilities.schemas;
-  const manageable = connection.engine !== "sqlite";
+  // SQL Server is browsed and read only in this version.
+  const browse = browseOnly(connection.engine);
+  const manageable = connection.engine !== "sqlite" && !browse;
 
   if (state?.status !== "ready" || state.items.length === 0) {
     return (
@@ -468,13 +479,17 @@ function Databases({ connection, query }: { connection: ConnectionView; query: s
               }}
               menu={
                 <>
-                  <ContextMenu.Item className={menuItemClass} onSelect={() => useWorkspace.getState().openSql(connection.id, db.name)}>
-                    <TerminalSquare className="size-3.5" /> {t("sql.newQuery")}
-                  </ContextMenu.Item>
-                  <ContextMenu.Item className={menuItemClass} onSelect={() => openSqlFile(connection.id, db.name)}>
-                    <FileCode2 className="size-3.5" /> {t("explorer.openSqlFile")}
-                  </ContextMenu.Item>
-                  {!db.system && (
+                  {!browse && (
+                    <>
+                      <ContextMenu.Item className={menuItemClass} onSelect={() => useWorkspace.getState().openSql(connection.id, db.name)}>
+                        <TerminalSquare className="size-3.5" /> {t("sql.newQuery")}
+                      </ContextMenu.Item>
+                      <ContextMenu.Item className={menuItemClass} onSelect={() => openSqlFile(connection.id, db.name)}>
+                        <FileCode2 className="size-3.5" /> {t("explorer.openSqlFile")}
+                      </ContextMenu.Item>
+                    </>
+                  )}
+                  {!db.system && !browse && (
                     <ContextMenu.Item className={menuItemClass} onSelect={() => useUi.getState().askFind({ connection, database: db.name, schema: null })}>
                       <TextSearch className="size-3.5" /> {t("find.menu")}
                     </ContextMenu.Item>
@@ -491,7 +506,7 @@ function Databases({ connection, query }: { connection: ConnectionView; query: s
                       <Grid2x2Plus className="size-3.5" /> {t("schema.newTable")}
                     </ContextMenu.Item>
                   )}
-                  {!hasSchemas && !db.system && (
+                  {!hasSchemas && !db.system && !browse && (
                     <ContextMenu.Item
                       className={menuItemClass}
                       onSelect={() => useUi.getState().askViewTask({ kind: "new", connection, database: db.name, schema: null })}
@@ -523,7 +538,7 @@ function Databases({ connection, query }: { connection: ConnectionView; query: s
                       )}
                     </>
                   )}
-                  <ContextMenu.Separator className={menuSeparatorClass} />
+                  {!browse && <ContextMenu.Separator className={menuSeparatorClass} />}
                   <ContextMenu.Item
                     className={menuItemClass}
                     onSelect={() => void clipboard.write(db.name).then(() => toast.success(t("common.copied")))}
@@ -571,6 +586,8 @@ function ConnectionNode({ connection, query }: { connection: ConnectionView; que
   const { openConnectionDialog, askDelete } = useUi.getState();
   const connected = session.status === "connected";
   const open = expandedFlag && session.status !== "idle";
+  // SQL Server is browsed and read only in this version.
+  const tools = connected && !browseOnly(connection.engine);
 
   const openNode = async () => {
     toggle(key, true);
@@ -618,30 +635,30 @@ function ConnectionNode({ connection, query }: { connection: ConnectionView; que
                 <Plug className="size-3.5" /> {t("explorer.connect")}
               </ContextMenu.Item>
             )}
-            {connected && (
+            {tools && (
               <ContextMenu.Item className={menuItemClass} onSelect={() => useWorkspace.getState().openSql(connection.id, null)}>
                 <TerminalSquare className="size-3.5" /> {t("sql.newQuery")}
                 <span className="ml-auto pl-4 text-xs text-fg-subtle">⌘T</span>
               </ContextMenu.Item>
             )}
             {/* A SQLite connection is one file: there is no database to create inside it. */}
-            {connected && connection.engine !== "sqlite" && (
+            {tools && connection.engine !== "sqlite" && (
               <ContextMenu.Item className={menuItemClass} onSelect={() => useUi.getState().askNewDatabase(connection)}>
                 <DatabaseZap className="size-3.5" /> {t("schema.newDatabase")}
               </ContextMenu.Item>
             )}
-            {connected && (
+            {tools && (
               <ContextMenu.Item className={menuItemClass} onSelect={() => openSqlFile(connection.id, null)}>
                 <FileCode2 className="size-3.5" /> {t("explorer.openSqlFile")}
               </ContextMenu.Item>
             )}
             {/* A SQLite file has no accounts: whoever can read the file can read the database. */}
-            {connected && connection.engine !== "sqlite" && (
+            {tools && connection.engine !== "sqlite" && (
               <ContextMenu.Item className={menuItemClass} onSelect={() => useUi.getState().askUsers(connection)}>
                 <UsersRound className="size-3.5" /> {t("users.menu")}
               </ContextMenu.Item>
             )}
-            {connected && connection.engine !== "sqlite" && (
+            {tools && connection.engine !== "sqlite" && (
               <ContextMenu.Item className={menuItemClass} onSelect={() => useUi.getState().askSessions(connection)}>
                 <Activity className="size-3.5" /> {t("sessions.menu")}
               </ContextMenu.Item>

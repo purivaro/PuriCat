@@ -28,6 +28,7 @@ import { UsersDialog } from "./features/schema/UsersDialog";
 import { ViewDialog } from "./features/schema/ViewDialog";
 import { UpdateDialog } from "./features/updates/UpdateDialog";
 import i18n from "./i18n";
+import { browseOnly } from "./lib/connection";
 import { errorMessage, ipc } from "./lib/ipc";
 import { newQueryTarget } from "./lib/newQuery";
 import { useConnections } from "./stores/connections";
@@ -237,12 +238,14 @@ export default function App() {
         // New query on the connection of the tab in front, or the only one that is connected.
         t: () => {
           const workspace = useWorkspace.getState();
-          const sessions = useConnections.getState().sessions;
-          const open = Object.keys(sessions).filter((id) => sessions[id]?.status === "connected");
+          const { sessions, connections } = useConnections.getState();
+          const connected = connections.filter((c) => sessions[c.id]?.status === "connected");
+          // SQL Server has no query tab yet.
+          const open = connected.filter((c) => !browseOnly(c.engine)).map((c) => c.id);
           const target = newQueryTarget(workspace.tabs, workspace.activeId, open);
           if (target) workspace.openSql(target.connectionId, target.database);
           // Several are open and none is in front: the button at the end of the tabs asks which.
-          else toast.info(i18n.t(open.length > 1 ? "sql.chooseConnection" : "sql.needConnection"));
+          else toast.info(i18n.t(open.length > 1 ? "sql.chooseConnection" : connected.length > 0 ? "sql.browseOnly" : "sql.needConnection"));
         },
       };
       const action = !e.shiftKey && actions[e.key.toLowerCase()];

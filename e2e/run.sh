@@ -2,6 +2,8 @@
 # End-to-end smoke test: real window, real IPC, real local MySQL + PostgreSQL, and a SQLite file.
 #
 #   e2e/run.sh            run the test
+#   MSSQL_SA_PASSWORD=… e2e/run.sh   also the "sqlserver" stage, on the local SQL Server
+#                         container of TESTING.md (MSSQL_CONTAINER, MSSQL_PORT to change them)
 #   SHOTS=1 e2e/run.sh    also save a screenshot of the window at each stage (macOS)
 #   KEEP_DB=1 e2e/run.sh  leave the `puricat_e2e` demo databases in place afterwards
 #   SMOKE=<file> e2e/run.sh   inject another script (a part of smoke.js, while working on it);
@@ -78,6 +80,8 @@ cleanup() {
     pkill -f "$ROOT/target/debug/puricat" 2>/dev/null || true
     lsof -ti tcp:1420 2>/dev/null | xargs kill 2>/dev/null || true
   fi
+  # After the app: its sessions would hold the login.
+  if [ -n "${MSSQL_E2E_PASSWORD:-}" ]; then mssql_drop >/dev/null 2>&1 || true; fi
 }
 trap cleanup EXIT
 
@@ -110,6 +114,28 @@ CFG
   # "ED25519 SHA256:…", as the app shows it.
   SSH_FINGERPRINT=$(ssh-keygen -lf "$WORK/sshd/host.pub" | awk '{ gsub(/[()]/, "", $NF); print $NF " " $2 }')
   sed -i '' -e "s|__SSH_PORT__|$SSH_PORT|g" -e "s|__SSH_KEY__|$WORK/sshd/client|g" -e "s|__SSH_FINGERPRINT__|$SSH_FINGERPRINT|g" "$WORK/smoke.js"
+fi
+
+# SQL Server, for the "sqlserver" stage: a database and a login of the test's own (a reader of
+# that database only, with a password made for this run), on the local container that
+# $MSSQL_SA_PASSWORD opens. Without it the stage is skipped.
+if [ -n "${MSSQL_SA_PASSWORD:-}" ]; then
+  MSSQL_CONTAINER=${MSSQL_CONTAINER:-puricat-mssql}
+  mssql() { docker exec -i -e SQLCMDPASSWORD="$MSSQL_SA_PASSWORD" "$MSSQL_CONTAINER" /opt/mssql-tools18/bin/sqlcmd -S localhost -U sa -C -b -i /dev/stdin; }
+  mssql_drop() {
+    mssql <<'SQL'
+DECLARE @kill nvarchar(max) = N'';
+SELECT @kill += N'KILL ' + CONVERT(nvarchar(10), session_id) + N';' FROM sys.dm_exec_sessions WHERE login_name = N'puricat_e2e';
+EXEC (@kill);
+IF DB_ID(N'puricat_e2e') IS NOT NULL BEGIN ALTER DATABASE puricat_e2e SET SINGLE_USER WITH ROLLBACK IMMEDIATE; DROP DATABASE puricat_e2e; END;
+IF SUSER_ID(N'puricat_e2e') IS NOT NULL DROP LOGIN puricat_e2e;
+SQL
+  }
+  MSSQL_E2E_PASSWORD="E2e-$(openssl rand -hex 12)"
+  mssql_drop >/dev/null
+  printf "CREATE DATABASE puricat_e2e\nGO\nCREATE LOGIN puricat_e2e WITH PASSWORD = '%s', CHECK_POLICY = OFF\nGO\nUSE puricat_e2e\nGO\nCREATE USER puricat_e2e FOR LOGIN puricat_e2e\nALTER ROLE db_datareader ADD MEMBER puricat_e2e\nGO\n" "$MSSQL_E2E_PASSWORD" | mssql >/dev/null
+  mssql <"$ROOT/e2e/fixtures/sqlserver.sql" >/dev/null
+  sed -i '' -e "s|__MSSQL_PORT__|${MSSQL_PORT:-1433}|g" -e "s|__MSSQL_PASSWORD__|$MSSQL_E2E_PASSWORD|g" "$WORK/smoke.js"
 fi
 
 if [ -z "${APP:-}" ] && lsof -ti tcp:1420 >/dev/null 2>&1; then

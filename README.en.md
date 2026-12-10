@@ -22,7 +22,7 @@
 
 ![PuriCat: a PostgreSQL table next to the AI agent, which has read the data and proposed a change that waits for approval](docs/images/hero.png)
 
-> **Early development (v0.5).** PuriCat connects to **MySQL** and **PostgreSQL** servers and opens **SQLite** files, and has been tested on **macOS on Apple Silicon** only. There is no Windows or Linux build yet. Until you trust it, use it on data you can afford to lose or with a read-only account. [STATUS.md](STATUS.md) lists every feature and how it was tested.
+> **Early development (v0.5).** PuriCat connects to **MySQL** and **PostgreSQL** servers, browses **SQL Server** databases and opens **SQLite** files, and has been tested on **macOS on Apple Silicon** only. There is no Windows or Linux build yet. Until you trust it, use it on data you can afford to lose or with a read-only account. [STATUS.md](STATUS.md) lists every feature and how it was tested.
 
 ## Download
 
@@ -110,6 +110,10 @@ Open a `.db`, `.sqlite` or `.sqlite3` file — an app's data, a project's databa
 
 Turn on *Connect through an SSH server* in a connection and give the server: a host name, an address or an alias of your `~/.ssh/config`. PuriCat opens the tunnel with your computer's own `ssh`, so your keys, your agent and your SSH settings apply as in a terminal. It uses keys only and never asks for an SSH password. The first time, it shows the server's key fingerprint for you to compare with the one the server's administrator gives you, and connects only after you trust it; a server whose key has changed is refused. A server you reach through a jump host (`ProxyJump`) is trusted once in Terminal instead (`ssh` to it and accept its key), because PuriCat could only read its key directly.
 
+### SQL Server, to look at the data
+
+Connect to SQL Server 2012 or later with a SQL Server login, directly or through SSH, and browse its databases, schemas, tables and views: rows page by page, sorted, a long value in full, an exact count. That is all for now: query tabs, editing and the other tools come later, and the menus offer only what works. SQL Server has no read-only session for PuriCat to ask for, so use an account that can only read, such as a member of `db_datareader`. [What works for SQL Server, and its limits](DATABASE_COMPATIBILITY.md#sql-server--browsing-adr-0032).
+
 ### English and Thai, light and dark
 
 ![The same screen in Thai with the dark theme](docs/images/thai-dark.png)
@@ -126,7 +130,7 @@ The threat model, and the limits of each of these, are in [SECURITY.md](SECURITY
 
 ## Not there yet
 
-SQL Server, restoring a backup over an existing database, encrypted backups, and Windows or Linux builds are planned but not built. The [roadmap](ROADMAP.md) has the order.
+Query tabs and editing for SQL Server, restoring a backup over an existing database, encrypted backups, and Windows or Linux builds are planned but not built. The [roadmap](ROADMAP.md) has the order.
 
 ## Build from source
 
@@ -139,7 +143,7 @@ pnpm tauri build    # make PuriCat.app and a .dmg
 pnpm check          # type-check, unit tests, cargo fmt, clippy, cargo test
 ```
 
-Tests against real MySQL and PostgreSQL servers and real SQLite files, and the end-to-end test that drives the real window, are described in [TESTING.md](TESTING.md).
+Tests against real MySQL, PostgreSQL and SQL Server servers and real SQLite files, and the end-to-end test that drives the real window, are described in [TESTING.md](TESTING.md).
 
 A release is made by pushing a tag such as `v0.2.0`: [`.github/workflows/release.yml`](.github/workflows/release.yml) builds the universal macOS app and attaches it to the release. It also publishes the package and the manifest that installed apps update from, signed with the key in the `TAURI_SIGNING_PRIVATE_KEY` secret ([ADR 0020](docs/adr/0020-in-app-updates.md)); a tagged build fails without it. If the Apple signing secrets (`APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, `APPLE_TEAM_ID`) are set on the repository, the app is signed and notarized; without them (in a fork, for example) it is only ad-hoc signed. [`scripts/release-mac.sh`](scripts/release-mac.sh) makes the same download by hand on a Mac that has the Developer ID in its keychain; v0.1.0 was published that way, before the secrets were set.
 

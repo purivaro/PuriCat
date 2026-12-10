@@ -9,7 +9,7 @@ Status on 2026-11-19. Labels: **Implemented & verified** (a test against a real 
 | MySQL | 9.3.0 (local) | Untested, including 8.x, 5.7 and MariaDB |
 | PostgreSQL | 16.13 (local) | Untested |
 | SQLite | 3.46.0 (the library compiled into the app); files made by that same library | Files written by other versions or other programs: untested |
-| SQL Server | — | No adapter |
+| SQL Server | 2022 Developer Edition (16.0.4335.5) on Linux, in a local container. 2022 Standard Edition (16.0.4135.4) on Windows: tried by hand, browsing only | Untested: 2012 to 2019, 2025, Azure SQL. Before 2012: refused |
 
 Only these versions have been exercised. Nothing is claimed for older, newer or compatible-protocol servers (MariaDB, Aurora, CockroachDB and similar).
 
@@ -19,25 +19,25 @@ SQLite has its own section, "SQLite — a database file", further down: what app
 
 | Feature | MySQL | PostgreSQL | SQL Server |
 |---|---|---|---|
-| Connect with user name and password | Implemented & verified | Implemented & verified | Planned (Phase 2b) |
-| Fast, specific connection errors | Implemented & verified (refused, unknown user) | Implemented & verified (refused, unknown database) | Planned (Phase 2b) |
-| TLS `prefer` (default) | Implemented & verified (local; session encrypted) | Implemented & verified (local; session not encrypted) | Planned (Phase 2b) |
-| TLS `disable` / `require` / `verify-ca` / `verify-full`, custom CA | Implemented, not yet verified | Implemented, not yet verified | Planned (Phase 2b) |
-| Server-enforced read-only session | Implemented & verified | Implemented & verified | Planned (Phase 2b) |
-| SSH tunnel (the system's `ssh`, [ADR 0031](docs/adr/0031-ssh-tunnels-through-system-ssh.md)) | Implemented & verified (the system's `sshd` on 127.0.0.1: connect, query, cancel, backup, restore) | Implemented & verified (the same) | Planned (Phase 2b) |
-| Several open connections at once, mixed engines | Implemented & verified | Implemented & verified | — |
-| List databases | Implemented & verified | Implemented & verified | Planned (Phase 2b) |
-| List schemas | Not applicable (no schemas inside a database) | Implemented & verified | Planned (Phase 2b) |
-| List tables and views | Implemented & verified | Implemented & verified | Planned (Phase 2b) |
-| Materialized views | Not applicable | Implemented & verified (listed) | — |
+| Connect with user name and password | Implemented & verified | Implemented & verified | Implemented & verified (SQL Server's own login) |
+| Fast, specific connection errors | Implemented & verified (refused, unknown user) | Implemented & verified (refused, unknown database) | Implemented & verified (refused, wrong password, unknown database, certificate not trusted, name not in the certificate) |
+| TLS `prefer` (default) | Implemented & verified (local; session encrypted) | Implemented & verified (local; session not encrypted) | Implemented & verified (local; session encrypted) |
+| TLS `disable` / `require` / `verify-ca` / `verify-full`, custom CA | Implemented, not yet verified | Implemented, not yet verified | Implemented & verified (local, every mode, with a certificate signed by a test CA; `verify-ca` checks the name too, [ADR 0032](docs/adr/0032-sql-server.md)) |
+| Server-enforced read-only session | Implemented & verified | Implemented & verified | Not available: SQL Server has no such session, and a read-only profile is refused ([ADR 0032](docs/adr/0032-sql-server.md)) |
+| SSH tunnel (the system's `ssh`, [ADR 0031](docs/adr/0031-ssh-tunnels-through-system-ssh.md)) | Implemented & verified (the system's `sshd` on 127.0.0.1: connect, query, cancel, backup, restore) | Implemented & verified (the same) | Implemented & verified (the same `sshd`: connect, browse; `verify-full` checks the profile's host through the tunnel). By hand: through a Windows SSH server to a SQL Server on another machine |
+| Several open connections at once, mixed engines | Implemented & verified | Implemented & verified | Implemented, not yet verified |
+| List databases | Implemented & verified | Implemented & verified | Implemented & verified |
+| List schemas | Not applicable (no schemas inside a database) | Implemented & verified | Implemented & verified |
+| List tables and views | Implemented & verified | Implemented & verified | Implemented & verified |
+| Materialized views | Not applicable | Implemented & verified (listed) | Not applicable (an indexed view is listed as a view) |
 | Procedures, functions, indexes in the explorer | Planned (Phase 2b) | Planned (Phase 2b) | Planned (Phase 2b) |
-| Describe table (columns, types, defaults, primary key, generated flag) | Implemented & verified | Implemented & verified | Planned (Phase 2b) |
-| Browse rows: page, sort | Implemented & verified | Implemented & verified | Planned (Phase 2b) |
-| Browse rows of a view | Implemented & verified | Implemented & verified | Planned (Phase 2b) |
-| Filter rows by conditions on columns (see "Row filter") | Implemented & verified | Implemented & verified | Planned (Phase 2b) |
-| Composite primary keys, names needing quotes | Implemented & verified | Implemented & verified | Planned (Phase 2b) |
-| One cell read whole, by the row's primary key (a value the page shows shortened) | Implemented & verified | Implemented & verified | Planned (Phase 2b) |
-| Exact row count, asked for by the user and stoppable (of the table, or of the rows a filter leaves) | Implemented & verified | Implemented & verified | Planned (Phase 2b) |
+| Describe table (columns, types, defaults, primary key, generated flag) | Implemented & verified | Implemented & verified | Implemented & verified |
+| Browse rows: page, sort | Implemented & verified | Implemented & verified | Implemented & verified |
+| Browse rows of a view | Implemented & verified | Implemented & verified | Implemented & verified |
+| Filter rows by conditions on columns (see "Row filter") | Implemented & verified | Implemented & verified | Not in this version (refused) |
+| Composite primary keys, names needing quotes | Implemented & verified | Implemented & verified | Implemented & verified for a composite key (`datetime` and `varchar`); quoting of names unit-tested only |
+| One cell read whole, by the row's primary key (a value the page shows shortened) | Implemented & verified | Implemented & verified | Implemented & verified |
+| Exact row count, asked for by the user and stoppable (of the table, or of the rows a filter leaves) | Implemented & verified | Implemented & verified | Implemented & verified (of the table; stopped while blocked by a lock, the connection reused) |
 | Keyset pagination | Planned (Phase 2b) | Planned (Phase 2b) | Planned (Phase 2b) |
 | Cancellation of browse and catalogue queries; reconnect of the pooled session | Planned (Phase 2b) | Planned (Phase 2b) | Planned (Phase 2b) |
 | Edit rows of a table with a primary key (UPDATE by complete key) | Implemented & verified | Implemented & verified | Planned (Phase 3) |
@@ -712,18 +712,56 @@ The same operators as the other engines, with "all" or "any" of the conditions a
 - A file in WAL mode opened read-only needs its `-wal` and `-shm` files to be readable (and, if they do not exist yet, the folder to be writable); otherwise SQLite reports that it cannot open the file. This case has not been tested.
 - An encrypted (SQLCipher) file should be refused as "not a SQLite database, or it is encrypted"; only a plain non-database file was tested.
 
-## SQL Server — Planned (Phase 2b)
+## SQL Server — browsing ([ADR 0032](docs/adr/0032-sql-server.md))
 
-Nothing is implemented beyond identifier quoting (`[name]`, unit-tested) and the engine value in saved profiles. The connection dialog shows SQL Server as unavailable, and the backend returns an `unsupported` error for it.
+Connect (directly or through an SSH tunnel), browse databases, schemas, tables and views, read pages of rows, read one cell whole, count a table. Verified against SQL Server 2022 on Linux in a local container, in the backend and through the window. Nothing else: the backend refuses the rest as not available for SQL Server yet, and the UI hides it for a SQL Server connection.
 
-Plan:
+**Connecting.**
 
-- Driver: `tiberius`, subject to evaluating its maintenance cadence and its TLS and authentication options ([ADR 0003](docs/adr/0003-database-drivers.md)).
-- Testing needs a disposable SQL Server instance. The development machine has no Docker, so this is a blocker ([ROADMAP.md](ROADMAP.md)).
-- Namespaces: databases → schemas → objects, as in PostgreSQL.
-- Rendering to text will need per-type `CONVERT` styles (for example for `datetime2`, `money`, `varbinary`); to be designed and tested.
-- The write path (`db::write`) and Smart Paste (`db::smart`) have no SQL Server statements yet. When they do, Smart Paste will likewise match rows first and run plain `INSERT` and `UPDATE` statements; `MERGE` will not be used blindly ([ADR 0014](docs/adr/0014-smart-paste-match-then-write.md)). Planned.
-- The SQL console has no SQL Server path either. The statement scanner (`db::script`) knows the MySQL and PostgreSQL lexical rules only; bracketed identifiers, `GO` batches and T-SQL transaction statements are not handled. Planned.
+- SQL Server's own login (user name and password); the driver is `tiberius` with rustls.
+- The host and the port only. A named instance (`HOST\INSTANCE`) is reached by its own TCP port, which SQL Server Configuration Manager shows; `HOST\INSTANCE` and `HOST,PORT` are refused with that advice. The SQL Server Browser is not asked.
+- SQL Server 2012 (11.0) or later: pages need `OFFSET … FETCH`. An older server is refused with the version it gave.
+- A server that sends the login on to another address (Azure SQL's gateway) is reported with that address, not followed.
+- No read-only profile: SQL Server has no read-only session to ask for, so a profile marked read-only is refused. Sign in with an account that can only read, such as a member of `db_datareader`.
+
+**TLS.** SQL Server encrypts the login in every mode, so the server always presents a certificate.
+
+| Mode | The session | The certificate |
+|---|---|---|
+| `disable` | Not encrypted after the login | Not checked |
+| `prefer` | Encrypted if the server agrees | Not checked |
+| `require` | Encrypted | Not checked |
+| `verify-ca`, `verify-full` | Encrypted | Checked against the CA file given, or the system's roots, and against the host's name |
+
+The driver checks the name whenever it verifies, so `verify-ca` behaves as `verify-full`. Through an SSH tunnel the name checked is the profile's host, so `verify-full` works there, unlike on the other engines. rustls speaks only TLS 1.2 and 1.3 with ECDHE and AEAD ciphers: a server that offers only TLS 1.0 or 1.1, or only CBC suites (an unpatched Windows Server 2012 R2, for example), cannot be reached at all, since the login is always encrypted. Not tried.
+
+**Values.** Rendered as text by the server ([ADR 0004](docs/adr/0004-server-side-text-rendering.md)):
+
+| Type | Shown as |
+|---|---|
+| `datetime` | Style 121: `2026-12-01 09:30:00.000` (milliseconds kept) |
+| `smalldatetime` | Style 120: `2026-12-01 09:30:00` |
+| `date`, `time`, `datetime2`, `datetimeoffset` | Their default text, at the column's precision |
+| `money`, `smallmoney` | Style 2: four decimal places, as stored |
+| `decimal`, `numeric`, integers | Every digit |
+| `float`, `real` | Written by PuriCat from the number, shortest form that reads back the same |
+| `bit` | `1` or `0` |
+| `binary`, `varbinary`, `image`, `rowversion` | `0x` and hex; the first 24 bytes on a page, all of it when the cell is opened |
+| `uniqueidentifier` | Upper case, as SQL Server writes it |
+| `xml`, `sql_variant` | Their text |
+| `hierarchyid`, `geometry`, `geography` | Their own `ToString()` (`/1/2/`, `POINT (100.5 13.75)`) |
+| An alias type (`CREATE TYPE … FROM`) | As its base type |
+
+The live test reads `datetime`, `smalldatetime`, `datetime2`, `date`, `time`, `datetimeoffset`, `money`, `decimal`, `bigint`, `int`, `float`, `real`, `bit`, `varbinary`, `rowversion`, `uniqueidentifier`, `nvarchar`, `varchar`, `geography`, an alias type and a computed column. The others in the table (`smallmoney`, `numeric`, `tinyint`, `smallint`, `binary`, `nchar`, `char`, `xml`, `sql_variant`, `hierarchyid`, `geometry`, and the old `text`, `ntext` and `image`) take the same paths, untested.
+
+Text outside the BMP (emoji) is shown as stored; half of one — where the server cut a preview, or in old rows — is shown as U+FFFD instead of failing the page. A `varchar` column cannot hold an emoji at all: what was saved into one is already `?` on the server, and is shown as such.
+
+A table without a primary key, and a view, are paged in the server's own order (`ORDER BY (SELECT NULL)`) unless a column is sorted; such a page is not stable while rows change. A cell is read whole by the row's primary key, each part of the key turned back into its own type.
+
+**Not in this version:** the SQL console and query tabs, row filters, editing, Smart Paste and imports, schema changes, definitions, indexes and keys in the tree, structure compare, server sessions, users, find in database, backups, and the AI assistant's access. Planned, each with its own record:
+
+- The SQL console needs T-SQL's own rules: a batch is split on `GO` by the client; bracketed names; a statement's rows affected come in its `DONE` token; `@@TRANCOUNT` after a batch tells whether a transaction was left open; a running statement is stopped with the protocol's attention, as the count is now. Its guard must classify T-SQL (`MERGE`, `OUTPUT`, `EXEC`) before anything runs against a production profile.
+- The write path and Smart Paste will match rows first and run plain `INSERT` and `UPDATE` statements; `MERGE` will not be used blindly ([ADR 0014](docs/adr/0014-smart-paste-match-then-write.md)).
 - Backups: `BACKUP DATABASE` writes to a path on the server, not the client ([BACKUP_RESTORE.md](BACKUP_RESTORE.md)).
 
 **Integrated authentication.** Windows integrated authentication from macOS is only plausible through Kerberos/GSSAPI with a ticket obtained by `kinit` on a machine that can reach the domain's KDC. This is unverified with any driver. Until tested, the only SQL Server authentication PuriCat will claim is SQL login (user name and password). Microsoft Entra ID authentication has not been evaluated.

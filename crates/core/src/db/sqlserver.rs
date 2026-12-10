@@ -1,0 +1,959 @@
+//! SQL Server, through `tiberius` ([ADR 0032](../../../../docs/adr/0032-sql-server.md)).
+//!
+//! This slice connects (directly or through an SSH tunnel), lists databases, schemas,
+//! tables and views, describes a table, and reads pages of its rows as text. Nothing here
+//! writes, and there is no SQL console for SQL Server yet.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use futures_util::TryStreamExt;
+use tiberius::{AuthMethod, Client, ColumnData, Config, EncryptionLevel, QueryItem, ToSql};
+use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
+use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
+
+use super::write::CellValue;
+use super::{
+    ident, Capabilities, ColumnMeta, DbObject, Namespace, ObjectKind, Order, PageRequest,
+    TableMeta, TableRef, ValueKind, MAX_BINARY_BYTES, MAX_CELL_CHARS,
+};
+use crate::model::{ConnectionProfile, TlsMode};
+use crate::{Error, Result};
+
+pub const CAPABILITIES: Capabilities = Capabilities {
+    schemas: true,
+    // Most DDL can be rolled back in SQL Server.
+    transactional_ddl: true,
+    // SQL Server has OUTPUT, not RETURNING.
+    returning: false,
+};
+
+/// SQL Server 2012 (11.0) is the first with `OFFSET … FETCH`, which pages rely on.
+const MIN_MAJOR: u32 = 11;
+const MAX_CONNECTIONS: usize = 4;
+const SYSTEM_DATABASES: &[&str] = &["master", "model", "msdb", "tempdb"];
+const SYSTEM_SCHEMAS: &[&str] = &["sys", "INFORMATION_SCHEMA", "guest"];
+
+type Conn = Client<Compat<TcpStream>>;
+
+pub struct SqlServerSession {
+    config: Config,
+    timeout: Duration,
+    tls: TlsMode,
+    /// Connections not in use. At most `MAX_CONNECTIONS` exist at once.
+    idle: Mutex<Vec<Conn>>,
+    permits: Semaphore,
+    /// The SSH tunnel the connections dial through, kept open with the session.
+    _tunnel: Option<Box<crate::ssh::Tunnel>>,
+}
+
+/// One connection taken from the session; back to the idle list when dropped, unless the
+/// connection failed below the SQL level.
+struct Lease<'a> {
+    session: &'a SqlServerSession,
+    conn: Option<Conn>,
+    broken: bool,
+    _permit: tokio::sync::SemaphorePermit<'a>,
+}
+
+impl Lease<'_> {
+    fn conn(&mut self) -> &mut Conn {
+        self.conn
+            .as_mut()
+            .expect("a lease holds its connection until dropped")
+    }
+}
+
+impl Drop for Lease<'_> {
+    fn drop(&mut self) {
+        if let (false, Some(conn)) = (self.broken, self.conn.take()) {
+            if let Ok(mut idle) = self.session.idle.lock() {
+                idle.push(conn);
+            }
+        }
+    }
+}
+
+impl SqlServerSession {
+    /// `named_host` is the database's host as the profile names it: through a tunnel the
+    /// profile's host is the tunnel's local end, and a certificate is checked against this.
+    pub async fn connect(
+        profile: &ConnectionProfile,
+        password: Option<&str>,
+        tunnel: Option<crate::ssh::Tunnel>,
+        named_host: &str,
+    ) -> Result<Self> {
+        let timeout = Duration::from_secs(profile.connect_timeout_secs as u64);
+        let config = config(profile, password, named_host, timeout);
+        // Connect once before anything else, to report the real reason it failed.
+        let first = match Box::pin(open(&config, timeout, profile.tls)).await {
+            Ok(conn) => conn,
+            Err(e) => {
+                return Err(match &tunnel {
+                    Some(t) => t.explain_failed_connect(e).await,
+                    None => e,
+                })
+            }
+        };
+        let session = SqlServerSession {
+            config,
+            timeout,
+            tls: profile.tls,
+            idle: Mutex::new(vec![first]),
+            permits: Semaphore::new(MAX_CONNECTIONS),
+            _tunnel: tunnel.map(Box::new),
+        };
+        let (version, major) = session.product_version().await?;
+        if major < MIN_MAJOR {
+            return Err(Error::Unsupported(format!(
+                "This server is SQL Server {version}. PuriCat needs SQL Server 2012 (11.0) or later"
+            )));
+        }
+        Ok(session)
+    }
+
+    async fn lease(&self) -> Result<Lease<'_>> {
+        let permit = self
+            .permits
+            .acquire()
+            .await
+            .map_err(|_| Error::Database("The connection was closed".into()))?;
+        let pooled = self.idle.lock().ok().and_then(|mut idle| idle.pop());
+        let conn = match pooled {
+            Some(conn) => conn,
+            // Boxed: the driver's connect is a large future, and would otherwise be part of
+            // every session call's own, on the stack of whoever awaits it.
+            None => Box::pin(open(&self.config, self.timeout, self.tls)).await?,
+        };
+        Ok(Lease {
+            session: self,
+            conn: Some(conn),
+            broken: false,
+            _permit: permit,
+        })
+    }
+
+    /// Rows of text: every column of `sql` must be text, or a number that `text_of` reads.
+    async fn rows(&self, sql: &str, params: &[&dyn ToSql]) -> Result<Vec<Vec<Option<String>>>> {
+        let mut lease = self.lease().await?;
+        let result = read_rows(lease.conn(), sql, params).await;
+        if let Err(e) = &result {
+            lease.broken = below_sql(e);
+        }
+        result.map_err(error)
+    }
+
+    async fn first_text(&self, sql: &str, params: &[&dyn ToSql]) -> Result<Option<String>> {
+        Ok(self
+            .rows(sql, params)
+            .await?
+            .into_iter()
+            .next()
+            .and_then(|row| row.into_iter().next().flatten()))
+    }
+
+    /// `"16.0.4335.5"` and its major version.
+    async fn product_version(&self) -> Result<(String, u32)> {
+        let version = self
+            .first_text(
+                "SELECT CONVERT(nvarchar(128), SERVERPROPERTY('ProductVersion'))",
+                &[],
+            )
+            .await?
+            .unwrap_or_default();
+        let major = major(&version);
+        Ok((version, major))
+    }
+
+    /// The release, build and edition: `2022 (16.0.4335.5) Developer Edition (64-bit)`; the
+    /// engine's name goes before it where it is shown, as for the other engines.
+    pub async fn version(&self) -> Result<String> {
+        let (number, major) = self.product_version().await?;
+        let edition = self
+            .first_text(
+                "SELECT CONVERT(nvarchar(128), SERVERPROPERTY('Edition'))",
+                &[],
+            )
+            .await?
+            .unwrap_or_default();
+        let release = match major {
+            11 => "2012",
+            12 => "2014",
+            13 => "2016",
+            14 => "2017",
+            15 => "2019",
+            16 => "2022",
+            17 => "2025",
+            _ => "",
+        };
+        let version = if release.is_empty() {
+            format!("{number} {edition}")
+        } else {
+            format!("{release} ({number}) {edition}")
+        };
+        Ok(version.trim().to_string())
+    }
+
+    /// Whether this session is encrypted. Reading it needs `VIEW SERVER STATE` (2019 and
+    /// earlier) or `VIEW SERVER PERFORMANCE STATE`; without it, not reported.
+    pub async fn tls(&self) -> Result<Option<bool>> {
+        let answer = self
+            .first_text(
+                "SELECT CONVERT(nvarchar(10), encrypt_option) FROM sys.dm_exec_connections \
+                 WHERE session_id = @@SPID",
+                &[],
+            )
+            .await;
+        Ok(match answer {
+            Ok(Some(v)) => Some(v.eq_ignore_ascii_case("TRUE")),
+            _ => None,
+        })
+    }
+
+    pub async fn list_databases(&self) -> Result<Vec<Namespace>> {
+        let rows = self
+            .rows(
+                "SELECT name FROM sys.databases WHERE HAS_DBACCESS(name) = 1 ORDER BY name",
+                &[],
+            )
+            .await?;
+        let mut out: Vec<Namespace> = rows
+            .into_iter()
+            .filter_map(|r| r.into_iter().next().flatten())
+            .map(|name| Namespace {
+                system: SYSTEM_DATABASES.contains(&name.to_ascii_lowercase().as_str()),
+                name,
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            (a.system, a.name.to_lowercase()).cmp(&(b.system, b.name.to_lowercase()))
+        });
+        Ok(out)
+    }
+
+    /// The schemas of a database, without the fixed database roles' schemas.
+    pub async fn list_schemas(&self, database: &str) -> Result<Vec<Namespace>> {
+        let db = ident::sqlserver(database)?;
+        let rows = self
+            .rows(
+                &format!("SELECT name FROM {db}.sys.schemas WHERE schema_id < 16384 ORDER BY name"),
+                &[],
+            )
+            .await?;
+        let mut out: Vec<Namespace> = rows
+            .into_iter()
+            .filter_map(|r| r.into_iter().next().flatten())
+            .map(|name| Namespace {
+                system: SYSTEM_SCHEMAS.contains(&name.as_str()),
+                name,
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            (a.system, a.name.to_lowercase()).cmp(&(b.system, b.name.to_lowercase()))
+        });
+        Ok(out)
+    }
+
+    pub async fn list_objects(&self, database: &str, schema: &str) -> Result<Vec<DbObject>> {
+        let db = ident::sqlserver(database)?;
+        let rows = self
+            .rows(
+                &format!(
+                    "SELECT o.name, CONVERT(nvarchar(2), o.type) FROM {db}.sys.all_objects o \
+                     JOIN {db}.sys.schemas s ON s.schema_id = o.schema_id \
+                     WHERE s.name = @P1 AND o.type IN ('U', 'V') ORDER BY o.name"
+                ),
+                &[&schema],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| {
+                let mut r = r.into_iter();
+                let name = r.next().flatten()?;
+                let kind = match r.next().flatten().as_deref().map(str::trim) {
+                    Some("U") => ObjectKind::Table,
+                    _ => ObjectKind::View,
+                };
+                Some(DbObject { name, kind })
+            })
+            .collect())
+    }
+
+    pub async fn describe_table(&self, table: &TableRef) -> Result<TableMeta> {
+        let schema = super::require_schema(table.schema.as_deref())?;
+        let db = ident::sqlserver(&table.database)?;
+        // OBJECT_ID takes the three-part name as text, quoted the same way.
+        let object = format!(
+            "{db}.{}.{}",
+            ident::sqlserver(schema)?,
+            ident::sqlserver(&table.name)?
+        );
+        let rows = self
+            .rows(
+                &format!(
+                    "SELECT c.name, ut.name, COALESCE(st.name, ut.name), \
+                       CONVERT(nvarchar(10), c.max_length), CONVERT(nvarchar(10), c.precision), \
+                       CONVERT(nvarchar(10), c.scale), CONVERT(nvarchar(1), c.is_nullable), \
+                       dc.definition, CONVERT(nvarchar(1), c.is_identity), \
+                       CONVERT(nvarchar(1), c.is_computed), CONVERT(nvarchar(1), ut.is_assembly_type), \
+                       CONVERT(nvarchar(1), CASE WHEN pk.column_id IS NULL THEN 0 ELSE 1 END) \
+                     FROM {db}.sys.columns c \
+                     JOIN {db}.sys.types ut ON ut.user_type_id = c.user_type_id \
+                     LEFT JOIN {db}.sys.types st ON st.user_type_id = c.system_type_id \
+                     LEFT JOIN {db}.sys.default_constraints dc ON dc.object_id = c.default_object_id \
+                     LEFT JOIN ( \
+                       SELECT ic.column_id FROM {db}.sys.indexes i \
+                       JOIN {db}.sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+                       WHERE i.object_id = OBJECT_ID(@P1) AND i.is_primary_key = 1 \
+                     ) pk ON pk.column_id = c.column_id \
+                     WHERE c.object_id = OBJECT_ID(@P1) ORDER BY c.column_id"
+                ),
+                &[&object.as_str()],
+            )
+            .await?;
+        let mut columns = Vec::with_capacity(rows.len());
+        for r in rows {
+            let field = |i: usize| r.get(i).cloned().flatten().unwrap_or_default();
+            let number = |i: usize| field(i).parse::<i64>().unwrap_or(0);
+            let flag = |i: usize| field(i) == "1";
+            let user_type = field(1);
+            let system_type = field(2).to_ascii_lowercase();
+            let clr = flag(10);
+            let data_type = if user_type.eq_ignore_ascii_case(&system_type) {
+                spelled(&system_type, number(3), number(4), number(5))
+            } else {
+                // An alias type: the name it was declared with.
+                user_type.clone()
+            };
+            let kind = if clr {
+                ValueKind::Other
+            } else {
+                value_kind(&system_type)
+            };
+            let generated = flag(8) || flag(9) || system_type == "timestamp";
+            columns.push(ColumnMeta {
+                name: field(0),
+                data_type,
+                kind,
+                nullable: flag(6),
+                default: r.get(7).cloned().flatten(),
+                primary_key: flag(11),
+                generated,
+                // Rows are read only in this version.
+                editable: false,
+                base_type: if clr { user_type } else { system_type },
+            });
+        }
+        let primary_key = self.primary_key(&db, &object).await?;
+        let estimated_rows = self
+            .first_text(
+                &format!(
+                    "SELECT CONVERT(nvarchar(30), SUM(p.rows)) FROM {db}.sys.partitions p \
+                     WHERE p.object_id = OBJECT_ID(@P1) AND p.index_id IN (0, 1)"
+                ),
+                &[&object.as_str()],
+            )
+            .await?
+            .and_then(|n| n.parse().ok());
+        Ok(TableMeta {
+            columns,
+            primary_key,
+            estimated_rows,
+        })
+    }
+
+    /// Primary key columns in key order.
+    async fn primary_key(&self, db: &str, object: &str) -> Result<Vec<String>> {
+        let rows = self
+            .rows(
+                &format!(
+                    "SELECT c.name FROM {db}.sys.indexes i \
+                     JOIN {db}.sys.index_columns ic ON ic.object_id = i.object_id AND ic.index_id = i.index_id \
+                     JOIN {db}.sys.columns c ON c.object_id = ic.object_id AND c.column_id = ic.column_id \
+                     WHERE i.object_id = OBJECT_ID(@P1) AND i.is_primary_key = 1 ORDER BY ic.key_ordinal"
+                ),
+                &[&object],
+            )
+            .await?;
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| r.into_iter().next().flatten())
+            .collect())
+    }
+
+    /// `exprs` of the row whose primary key is `key` (as the page showed it), as text.
+    pub async fn cell(
+        &self,
+        table: &TableRef,
+        meta: &TableMeta,
+        expr: &str,
+        key: &[CellValue],
+    ) -> Result<Vec<Vec<Option<String>>>> {
+        let (clause, values) = key_clause(meta, key)?;
+        let sql = format!("SELECT {expr} FROM {} WHERE {clause}", name(table)?);
+        let params: Vec<&dyn ToSql> = values.iter().map(|v| v as &dyn ToSql).collect();
+        self.rows(&sql, &params).await
+    }
+
+    pub async fn select_page(
+        &self,
+        table: &TableRef,
+        meta: &TableMeta,
+        order: &Order,
+        req: &PageRequest,
+    ) -> Result<Vec<Vec<Option<String>>>> {
+        let sql = page_sql(table, meta, order)?;
+        let offset = req.offset as i64;
+        let fetch = req.limit as i64 + 1;
+        self.rows(&sql, &[&offset, &fetch]).await
+    }
+
+    /// Every row of a table, counted by the server. Setting `stop` cancels it there.
+    pub async fn count(&self, table: &TableRef, stop: &AtomicBool) -> Result<u64> {
+        let sql = format!(
+            "SELECT CONVERT(nvarchar(30), COUNT_BIG(*)) FROM {}",
+            name(table)?
+        );
+        let mut lease = self.lease().await?;
+        let answer = {
+            let counting = read_rows(lease.conn(), &sql, &[]);
+            tokio::pin!(counting);
+            loop {
+                tokio::select! {
+                    answer = &mut counting => break Some(answer),
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                        if stop.load(Ordering::Relaxed) {
+                            break None;
+                        }
+                    }
+                }
+            }
+        };
+        match answer {
+            // The request is still running on the server: tell it to stop, and wait for it.
+            None => {
+                if lease.conn().cancel_query().await.is_err() {
+                    lease.broken = true;
+                }
+                Err(Error::Conflict("Cancelled".into()))
+            }
+            Some(Err(e)) => {
+                lease.broken = below_sql(&e);
+                Err(error(e))
+            }
+            Some(Ok(rows)) => rows
+                .into_iter()
+                .next()
+                .and_then(|r| r.into_iter().next().flatten())
+                .and_then(|n| n.parse().ok())
+                .ok_or_else(|| {
+                    Error::Database("The server did not answer the count with a number".into())
+                }),
+        }
+    }
+
+    pub async fn close(&self) {
+        let conns: Vec<Conn> = match self.idle.lock() {
+            Ok(mut idle) => idle.drain(..).collect(),
+            Err(_) => Vec::new(),
+        };
+        for conn in conns {
+            let _ = conn.close().await;
+        }
+    }
+}
+
+fn config(
+    profile: &ConnectionProfile,
+    password: Option<&str>,
+    named_host: &str,
+    timeout: Duration,
+) -> Config {
+    let mut config = Config::new();
+    config.host(&profile.host);
+    config.port(profile.port);
+    config.authentication(AuthMethod::sql_server(
+        &profile.username,
+        password.unwrap_or_default(),
+    ));
+    if let Some(db) = &profile.database {
+        config.database(db);
+    }
+    config.application_name("PuriCat");
+    config.handshake_timeout(Some(timeout));
+    // Half of a character outside the BMP (an emoji) becomes U+FFFD instead of failing the
+    // whole result: the server cuts a preview by UTF-16 units, so it can end inside one, and
+    // old rows can hold half of one.
+    config.lossy_utf16_decoding(true);
+    // SQL Server encrypts the login in every case, so a certificate is always presented.
+    // Without "verify", it is not checked, as with the other engines' `prefer` and `require`
+    // (servers commonly use the self-signed certificate they made themselves).
+    match profile.tls {
+        TlsMode::Disable => {
+            config.encryption(EncryptionLevel::Off);
+            config.trust_cert();
+        }
+        TlsMode::Prefer => {
+            config.encryption(EncryptionLevel::On);
+            config.trust_cert();
+        }
+        TlsMode::Require => {
+            config.encryption(EncryptionLevel::Required);
+            config.trust_cert();
+        }
+        // The driver always checks the name too; through a tunnel, against the host the
+        // profile names rather than the tunnel's local end.
+        TlsMode::VerifyCa | TlsMode::VerifyFull => {
+            config.encryption(EncryptionLevel::Required);
+            if let Some(ca) = &profile.tls_ca_path {
+                config.trust_cert_ca(ca);
+            }
+            config.hostname_in_certificate(named_host);
+        }
+    }
+    config
+}
+
+/// One new connection, within `timeout`.
+async fn open(config: &Config, timeout: Duration, tls: TlsMode) -> Result<Conn> {
+    let connecting = async {
+        let tcp = TcpStream::connect(config.get_addr())
+            .await
+            .map_err(|e| Error::Database(e.to_string()))?;
+        let _ = tcp.set_nodelay(true);
+        Client::connect(config.clone(), tcp.compat_write())
+            .await
+            .map_err(|e| connect_error(e, tls))
+    };
+    match tokio::time::timeout(timeout, connecting).await {
+        Ok(result) => result,
+        Err(_) => Err(Error::Database(format!(
+            "No response from the server after {} seconds",
+            timeout.as_secs()
+        ))),
+    }
+}
+
+async fn read_rows(
+    conn: &mut Conn,
+    sql: &str,
+    params: &[&dyn ToSql],
+) -> std::result::Result<Vec<Vec<Option<String>>>, tiberius::error::Error> {
+    let mut stream = if params.is_empty() {
+        conn.simple_query(sql).await?
+    } else {
+        conn.query(sql, params).await?
+    };
+    let mut out = Vec::new();
+    while let Some(item) = stream.try_next().await? {
+        if let QueryItem::Row(row) = item {
+            out.push(row.cells().map(|(_, data)| text_of(data)).collect());
+        }
+    }
+    Ok(out)
+}
+
+/// A value as text. Pages ask the server to render nearly every column as text; floating
+/// point numbers come as numbers, written here in their shortest exact form.
+fn text_of(data: &ColumnData<'_>) -> Option<String> {
+    match data {
+        ColumnData::String(v) => v.as_ref().map(|s| s.to_string()),
+        ColumnData::F64(v) => v.map(|n| n.to_string()),
+        ColumnData::F32(v) => v.map(|n| n.to_string()),
+        ColumnData::I64(v) => v.map(|n| n.to_string()),
+        ColumnData::I32(v) => v.map(|n| n.to_string()),
+        ColumnData::I16(v) => v.map(|n| n.to_string()),
+        ColumnData::U8(v) => v.map(|n| n.to_string()),
+        ColumnData::Bit(v) => v.map(|b| if b { "1" } else { "0" }.to_string()),
+        ColumnData::Binary(v) => v.as_ref().map(|b| {
+            use std::fmt::Write;
+            b.iter()
+                .fold(String::with_capacity(b.len() * 2), |mut s, byte| {
+                    let _ = write!(s, "{byte:02X}");
+                    s
+                })
+        }),
+        ColumnData::Guid(v) => v.map(|g| g.to_string().to_uppercase()),
+        other => Some(format!("{other:?}")),
+    }
+}
+
+/// `[database].[schema].[table]`.
+fn name(table: &TableRef) -> Result<String> {
+    let schema = super::require_schema(table.schema.as_deref())?;
+    Ok(format!(
+        "{}.{}.{}",
+        ident::sqlserver(&table.database)?,
+        ident::sqlserver(schema)?,
+        ident::sqlserver(&table.name)?
+    ))
+}
+
+fn page_sql(table: &TableRef, meta: &TableMeta, order: &Order) -> Result<String> {
+    let mut exprs = Vec::with_capacity(meta.columns.len());
+    for c in &meta.columns {
+        // One unit more than the preview shows, so a cut value can be told from a short one.
+        exprs.push(cell_expr(c, MAX_CELL_CHARS + 1, MAX_BINARY_BYTES + 1)?);
+    }
+    let mut parts = Vec::with_capacity(order.len());
+    for (col, desc) in order {
+        parts.push(format!(
+            "{}{}",
+            ident::sqlserver(col)?,
+            if *desc { " DESC" } else { "" }
+        ));
+    }
+    // OFFSET needs an ORDER BY; without a sort or a key, the order is the server's.
+    let order_by = if parts.is_empty() {
+        "(SELECT NULL)".to_string()
+    } else {
+        parts.join(", ")
+    };
+    Ok(format!(
+        "SELECT {} FROM {} ORDER BY {order_by} OFFSET @P1 ROWS FETCH NEXT @P2 ROWS ONLY",
+        exprs.join(", "),
+        name(table)?
+    ))
+}
+
+/// `[id] = CONVERT(int, @P1) AND …`: the row with this primary key. Each value is the text
+/// the page showed, turned back into the column's type so that the key's index is used.
+fn key_clause(meta: &TableMeta, key: &[CellValue]) -> Result<(String, Vec<String>)> {
+    if meta.primary_key.is_empty() {
+        return Err(Error::Unsupported(
+            "This table has no primary key, so one row cannot be addressed".into(),
+        ));
+    }
+    let mut parts = Vec::with_capacity(meta.primary_key.len());
+    let mut values = Vec::with_capacity(meta.primary_key.len());
+    for (i, pk) in meta.primary_key.iter().enumerate() {
+        let c = meta
+            .columns
+            .iter()
+            .find(|c| &c.name == pk)
+            .ok_or_else(|| Error::NotFound(format!("Column {pk}")))?;
+        let value = key
+            .iter()
+            .find(|v| &v.column == pk)
+            .and_then(|v| v.value.as_deref())
+            .ok_or_else(|| Error::Invalid(format!("The row's key has no value for {pk}")))?;
+        let p = format!("@P{}", i + 1);
+        let col = ident::sqlserver(pk)?;
+        let base = c.base_type.as_str();
+        // An alias type is spelled with its own name, which CONVERT does not take.
+        let system = c.data_type == base || c.data_type.starts_with(&format!("{base}("));
+        parts.push(match base {
+            "char" | "varchar" | "nchar" | "nvarchar" => format!("{col} = {p}"),
+            "datetime" => format!("{col} = CONVERT(datetime, {p}, 121)"),
+            "smalldatetime" => format!("{col} = CONVERT(smalldatetime, {p}, 120)"),
+            "binary" | "varbinary" | "timestamp" => {
+                format!("{col} = CONVERT(varbinary(max), {p}, 2)")
+            }
+            "tinyint" | "smallint" | "int" | "bigint" | "decimal" | "numeric" | "float"
+            | "real" | "money" | "smallmoney" | "bit" | "uniqueidentifier" | "date" | "time"
+            | "datetime2" | "datetimeoffset"
+                if system =>
+            {
+                format!("{col} = CONVERT({}, {p})", c.data_type)
+            }
+            // Anything else is compared as the page rendered it: slower, but exact.
+            _ => format!(
+                "{} = {p}",
+                cell_expr(c, super::MAX_CELL_CHARS + 1, super::MAX_BINARY_BYTES + 1)?
+            ),
+        });
+        let value = match base {
+            "binary" | "varbinary" | "timestamp" => value.trim_start_matches("0x"),
+            _ => value,
+        };
+        values.push(value.to_string());
+    }
+    Ok((parts.join(" AND "), values))
+}
+
+/// The major version of `"16.0.4335.5"`; 0 when it cannot be read.
+fn major(version: &str) -> u32 {
+    version
+        .split('.')
+        .next()
+        .and_then(|m| m.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// One column as the text the grid shows, rendered by the server: at most `chars`
+/// characters, or `bytes` bytes as hex. `float` and `real` come as numbers (`text_of`).
+pub(super) fn cell_expr(c: &ColumnMeta, chars: usize, bytes: usize) -> Result<String> {
+    let col = ident::sqlserver(&c.name)?;
+    let text = |styled: String| format!("LEFT({styled}, {chars})");
+    Ok(match c.base_type.as_str() {
+        "float" | "real" => col,
+        "binary" | "varbinary" | "image" | "timestamp" => {
+            format!("CONVERT(varchar(max), SUBSTRING({col}, 1, {bytes}), 2)")
+        }
+        // `121` keeps the milliseconds; the default style would print `Dec 10 2026  9:15PM`.
+        "datetime" => text(format!("CONVERT(nvarchar(max), {col}, 121)")),
+        "smalldatetime" => text(format!("CONVERT(nvarchar(max), {col}, 120)")),
+        // Four decimal places, as stored; the default style rounds to two.
+        "money" | "smallmoney" => text(format!("CONVERT(nvarchar(max), {col}, 2)")),
+        _ if c.kind == ValueKind::Other && !is_plain_other(&c.base_type) => {
+            // CLR types (hierarchyid, geometry, geography): their own text form.
+            text(format!("{col}.ToString()"))
+        }
+        _ => text(format!("CONVERT(nvarchar(max), {col})")),
+    })
+}
+
+/// Types of the `Other` kind that convert to text directly.
+fn is_plain_other(base_type: &str) -> bool {
+    matches!(base_type, "sql_variant")
+}
+
+/// The type as SQL Server spells it in a definition.
+fn spelled(system_type: &str, max_length: i64, precision: i64, scale: i64) -> String {
+    let length = |per_char: i64| {
+        if max_length == -1 {
+            "max".to_string()
+        } else {
+            (max_length / per_char).to_string()
+        }
+    };
+    match system_type {
+        "char" | "varchar" | "binary" | "varbinary" => format!("{system_type}({})", length(1)),
+        "nchar" | "nvarchar" => format!("{system_type}({})", length(2)),
+        "decimal" | "numeric" => format!("{system_type}({precision},{scale})"),
+        "datetime2" | "time" | "datetimeoffset" => format!("{system_type}({scale})"),
+        other => other.to_string(),
+    }
+}
+
+fn value_kind(system_type: &str) -> ValueKind {
+    match system_type {
+        "tinyint" | "smallint" | "int" | "bigint" | "decimal" | "numeric" | "float" | "real"
+        | "money" | "smallmoney" => ValueKind::Number,
+        "char" | "varchar" | "nchar" | "nvarchar" | "text" | "ntext" | "uniqueidentifier"
+        | "xml" | "sysname" => ValueKind::Text,
+        "bit" => ValueKind::Bool,
+        "date" | "time" | "datetime" | "datetime2" | "smalldatetime" | "datetimeoffset" => {
+            ValueKind::Temporal
+        }
+        "binary" | "varbinary" | "image" | "timestamp" => ValueKind::Binary,
+        "json" => ValueKind::Json,
+        _ => ValueKind::Other,
+    }
+}
+
+/// The connection itself failed, rather than the server refusing a statement.
+fn below_sql(e: &tiberius::error::Error) -> bool {
+    !matches!(e, tiberius::error::Error::Server(_))
+}
+
+fn error(e: tiberius::error::Error) -> Error {
+    use tiberius::error::Error as E;
+    Error::Database(match e {
+        E::Server(token) => token.message().to_string(),
+        E::Io { message, .. } => message,
+        other => other.to_string(),
+    })
+}
+
+/// What a failed connect says, in the terms of the connection form.
+fn connect_error(e: tiberius::error::Error, tls: TlsMode) -> Error {
+    use tiberius::error::Error as E;
+    match e {
+        E::Tls(message) => {
+            // The driver's own text goes on to name its API; keep only its first sentence.
+            let reason = message
+                .split(". ")
+                .next()
+                .unwrap_or(&message)
+                .trim_end_matches('.');
+            let advice = if matches!(tls, TlsMode::VerifyCa | TlsMode::VerifyFull) {
+                " Many SQL Servers use a certificate they made themselves, which cannot be \
+                 verified: choose “Require” to encrypt without checking it, or give the file of \
+                 the CA that signed it."
+            } else {
+                ""
+            };
+            Error::Database(format!("TLS with the server failed: {reason}.{advice}"))
+        }
+        E::Routing { host, port } => Error::Unsupported(format!(
+            "The server sent PuriCat on to {host}:{port}, which this version does not follow: \
+             connect to that address directly"
+        )),
+        other => error(other),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn column(name: &str, base_type: &str, kind: ValueKind) -> ColumnMeta {
+        ColumnMeta {
+            name: name.into(),
+            data_type: base_type.into(),
+            kind,
+            nullable: true,
+            default: None,
+            primary_key: false,
+            generated: false,
+            editable: false,
+            base_type: base_type.into(),
+        }
+    }
+
+    #[test]
+    fn a_page_asks_the_server_for_text_and_pages_with_offset() {
+        let meta = TableMeta {
+            columns: vec![
+                column("id", "int", ValueKind::Number),
+                column("when", "datetime", ValueKind::Temporal),
+                column("price", "money", ValueKind::Number),
+                column("ratio", "float", ValueKind::Number),
+                column("da]ta", "varbinary", ValueKind::Binary),
+                column("place", "geography", ValueKind::Other),
+                column("any", "sql_variant", ValueKind::Other),
+            ],
+            primary_key: vec!["id".into()],
+            estimated_rows: None,
+        };
+        let table = TableRef {
+            database: "shop".into(),
+            schema: Some("dbo".into()),
+            name: "orders".into(),
+        };
+        let sql = page_sql(&table, &meta, &vec![("id".into(), true)]).unwrap();
+        assert_eq!(
+            sql,
+            "SELECT LEFT(CONVERT(nvarchar(max), [id]), 1001), \
+             LEFT(CONVERT(nvarchar(max), [when], 121), 1001), \
+             LEFT(CONVERT(nvarchar(max), [price], 2), 1001), [ratio], \
+             CONVERT(varchar(max), SUBSTRING([da]]ta], 1, 25), 2), \
+             LEFT([place].ToString(), 1001), LEFT(CONVERT(nvarchar(max), [any]), 1001) \
+             FROM [shop].[dbo].[orders] ORDER BY [id] DESC OFFSET @P1 ROWS FETCH NEXT @P2 ROWS ONLY"
+        );
+        // Without a key or a sort, OFFSET still needs an ORDER BY.
+        let unordered = page_sql(&table, &meta, &Vec::new()).unwrap();
+        assert!(
+            unordered.contains("ORDER BY (SELECT NULL) OFFSET"),
+            "{unordered}"
+        );
+    }
+
+    #[test]
+    fn types_are_spelled_as_in_a_definition() {
+        assert_eq!(spelled("nvarchar", 100, 0, 0), "nvarchar(50)");
+        assert_eq!(spelled("varchar", -1, 0, 0), "varchar(max)");
+        assert_eq!(spelled("decimal", 9, 12, 3), "decimal(12,3)");
+        assert_eq!(spelled("datetime2", 8, 27, 7), "datetime2(7)");
+        assert_eq!(spelled("int", 4, 10, 0), "int");
+        assert_eq!(value_kind("bit"), ValueKind::Bool);
+        assert_eq!(value_kind("datetimeoffset"), ValueKind::Temporal);
+        assert_eq!(value_kind("hierarchyid"), ValueKind::Other);
+    }
+
+    #[test]
+    fn numbers_read_as_text_keep_every_digit() {
+        assert_eq!(text_of(&ColumnData::F64(Some(0.1))).as_deref(), Some("0.1"));
+        assert_eq!(text_of(&ColumnData::F32(Some(0.1))).as_deref(), Some("0.1"));
+        assert_eq!(
+            text_of(&ColumnData::F64(Some(123456.789))).as_deref(),
+            Some("123456.789")
+        );
+        assert_eq!(text_of(&ColumnData::F64(None)), None);
+        assert_eq!(
+            text_of(&ColumnData::Binary(Some(vec![1, 0xAB].into()))).as_deref(),
+            Some("01AB")
+        );
+    }
+
+    #[test]
+    fn a_row_is_found_by_its_key_in_the_keys_own_type() {
+        let mut amount = column("amount", "decimal", ValueKind::Number);
+        amount.data_type = "decimal(12,2)".into();
+        let mut code = column("code", "varchar", ValueKind::Text);
+        code.data_type = "varchar(20)".into();
+        let mut phone = column("phone", "varchar", ValueKind::Text);
+        phone.data_type = "Phone".into();
+        let mut shelf = column("shelf", "int", ValueKind::Number);
+        shelf.data_type = "Shelf".into();
+        let meta = TableMeta {
+            columns: vec![
+                column("at", "datetime", ValueKind::Temporal),
+                amount,
+                code,
+                phone,
+                shelf,
+                column("tag", "varbinary", ValueKind::Binary),
+            ],
+            primary_key: vec![
+                "at".into(),
+                "amount".into(),
+                "code".into(),
+                "phone".into(),
+                "shelf".into(),
+                "tag".into(),
+            ],
+            estimated_rows: None,
+        };
+        let key = |column: &str, value: &str| CellValue {
+            column: column.into(),
+            value: Some(value.into()),
+        };
+        let (clause, values) = key_clause(
+            &meta,
+            &[
+                key("tag", "0x0A0B"),
+                key("shelf", "7"),
+                key("phone", "081"),
+                key("code", "ก-1"),
+                key("amount", "12.50"),
+                key("at", "2026-12-10 21:15:00.000"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            clause,
+            "[at] = CONVERT(datetime, @P1, 121) AND [amount] = CONVERT(decimal(12,2), @P2) \
+             AND [code] = @P3 AND [phone] = @P4 \
+             AND LEFT(CONVERT(nvarchar(max), [shelf]), 1001) = @P5 \
+             AND [tag] = CONVERT(varbinary(max), @P6, 2)"
+        );
+        assert_eq!(
+            values,
+            [
+                "2026-12-10 21:15:00.000",
+                "12.50",
+                "ก-1",
+                "081",
+                "7",
+                "0A0B"
+            ]
+        );
+        let missing = key_clause(&meta, &[key("at", "2026-12-10")]).unwrap_err();
+        assert!(
+            missing.to_string().contains("no value for amount"),
+            "{missing}"
+        );
+        let keyless = TableMeta {
+            primary_key: Vec::new(),
+            ..meta
+        };
+        assert!(matches!(
+            key_clause(&keyless, &[]),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn servers_before_2012_are_told_apart() {
+        assert_eq!(major("16.0.4335.5"), 16);
+        assert_eq!(major("10.50.6000.34"), 10);
+        assert!(major("10.50.6000.34") < MIN_MAJOR);
+        assert!(major("11.0.7001.0") >= MIN_MAJOR);
+        assert_eq!(major(""), 0);
+    }
+}
