@@ -2627,6 +2627,9 @@
       const salesRow = await waitFor(() => inMs("sales"), "its schemas");
       await click(salesRow, "the sales schema");
       const ordersRow = await waitFor(() => inMs("orders"), "the tables of sales");
+      // "Views" starts closed, as on the other engines.
+      const msViews = await waitFor(() => [...(msGroup()?.querySelectorAll("[data-tree-row]") ?? [])].find((r) => rowLabel(r).startsWith("Views (")), "the views group of sales");
+      await click(msViews, "the views of sales");
       await waitFor(() => inMs("big_orders"), "the views of sales");
       const tree = [...msGroup().querySelectorAll("[data-tree-row]")].map(rowLabel);
       // Only what this version does is offered: no query tab, no changes, no other tools.
