@@ -558,7 +558,7 @@ async fn real_claude_code_reads_through_the_link() {
         let project = std::fs::canonicalize(dir.join("site")).unwrap_or(project);
         assert!(
             seen.iter().all(|(client, folder, _)| client.starts_with("claude-code ")
-                && (PathBuf::from(folder) == project || folder.ends_with("/site"))),
+                && (Path::new(folder) == project || folder.ends_with("/site"))),
             "{seen:?}"
         );
     })
