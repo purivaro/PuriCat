@@ -32,3 +32,7 @@ flate2 = "1"
 # SQL Server (TDS), which sqlx does not speak. rustls like the rest of the app; ADR 0032.
 tiberius = { version = "0.13", default-features = false, features = ["tds80", "rustls"] }
 tokio-util = { version = "0.7", features = ["compat"] }
+
+[dev-dependencies]
+# The app's updater makes ring the process's TLS provider; a test connects to SQL Server with it.
+rustls = { version = "0.23", default-features = false, features = ["ring"] }

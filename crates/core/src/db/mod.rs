@@ -974,6 +974,7 @@ impl Session {
     /// The statements `alter_table` would run: built with what the server says of the
     /// columns now, which a MySQL change of a column says again.
     pub async fn alter_table_sql(&self, spec: &table_design::AlterTable) -> Result<Vec<String>> {
+        self.refuse_sqlserver()?;
         let changes = spec
             .edits
             .iter()
@@ -1380,20 +1381,24 @@ impl Session {
         }
         let col = write::column(&meta, column)?;
         let engine = self.engine();
+        let (chars, bytes) = (MAX_FULL_CHARS + 1, MAX_FULL_BYTES + 1);
         let expr = match self {
-            Session::SqlServer(_) => return Err(not_for_sqlserver()),
-            Session::MySql(_) => mysql::cell_expr(col, MAX_FULL_CHARS + 1, MAX_FULL_BYTES + 1)?,
-            Session::Postgres(_) => {
-                postgres::cell_expr(col, MAX_FULL_CHARS + 1, MAX_FULL_BYTES + 1)?
-            }
-            Session::Sqlite(_) => sqlite::cell_expr(col, MAX_FULL_CHARS + 1, MAX_FULL_BYTES + 1)?,
+            Session::SqlServer(_) => sqlserver::cell_expr(col, chars, bytes)?,
+            Session::MySql(_) => mysql::cell_expr(col, chars, bytes)?,
+            Session::Postgres(_) => postgres::cell_expr(col, chars, bytes)?,
+            Session::Sqlite(_) => sqlite::cell_expr(col, chars, bytes)?,
         };
-        let (clause, params) = write::row_clause(engine, &meta, key)?;
-        let sql = format!(
-            "SELECT {expr} FROM {} WHERE {clause}",
-            write::table_name(engine, table)?
-        );
-        let mut rows = self.query_text(&table.database, &sql, &params).await?;
+        let mut rows = match self {
+            Session::SqlServer(s) => s.cell(table, &meta, &expr, key).await?,
+            _ => {
+                let (clause, params) = write::row_clause(engine, &meta, key)?;
+                let sql = format!(
+                    "SELECT {expr} FROM {} WHERE {clause}",
+                    write::table_name(engine, table)?
+                );
+                self.query_text(&table.database, &sql, &params).await?
+            }
+        };
         if rows.len() != 1 {
             return Err(Error::Conflict(
                 "This row is no longer there. Refresh the table.".into(),

@@ -3265,6 +3265,7 @@ dependencies = [
  "futures-util",
  "keyring",
  "rust_xlsxwriter",
+ "rustls",
  "serde",
  "serde_json",
  "sqlx",

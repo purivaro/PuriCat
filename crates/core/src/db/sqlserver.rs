@@ -14,6 +14,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
+use super::write::CellValue;
 use super::{
     ident, Capabilities, ColumnMeta, DbObject, Namespace, ObjectKind, Order, PageRequest,
     TableMeta, TableRef, ValueKind, MAX_BINARY_BYTES, MAX_CELL_CHARS,
@@ -160,11 +161,7 @@ impl SqlServerSession {
             )
             .await?
             .unwrap_or_default();
-        let major = version
-            .split('.')
-            .next()
-            .and_then(|m| m.parse().ok())
-            .unwrap_or(0);
+        let major = major(&version);
         Ok((version, major))
     }
 
@@ -379,6 +376,20 @@ impl SqlServerSession {
             .into_iter()
             .filter_map(|r| r.into_iter().next().flatten())
             .collect())
+    }
+
+    /// `exprs` of the row whose primary key is `key` (as the page showed it), as text.
+    pub async fn cell(
+        &self,
+        table: &TableRef,
+        meta: &TableMeta,
+        expr: &str,
+        key: &[CellValue],
+    ) -> Result<Vec<Vec<Option<String>>>> {
+        let (clause, values) = key_clause(meta, key)?;
+        let sql = format!("SELECT {expr} FROM {} WHERE {clause}", name(table)?);
+        let params: Vec<&dyn ToSql> = values.iter().map(|v| v as &dyn ToSql).collect();
+        self.rows(&sql, &params).await
     }
 
     pub async fn select_page(
@@ -598,9 +609,73 @@ fn page_sql(table: &TableRef, meta: &TableMeta, order: &Order) -> Result<String>
     ))
 }
 
+/// `[id] = CONVERT(int, @P1) AND …`: the row with this primary key. Each value is the text
+/// the page showed, turned back into the column's type so that the key's index is used.
+fn key_clause(meta: &TableMeta, key: &[CellValue]) -> Result<(String, Vec<String>)> {
+    if meta.primary_key.is_empty() {
+        return Err(Error::Unsupported(
+            "This table has no primary key, so one row cannot be addressed".into(),
+        ));
+    }
+    let mut parts = Vec::with_capacity(meta.primary_key.len());
+    let mut values = Vec::with_capacity(meta.primary_key.len());
+    for (i, pk) in meta.primary_key.iter().enumerate() {
+        let c = meta
+            .columns
+            .iter()
+            .find(|c| &c.name == pk)
+            .ok_or_else(|| Error::NotFound(format!("Column {pk}")))?;
+        let value = key
+            .iter()
+            .find(|v| &v.column == pk)
+            .and_then(|v| v.value.as_deref())
+            .ok_or_else(|| Error::Invalid(format!("The row's key has no value for {pk}")))?;
+        let p = format!("@P{}", i + 1);
+        let col = ident::sqlserver(pk)?;
+        let base = c.base_type.as_str();
+        // An alias type is spelled with its own name, which CONVERT does not take.
+        let system = c.data_type == base || c.data_type.starts_with(&format!("{base}("));
+        parts.push(match base {
+            "char" | "varchar" | "nchar" | "nvarchar" => format!("{col} = {p}"),
+            "datetime" => format!("{col} = CONVERT(datetime, {p}, 121)"),
+            "smalldatetime" => format!("{col} = CONVERT(smalldatetime, {p}, 120)"),
+            "binary" | "varbinary" | "timestamp" => {
+                format!("{col} = CONVERT(varbinary(max), {p}, 2)")
+            }
+            "tinyint" | "smallint" | "int" | "bigint" | "decimal" | "numeric" | "float"
+            | "real" | "money" | "smallmoney" | "bit" | "uniqueidentifier" | "date" | "time"
+            | "datetime2" | "datetimeoffset"
+                if system =>
+            {
+                format!("{col} = CONVERT({}, {p})", c.data_type)
+            }
+            // Anything else is compared as the page rendered it: slower, but exact.
+            _ => format!(
+                "{} = {p}",
+                cell_expr(c, super::MAX_CELL_CHARS + 1, super::MAX_BINARY_BYTES + 1)?
+            ),
+        });
+        let value = match base {
+            "binary" | "varbinary" | "timestamp" => value.trim_start_matches("0x"),
+            _ => value,
+        };
+        values.push(value.to_string());
+    }
+    Ok((parts.join(" AND "), values))
+}
+
+/// The major version of `"16.0.4335.5"`; 0 when it cannot be read.
+fn major(version: &str) -> u32 {
+    version
+        .split('.')
+        .next()
+        .and_then(|m| m.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 /// One column as the text the grid shows, rendered by the server: at most `chars`
 /// characters, or `bytes` bytes as hex. `float` and `real` come as numbers (`text_of`).
-fn cell_expr(c: &ColumnMeta, chars: usize, bytes: usize) -> Result<String> {
+pub(super) fn cell_expr(c: &ColumnMeta, chars: usize, bytes: usize) -> Result<String> {
     let col = ident::sqlserver(&c.name)?;
     let text = |styled: String| format!("LEFT({styled}, {chars})");
     Ok(match c.base_type.as_str() {
@@ -783,5 +858,92 @@ mod tests {
             text_of(&ColumnData::Binary(Some(vec![1, 0xAB].into()))).as_deref(),
             Some("01AB")
         );
+    }
+
+    #[test]
+    fn a_row_is_found_by_its_key_in_the_keys_own_type() {
+        let mut amount = column("amount", "decimal", ValueKind::Number);
+        amount.data_type = "decimal(12,2)".into();
+        let mut code = column("code", "varchar", ValueKind::Text);
+        code.data_type = "varchar(20)".into();
+        let mut phone = column("phone", "varchar", ValueKind::Text);
+        phone.data_type = "Phone".into();
+        let mut shelf = column("shelf", "int", ValueKind::Number);
+        shelf.data_type = "Shelf".into();
+        let meta = TableMeta {
+            columns: vec![
+                column("at", "datetime", ValueKind::Temporal),
+                amount,
+                code,
+                phone,
+                shelf,
+                column("tag", "varbinary", ValueKind::Binary),
+            ],
+            primary_key: vec![
+                "at".into(),
+                "amount".into(),
+                "code".into(),
+                "phone".into(),
+                "shelf".into(),
+                "tag".into(),
+            ],
+            estimated_rows: None,
+        };
+        let key = |column: &str, value: &str| CellValue {
+            column: column.into(),
+            value: Some(value.into()),
+        };
+        let (clause, values) = key_clause(
+            &meta,
+            &[
+                key("tag", "0x0A0B"),
+                key("shelf", "7"),
+                key("phone", "081"),
+                key("code", "ก-1"),
+                key("amount", "12.50"),
+                key("at", "2026-12-10 21:15:00.000"),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            clause,
+            "[at] = CONVERT(datetime, @P1, 121) AND [amount] = CONVERT(decimal(12,2), @P2) \
+             AND [code] = @P3 AND [phone] = @P4 \
+             AND LEFT(CONVERT(nvarchar(max), [shelf]), 1001) = @P5 \
+             AND [tag] = CONVERT(varbinary(max), @P6, 2)"
+        );
+        assert_eq!(
+            values,
+            [
+                "2026-12-10 21:15:00.000",
+                "12.50",
+                "ก-1",
+                "081",
+                "7",
+                "0A0B"
+            ]
+        );
+        let missing = key_clause(&meta, &[key("at", "2026-12-10")]).unwrap_err();
+        assert!(
+            missing.to_string().contains("no value for amount"),
+            "{missing}"
+        );
+        let keyless = TableMeta {
+            primary_key: Vec::new(),
+            ..meta
+        };
+        assert!(matches!(
+            key_clause(&keyless, &[]),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn servers_before_2012_are_told_apart() {
+        assert_eq!(major("16.0.4335.5"), 16);
+        assert_eq!(major("10.50.6000.34"), 10);
+        assert!(major("10.50.6000.34") < MIN_MAJOR);
+        assert!(major("11.0.7001.0") >= MIN_MAJOR);
+        assert_eq!(major(""), 0);
     }
 }
