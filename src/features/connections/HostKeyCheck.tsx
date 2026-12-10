@@ -103,11 +103,17 @@ export function HostKeyCheck({ ssh, onTrusted, trustLabel }: { ssh: SshTunnel; o
             </dd>
             <dt className="text-fg-subtle">{t("ssh.fingerprint", { count: scan.key.fingerprints.length })}</dt>
             <dd className="flex min-w-0 flex-col gap-0.5">
-              {scan.key.fingerprints.map((f) => (
-                <span key={f} data-selectable data-fingerprint className="font-mono break-all text-fg">
-                  {f}
-                </span>
-              ))}
+              {scan.key.fingerprints.map((f) => {
+                // "ED25519 SHA256:…": the hash moves to its own line whole rather than breaking
+                // in the middle, where it is harder to compare with the administrator's.
+                const [type, hash] = f.includes(" ") ? [f.slice(0, f.indexOf(" ")), f.slice(f.indexOf(" ") + 1)] : ["", f];
+                return (
+                  <span key={f} data-selectable data-fingerprint className="font-mono text-fg">
+                    {type && <span className="text-fg-muted">{type} </span>}
+                    <span className="inline-block max-w-full break-all">{hash}</span>
+                  </span>
+                );
+              })}
             </dd>
           </dl>
           <div className="text-xs leading-snug text-fg-subtle">{t("ssh.howToCheck")}</div>
