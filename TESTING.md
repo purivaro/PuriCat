@@ -609,6 +609,13 @@ After a full run the runner asks the servers: MySQL's restored database has 1,25
 
 After a full run the runner checks the two files: exactly two in the folder, mode 0600; the MySQL dump gunzips to a complete dump with the `orders` table; `pg_restore --list` finds the `orders` data in the archive; and no LaunchAgent was installed. Not covered here: Stop, a failure through the UI, a weekly schedule, "Show in Finder", the dialog in Thai and dark.
 
+SQL Server (stages `sqlserver-dialog`, `sqlserver-browse`, `sqlserver-cell`, before the duplicate-and-delete stage; only with `MSSQL_SA_PASSWORD` set, see the runner's changes above). The app connects as the runner's login, which may only read `puricat_e2e`.
+
+1. The connection form: choosing SQL Server shows the note on what this version does, the read-only switch is disabled and off, and the port offered is 1433. "Test connection" must answer "Connected to SQL Server 20…". The connection is saved as "Shop on SQL Server".
+2. The tree: the database, the schema `sales`, the table `orders` and the view `big_orders`. Each level's menu, the connection's included, offers only what works — the table "Open data" and "Copy name", the schema "Refresh", the database "Copy name" and "Refresh" — and none of the entries that would be refused (new query, definition, back up, users, sessions, find, and the like).
+3. `sales.orders` opens with `สมชาย ใจดี`, `1250.00` and `2026-12-01 09:30:00` in the first row, read-only, and without the filter button.
+4. A double-click on the long note of the second row opens it whole: 1,802 characters, read-only.
+
 ### Updater test: `e2e/update.sh`
 
 Real packages, a real install and a real restart, in a copy of the app in a temporary directory; `/Applications/PuriCat.app` and the user's settings are not touched. It builds the app twice as a bundled debug build (the installed version, and version 99.0.0 with its signed update package) and runs four cases, each in a fresh copy of the installed version against a stand-in server, driven by `e2e/update.js` in the window:
@@ -817,6 +824,22 @@ For the SQL console it covers MySQL only, with the text set programmatically. No
 - The end-to-end test starts no real AI CLI and sends nothing to an AI provider: `e2e/fixtures/bin` is put first on `PATH` for the app it launches, and the stand-ins only print canned lines and write what they were given into the runner's temporary work directory. In the database-tool stages the stand-in also starts the app's own executable as a relay and calls PuriCat's tools on `puricat_e2e`; what the tools return goes to the stand-in and into that work directory, nowhere else. `PURICAT_STAND_IN_DIR` is read by the stand-in scripts, not by PuriCat.
 - The unit tests of the agent chat use a shell script written to a fresh directory under the system temporary directory as the CLI, and remove it. Only the ignored `real_claude_cli_answers` starts the real Claude Code CLI: it sends one prompt ("Reply with exactly the word: pong") with the `haiku` alias on the account that CLI is signed in to, in a temporary working directory it removes. It sends no schema and touches no database.
 - Never point `PURICAT_TEST_*` at a server that holds real data. The tests need broad privileges and the guarantees above are only as good as the code.
+
+## Results — 2026-12-10 (SQL Server)
+
+macOS on Apple Silicon. SQL Server 2022 Developer Edition 16.0.4335.5 (`mcr.microsoft.com/mssql/server:2022-latest`, `amd64` under Rosetta in Colima), on 127.0.0.1:1433, with the certificate of "A disposable SQL Server"; local MySQL 9.3.0 and PostgreSQL 16.13; the system's `sshd` for the tunnel. Design: [ADR 0032](docs/adr/0032-sql-server.md). The live tests and `pnpm check` on 4d36973.
+
+| Check | Result |
+|---|---|
+| `live_sqlserver` (4 tests) and `live_sqlserver_ring` (1) | Pass, no skip message, with `PURICAT_TEST_SQLSERVER_CA` set: every row of their table above. Both TLS providers reach the server (`aws-lc-rs` when none is installed, `ring` as the updater installs it) |
+| `live_ssh` with MySQL, PostgreSQL and SQL Server | Pass: the SQL Server session through the tunnel, its encrypted session and databases, `verify-full` to `localhost` through the tunnel with the test CA, the tunnel gone after the session closed |
+| `live_db` (MySQL and PostgreSQL) | Pass. It caught a stack overflow on the way (`mysql_browse_and_page`, on a test thread's 2 MB stack): the `Session` future had grown by the size of the driver's connect future. Fixed by boxing that future (ADR 0032, decision 5); the test then passed with the stack cut to 1 MB |
+| The whole core suite with all three servers set (`cargo test -p puricat-core`, every live test) | Pass: 246 passed, 3 ignored (the opt-in ones), no skip message |
+| Unit tests | `db::sqlserver` (5): a page's SQL with `OFFSET … FETCH` and `ORDER BY (SELECT NULL)` without a key; types spelled as in a definition; numbers read as text keep every digit; a row's key turned back into its own type (`CONVERT(datetime, @P1, 121)`, `CONVERT(decimal(12,2), @P2)`, a `varchar` and an alias of one compared as they are, an alias of `int` by its text, `CONVERT(varbinary(max), @P6, 2)`); a release before 2012 told apart. `model`: a read-only SQL Server profile, `HOST\INSTANCE` and `HOST,PORT` refused; `verify-full` through a tunnel allowed for SQL Server only |
+| `pnpm check` | Pass (Vitest 140, core unit 179, `cargo fmt`, `clippy -D warnings`, `tsc`) |
+| End-to-end stages `sqlserver-dialog`, `sqlserver-browse`, `sqlserver-cell` | Not run yet |
+
+Not verified: any other SQL Server release, a server on Windows (and its TLS settings), Azure SQL, a named instance, the UI in Thai and in the dark theme on a SQL Server connection, Windows as the client.
 
 ## Results — 2026-12-10 (SSH tunnels)
 

@@ -752,7 +752,7 @@ The driver checks the name whenever it verifies, so `verify-ca` behaves as `veri
 | `hierarchyid`, `geometry`, `geography` | Their own `ToString()` (`/1/2/`, `POINT (100.5 13.75)`) |
 | An alias type (`CREATE TYPE … FROM`) | As its base type |
 
-Verified by the live test for every type above except `xml`, `sql_variant`, `hierarchyid`, `geometry` and the old `text`, `ntext` and `image`, which follow the same paths untested.
+The live test reads `datetime`, `smalldatetime`, `datetime2`, `date`, `time`, `datetimeoffset`, `money`, `decimal`, `bigint`, `int`, `float`, `real`, `bit`, `varbinary`, `rowversion`, `uniqueidentifier`, `nvarchar`, `varchar`, `geography`, an alias type and a computed column. The others in the table (`smallmoney`, `numeric`, `tinyint`, `smallint`, `binary`, `nchar`, `char`, `xml`, `sql_variant`, `hierarchyid`, `geometry`, and the old `text`, `ntext` and `image`) take the same paths, untested.
 
 A table without a primary key, and a view, are paged in the server's own order (`ORDER BY (SELECT NULL)`) unless a column is sorted; such a page is not stable while rows change. A cell is read whole by the row's primary key, each part of the key turned back into its own type.
 

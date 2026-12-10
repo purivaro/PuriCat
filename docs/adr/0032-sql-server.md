@@ -50,3 +50,7 @@ Several of the owner's systems keep their data in SQL Server. `sqlx` does not sp
 - `aws-lc-rs` adds a C library (`aws-lc-sys`: ISC, Apache-2.0, MIT and BSD-3-Clause parts) to the build, compiled from source: a clean build is slower, and a Windows build needs a C toolchain. PuriCat builds for macOS only today.
 - Through an SSH tunnel, the connect and every reconnect dial the tunnel's local end, and the certificate is checked against the profile's host (decision 3).
 - What later slices need, from what this one found: a batch is split on `GO` by the client, not the server; a statement's rows affected come in its `DONE` token; `@@TRANCOUNT` after a batch tells whether it left a transaction open; the attention used by the count's cancel is the console's cancel too. The console's guard must classify T-SQL (including `MERGE`, `OUTPUT` and `EXEC`) before it runs anything against a profile marked production.
+
+## Licensing
+
+`tiberius` MIT/Apache-2.0; `tokio-util` MIT; through `tokio-rustls`'s default features, `aws-lc-rs` (ISC AND (Apache-2.0 OR ISC)) and `aws-lc-sys`, whose C sources carry ISC, Apache-2.0, MIT and BSD-3-Clause parts and the notices of BoringSSL and OpenSSL it descends from ([LICENSES.md](../../LICENSES.md)). No copyleft obligations. SQL Server itself is not shipped; the container used for testing is Microsoft's Developer edition, under Microsoft's licence.
