@@ -80,6 +80,9 @@ import type {
   UserSpec,
   UserStep,
   ViewSpec,
+  LinkCall,
+  LinkLevel,
+  LinkStatus,
 } from "./types";
 
 /** Backend errors arrive as `{ kind, message }`; anything else is normalised to that shape. */
@@ -275,6 +278,18 @@ export const ipc = {
   agentProposalReject: (id: string) => invoke<void>("agent_proposal_reject", { id }),
   agentAudit: (limit: number) => invoke<AuditEntry[]>("agent_audit", { limit }),
   clearAgentAudit: () => invoke<void>("clear_agent_audit"),
+  linkStatus: () => invoke<LinkStatus>("link_status"),
+  linkSetEnabled: (enabled: boolean) => invoke<LinkStatus>("link_set_enabled", { enabled }),
+  /** `level` null: not shared. */
+  linkSetShare: (connectionId: string, level: LinkLevel | null) =>
+    invoke<LinkStatus>("link_set_share", { connectionId, level: level ?? "none" }),
+  linkAllowFolder: (folder: string) => invoke<LinkStatus>("link_allow_folder", { folder }),
+  linkDeclineFolder: (folder: string) => invoke<LinkStatus>("link_decline_folder", { folder }),
+  linkForgetFolder: (folder: string) => invoke<LinkStatus>("link_forget_folder", { folder }),
+  linkCalls: () => invoke<LinkCall[]>("link_calls"),
+  linkClearCalls: () => invoke<LinkStatus>("link_clear_calls"),
+  /** End-to-end tests only: run `puricat --mcp` in a folder of the test's data directory. */
+  e2eLinkClient: (folder: string, input: string) => invoke<string>("e2e_link_client", { folder, input }),
   /** What the backup dialog of a database shows: the dump tool, the saved settings, the history. */
   backupPlan: (id: string, database: string) => invoke<BackupPlan>("backup_plan", { id, database }),
   /** Shows the native dialog for a folder. `null` when it was cancelled. */

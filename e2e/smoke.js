@@ -2446,6 +2446,101 @@
     const codexAnswer = flat(lastAnswer());
     await stage("agent-codex", { codex, codexModels, codexRefused, codexAnswer, opened, modelRefused, retried, stopped });
 
+    // ---- the Claude Code link (ADR 0033): a session outside PuriCat reads what is shared ----
+    // The stand-in for Claude Code is this build's own `--mcp` mode, started by the backend
+    // in a folder of the test's data directory and given a scripted MCP session.
+    const linkDialog = () => document.querySelector("[data-link-dialog]");
+    const linkRow = (name) => document.querySelector(`[data-link-connection="${name}"]`);
+    const linkLevel = (name, label) => [...(linkRow(name)?.querySelectorAll('[role="radio"]') ?? [])].find((b) => b.textContent.trim() === label);
+    const linkClient = async (calls) => {
+      const lines = [
+        { jsonrpc: "2.0", id: 0, method: "initialize", params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "claude-code", version: "e2e" } } },
+        { jsonrpc: "2.0", method: "notifications/initialized" },
+        ...calls.map(([name, args], i) => ({ jsonrpc: "2.0", id: i + 1, method: "tools/call", params: { name, arguments: args } })),
+      ];
+      const out = await invoke("e2e_link_client", { folder: "shop-site", input: lines.map((l) => JSON.stringify(l)).join("\n") + "\n" });
+      const replies = out.trim().split("\n").map((l) => JSON.parse(l));
+      if (replies.length !== calls.length + 1) throw new Error(`the stand-in client got ${replies.length} replies: ${out.slice(0, 300)}`);
+      return replies.slice(1).map((r) => ({ error: !!(r.error || r.result?.isError), text: r.result?.content?.[0]?.text ?? r.error?.message ?? "" }));
+    };
+    const linkSwitch = () => linkDialog().querySelector('[data-link-switch] button[role="switch"]');
+    const linkState = () => linkDialog()?.querySelector("[data-link-state]")?.textContent ?? "";
+    await click(await waitFor(() => document.querySelector("[data-link-open] button"), "the link button"), "open the link panel");
+    await waitFor(() => linkDialog()?.querySelector("[data-link-command]")?.textContent.includes("--mcp"), "the link panel");
+    const linkCommand = linkDialog().querySelector("[data-link-command]").textContent.trim();
+    // A development build names its own socket, so the installed app's is never touched.
+    if (!linkCommand.startsWith("claude mcp add puricat -- ") || !linkCommand.endsWith("/link/mcp.sock")) throw new Error(`the setup command reads: ${linkCommand}`);
+    // Off at first: the tools answer, and say that PuriCat cannot be reached.
+    const offAnswer = (await linkClient([["list_connections", {}]]))[0];
+    if (!offAnswer.error || !offAnswer.text.startsWith("PuriCat is not open")) throw new Error(`with the link off: ${JSON.stringify(offAnswer)}`);
+    if (!linkState().includes("Off")) throw new Error(`the link starts as: ${linkState()}`);
+    await click(linkSwitch(), "turn the link on");
+    await waitFor(() => linkState().includes("On"), "the link on");
+    // Rows of a Production connection cannot be shared; Staging can.
+    const prodRows = linkLevel("Demo Production", "Structure and rows");
+    if (prodRows && !prodRows.disabled) throw new Error("rows of a Production connection can be shared");
+    await click(linkLevel("Demo PostgreSQL", "Structure and rows"), "share Demo PostgreSQL with rows");
+    await waitFor(() => linkRow("Demo PostgreSQL")?.dataset.linkLevel === "rows" && linkDialog().querySelector("[data-link-rows-warning]"), "Demo PostgreSQL shared with rows");
+    const linkLevels = all("[data-link-connection]").map((r) => `${r.dataset.linkConnection}=${r.dataset.linkLevel}`);
+    await stage("link-panel", { linkCommand: linkCommand.replace(/\/\S+\/data\//g, "…/data/"), offAnswer: offAnswer.text, prodRowsDisabled: prodRows?.disabled ?? null, linkLevels });
+
+    // The first call from a folder asks the person, and is refused until they answer.
+    const asked = (await linkClient([["list_connections", {}]]))[0];
+    if (!asked.error || !asked.text.includes("is asking the person")) throw new Error(`a new folder was not asked about: ${JSON.stringify(asked)}`);
+    const consent = await waitFor(() => document.querySelector('[data-link-consent][data-state="open"]'), "the folder question");
+    const consentFolder = consent.querySelector("[data-link-consent-folder]").textContent.trim();
+    if (!consentFolder.endsWith("/shop-site")) throw new Error(`the question names ${consentFolder}`);
+    // Any program can ask: a stray Enter must not allow.
+    const consentFocus = await waitFor(() => consent.contains(document.activeElement) && document.activeElement.textContent.trim(), "focus in the folder question");
+    if (consentFocus !== "Not now") throw new Error(`the folder question starts on "${consentFocus}"`);
+    await stage("link-consent", { asked: asked.text.replace(/\(\/\S+\)/, "(…)"), consentFolder: consentFolder.split("/").pop(), consentFocus });
+    await click(consent.querySelector("[data-link-allow]"), "allow the folder");
+    await waitFor(() => !document.querySelector('[data-link-consent][data-state="open"]'), "the question answered");
+    await waitFor(() => linkDialog().querySelector('[data-link-folder-state="allowed"]'), "the folder allowed");
+
+    // Now the session reads what is shared, and only that.
+    const pgTarget = { connection: "Demo PostgreSQL", database: "puricat_e2e" };
+    const linkAnswers = await linkClient([
+      ["list_connections", {}],
+      ["list_tables", { ...pgTarget, schema: "shop" }],
+      ["run_select", { ...pgTarget, sql: "SELECT order_no FROM shop.orders ORDER BY id LIMIT 2" }],
+      ["run_select", { ...pgTarget, sql: "DELETE FROM shop.orders" }],
+      ["run_select", { connection: "Demo MySQL", database: "puricat_e2e", sql: "SELECT 1" }],
+      ["propose_sql", { ...pgTarget, sql: "DROP TABLE shop.orders" }],
+    ]);
+    const expectAnswer = (i, error, part) => {
+      const a = linkAnswers[i];
+      if (a.error !== error || !a.text.includes(part)) throw new Error(`link answer ${i}: ${JSON.stringify(a)}`);
+    };
+    expectAnswer(0, false, '"Demo PostgreSQL": PostgreSQL, Staging, structure and rows');
+    if (linkAnswers[0].text.includes("127.0.0.1") || linkAnswers[0].text.includes("Demo MySQL")) throw new Error(`the list gives away too much: ${linkAnswers[0].text}`);
+    expectAnswer(1, false, "orders (table)");
+    expectAnswer(2, false, "order_no\nSO-10001\nSO-10002\n");
+    expectAnswer(3, true, "");
+    expectAnswer(4, true, 'No shared connection is named "Demo MySQL"');
+    expectAnswer(5, true, "Unknown tool");
+    // Each call is in the panel with exactly what it was given; reads are in the activity log.
+    await waitFor(() => all("[data-link-call]").length >= 6, "the calls in the panel", 20000);
+    const callsShown = all("[data-link-call]").map((c) => `${c.dataset.linkCall}:${c.dataset.linkCallOk}`);
+    const readCall = all("[data-link-call]").find((c) => c.dataset.linkCall === "run_select" && c.dataset.linkCallOk === "true");
+    await click(readCall.querySelector("summary"), "what Claude Code was given");
+    const given = await waitFor(() => readCall.querySelector("[data-link-call-output]")?.textContent, "the text given");
+    if (given !== linkAnswers[2].text) throw new Error(`the panel shows ${JSON.stringify(given)}, the client got ${JSON.stringify(linkAnswers[2].text)}`);
+    readCall.scrollIntoView({ block: "center" });
+    const linkLog = (await invoke("agent_audit", { limit: 20 })).filter((e) => e.provider === "link").map((e) => `${e.event} ${e.connectionName}`);
+    if (!linkLog.includes("read Demo PostgreSQL") || !linkLog.includes("read_failed Demo PostgreSQL")) throw new Error(`the activity log has: ${linkLog}`);
+    await stage("link-calls", { linkAnswers: linkAnswers.map((a) => `${a.error ? "refused" : "ok"}: ${a.text.slice(0, 70)}`), callsShown, linkLog });
+
+    // Off again: the socket is gone, and what was shared is put back.
+    await click(linkSwitch(), "turn the link off");
+    await waitFor(() => linkState().includes("Off"), "the link off");
+    const afterOff = (await linkClient([["list_connections", {}]]))[0];
+    if (!afterOff.error || !afterOff.text.startsWith("PuriCat is not open")) throw new Error(`after the link was turned off: ${JSON.stringify(afterOff)}`);
+    await click(linkLevel("Demo PostgreSQL", "Not shared"), "stop sharing Demo PostgreSQL");
+    await waitFor(() => linkRow("Demo PostgreSQL")?.dataset.linkLevel === "none", "Demo PostgreSQL not shared");
+    await click(linkDialog().querySelector('button[aria-label="Close"]'), "close the link panel");
+    await waitFor(() => !linkDialog() || linkDialog().dataset.state === "closed", "the link panel closed");
+
     // ---- SQLite: a database file, from the connection form to a saved edit --------------
     await click(document.querySelector('button[aria-label="New connection"]'), "new connection");
     await waitFor(dialog, "connection dialog");

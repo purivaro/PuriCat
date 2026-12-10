@@ -93,8 +93,8 @@ pub struct LinkStatus {
     pub folders: Vec<String>,
     pub asking: Vec<Asking>,
     pub declined: Vec<String>,
-    /// Most recent first.
-    pub calls: Vec<Call>,
+    /// Calls kept from this run; [`link_calls`] gives them.
+    pub call_count: usize,
 }
 
 fn now_ms() -> i64 {
@@ -219,7 +219,7 @@ pub async fn status(state: &AppState) -> LinkStatus {
         folders,
         asking: link.asking.lock().unwrap().clone(),
         declined: link.declined.lock().unwrap().clone(),
-        calls: link.calls.lock().unwrap().iter().cloned().collect(),
+        call_count: link.calls.lock().unwrap().len(),
     }
 }
 
@@ -500,6 +500,12 @@ pub async fn link_forget_folder(
     state.link.declined.lock().unwrap().retain(|f| *f != folder);
     changed(&app);
     Ok(status(&state).await)
+}
+
+/// The calls of this run, most recent first, with exactly what each client was given.
+#[tauri::command]
+pub fn link_calls(state: State<'_, AppState>) -> Vec<Call> {
+    state.link.calls.lock().unwrap().iter().cloned().collect()
 }
 
 #[tauri::command]
