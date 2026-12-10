@@ -104,6 +104,10 @@ Right-click a database → **Back up…** makes a backup with the database's own
 
 Open a `.db`, `.sqlite` or `.sqlite3` file — an app's data, a project's database — without a server or an account. A new SQLite connection is **read-only**: the file is opened so that it cannot be written, until you decide to edit. PuriCat also makes the checks SQLite does not: text that is not a number is refused for a column of numbers, instead of being stored without a word. [What works for SQLite, and its limits](DATABASE_COMPATIBILITY.md#sqlite--a-database-file).
 
+### A database behind another computer, through SSH
+
+Turn on *Connect through an SSH server* in a connection and give the server: a host name, an address or an alias of your `~/.ssh/config`. PuriCat opens the tunnel with your computer's own `ssh`, so your keys, your agent and your SSH settings apply as in a terminal. It uses keys only and never asks for an SSH password. The first time, it shows the server's key fingerprint for you to compare with the one the server's administrator gives you, and connects only after you trust it; a server whose key has changed is refused. A server you reach through a jump host (`ProxyJump`) is trusted once in Terminal instead (`ssh` to it and accept its key), because PuriCat could only read its key directly.
+
 ### English and Thai, light and dark
 
 ![The same screen in Thai with the dark theme](docs/images/thai-dark.png)
@@ -120,7 +124,7 @@ The threat model, and the limits of each of these, are in [SECURITY.md](SECURITY
 
 ## Not there yet
 
-SQL Server, SSH tunnels, restoring a backup over an existing database, encrypted backups, and Windows or Linux builds are planned but not built. The [roadmap](ROADMAP.md) has the order.
+SQL Server, restoring a backup over an existing database, encrypted backups, and Windows or Linux builds are planned but not built. The [roadmap](ROADMAP.md) has the order.
 
 ## Build from source
 

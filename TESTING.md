@@ -54,7 +54,7 @@ e2e/update.sh
 ```sh
 PURICAT_TEST_MYSQL=you@127.0.0.1:3306      PURICAT_TEST_MYSQL_PASSWORD=...      \
 PURICAT_TEST_POSTGRES=you@127.0.0.1:5432   PURICAT_TEST_POSTGRES_PASSWORD=...   \
-  cargo test -p puricat-core --test live_db --test live_write --test live_console --test live_agent_tools --test live_ddl --test live_users -- --nocapture
+  cargo test -p puricat-core --test live_db --test live_write --test live_console --test live_agent_tools --test live_ddl --test live_users --test live_ssh -- --nocapture
 ```
 
 `live_db` covers connecting and browsing; `live_write` covers the save path and Smart Paste; `live_console` covers the SQL console; `live_agent_tools` covers the AI's database tools; `live_ddl` covers creating, changing and dropping a database and MySQL's `FLUSH`, through the backend of the database forms, the definition, rename, empty and drop of a table or a view, through the backend of the table menu, and creating a view, changing its query and previewing a query, through the backend of the view form; `live_users` covers the users dialog's backend: the list of accounts, what one may do, a new user from each template, another password and a drop. Each can be run alone with a single `--test`.
@@ -119,6 +119,10 @@ Changes to the runner made with users and privileges (2026-11-20):
 
 - The account `'puricat_e2e_user'@'localhost'` on MySQL, which the users stages create through the app and drop again, is dropped by the runner with `DROP USER IF EXISTS` before the app is started and again on exit, so that a run that stopped in between leaves no account behind. On PostgreSQL the runner drops a role `puricat_e2e_user` the same way (`DROP ROLE IF EXISTS`), although no stage creates one today.
 
+Changes to the runner made with SSH tunnels (2026-12-10):
+
+- When `/usr/sbin/sshd` exists, the runner starts one of its own before the app: run as the user on a free port of 127.0.0.1, with a host key and one authorized client key made in the work directory, passwords off. It writes the port, the client key's path and the host key's fingerprint into the prepared `smoke.js` (`__SSH_PORT__`, `__SSH_KEY__`, `__SSH_FINGERPRINT__`); without `sshd` the placeholders stay and the stage is skipped. On exit it ends the app's tunnels to that port, the server's connections and the server.
+
 The report carries a `problems` list: every Content-Security-Policy violation, uncaught error and unhandled promise rejection the page saw while the test ran (Monaco's own "Canceled" rejections, raised when focus moves, are ignored). **The run fails if the list is not empty**, so a resource blocked by the production CSP cannot pass unnoticed.
 
 Side effects to know about:
@@ -133,6 +137,7 @@ Side effects to know about:
 - The table-menu stages create one table, `e2e_scratch`, in MySQL's `puricat_e2e` (through `run_sql`), and rename it to `e2e_scratch2`, empty it and drop it through the app's forms. On PostgreSQL they only read the definition of `shop.orders`.
 - The users stages create one account on the MySQL server through the app, `'puricat_e2e_user'@'localhost'`, with `SELECT` and `SHOW VIEW` on `puricat_e2e` and a generated password, and drop it through the app. An account belongs to the whole server, not to the test database; the runner drops it before the run and on exit, also with `KEEP_DB=1`. The stages also read the list of the server's accounts and the grants of the account the test connects as: the report records that account's name, the number of accounts listed and the first 120 characters of its grants, and of the server's databases only how many the form offered, not their names.
 - In end-to-end mode the app's window stays on top of other windows until the run ends.
+- The SSH stage saves one more connection, "Shop through SSH", in the run's throwaway settings, and trusts the runner's `sshd` into the throwaway known-hosts file there. Nothing is written to `~/.ssh`.
 - The smoke test exports three files (`export.csv`, `export.json`, `export.xlsx`) into the runner's temporary work directory. The runner checks them and deletes the directory on exit.
 
 ## What each suite covers
@@ -459,6 +464,23 @@ Not covered by the live tests: a wrong password on PostgreSQL, a wrong password 
 **How a password is checked differs per server.** MySQL asks for one, so the test logs in as each new account. The PostgreSQL of the recorded runs trusts local connections (Homebrew's default) and asks for none: the new roles connect without a password, which shows what each template may do and nothing about the password. There the stored md5 is compared with one the server computes from the same password sent as a bind parameter — another path than the literal under test — on a connection of the test's own, for the builder's statements; of the roles the session made, only that a verifier was stored and that it changed is checked.
 
 Not covered by `live_users`: the IPC commands — the read-only refusals of `create_user`, `change_password` and `drop_user`, and the typed name compared in `drop_user`; a read-only session (whether the servers refuse these statements there); `partial_revokes` on and `standard_conforming_strings` off on a server (unit tests only); `Session::create_user` on a MySQL server whose own `sql_mode` has `NO_BACKSLASH_ESCAPES` (the test gives the mode to a session of its own and runs the builder's statement there); a MySQL undo that itself fails; a PostgreSQL role that only holds privileges, dropped; an account that may not read `mysql.user` or run `SHOW GRANTS` for others; an existing account whose name or host holds a backslash, and MySQL's anonymous account; other server versions and MariaDB.
+
+### Live database tests: `live_ssh` (1 test)
+
+`databases_are_reached_through_an_ssh_tunnel`, added with SSH tunnels ([ADR 0031](docs/adr/0031-ssh-tunnels-through-system-ssh.md)). It starts an `sshd` of its own: the system's `/usr/sbin/sshd`, run as the user, on a free port of 127.0.0.1, with a host key, a client key and a second key the server does not accept, all made for the test in a temporary folder (`UsePAM no`, `StrictModes no`, passwords off, `LogLevel DEBUG1`). It needs no root and no Docker, uses the same opt-in variables as the other live tests (MySQL, PostgreSQL or both) and skips without them or without `sshd`. PuriCat's known-hosts file is put in a folder named `Application Support` inside the temporary one, so that the path holds a space as the app's does.
+
+| Area | What is checked |
+|---|---|
+| A server not seen before | The connect fails with `host_key` and the known-hosts file does not exist; `scan_host_key` gives 127.0.0.1, the server's port, and exactly the fingerprint `ssh-keygen -lf` gives of the server's host key; after `trust_host_key` the file has mode 0600; the token a second time is `not_found` |
+| What is refused | The second key: "keys only". A host that does not resolve (`.invalid`): "could not find the host". A database port nothing listens on behind the server: "could not reach the database at 127.0.0.1:1" (the driver alone would say "connection reset"). No `ssh` is left running after any of them |
+| Through the tunnel, per engine | sshd's log shows the forwarded connection to the database's address (`target 127.0.0.1 port 3306` / `5432`) after the connect, after the backup and after the restore. One `ssh` process for the session. A console counts the rows of a scratch table (3); `SELECT SLEEP(30)` / `pg_sleep(30)` is cancelled after 0.4 s through a second connection of the pool and returns within 10 s as cancelled. A backup (`mysqldump` / `pg_dump`, compressed SQL) and its restore into a second scratch database, both through tunnels of their own, give the same 3 rows; their tunnels are gone afterwards |
+| The tunnel ends | Closing and dropping the session ends its `ssh` within 5 s; `close_all` (the app quitting) ends the tunnel of a session that is still held |
+| A server's key changes | The `sshd` is restarted on the same port with a new host key, after the first one was trusted: the connect is refused as `database`, not `host_key` (so the UI never offers to trust it), and the message says the key is different. Run with the check for a changed key moved after the one for an unknown key, the test fails here |
+| The user's files | `~/.ssh/known_hosts` is byte for byte the same afterwards |
+
+Not covered by `live_ssh`: a remote SSH server, an alias of `~/.ssh/config`, `ProxyJump` (the refusal to scan behind a jump host is unit-tested on `ssh -G` output), the agent, a key with a passphrase, a scheduled backup through a tunnel, TLS inside the tunnel, the connect timeout, Windows.
+
+Checked by hand, not in a test: with `ControlMaster auto` and a `ControlPath` in an `ssh` config, and without `ControlMaster=no` / `ControlPath=none` on the command line, the forward stayed open after the `ssh` that made it was ended (it lived in the master); with the two options, it closed with it. Both options are asserted by the unit test on `options()`.
 
 ### Frontend unit tests (107 cases in 15 files)
 
@@ -1466,7 +1488,7 @@ Known dev-only warning: under `pnpm tauri dev` the web view logs "IPC custom pro
 | End-to-end test: `field()` does not wait | The helper throws at once when no label matches. In `database-edit` it is called for "Encoding" inside the wait for PostgreSQL's edit form, so instead of the wait going on, the run failed once (2026-11-20) while the form still showed "Loading…". Not fixed: the stage can fail again in the same way |
 | `FLUSH LOGS`; other servers | `FLUSH LOGS` is in no automated test (run once by hand on MySQL 9.3.0). Everything here was run on MySQL 9.3.0 and PostgreSQL 16.13 only; MariaDB untried |
 | SQL Server | No adapter; no disposable instance available (no Docker on the development machine) |
-| SSH tunnels | Not implemented |
+| SSH tunnels: what the tests did not reach | Only the system's `sshd` on 127.0.0.1 with keys made for the test: no remote SSH server, no `~/.ssh/config` alias, `ProxyJump`, agent or passphrase, no scheduled backup through a tunnel, no TLS inside a tunnel, no Windows |
 | TLS `require` / `verify-ca` / `verify-full` and custom CA | Only local servers were used; no TLS-enforcing server |
 | Other MySQL / PostgreSQL versions, MariaDB | Not tried. The write path relies on MySQL 9.3 behaviour for `CAST(... AS CHAR)`, strict mode and affected-row counts; older MySQL and MariaDB are unverified |
 | Review dialog on a Production-labelled connection; the bulk-threshold trigger | Only the delete-triggered review was exercised end to end |

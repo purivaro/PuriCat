@@ -74,7 +74,7 @@ Out of scope: an attacker who already runs code as the logged-in user or as root
 | An answer is rendered as markup or script | Answers go through a Markdown reader into React elements; nothing is inserted as HTML | Implemented & verified (Vitest: markup-looking text stays text; E2E: a streamed answer with a code block, bold and inline code) |
 | What an AI read or changed cannot be reconstructed afterwards | A local activity log: every row-reading query, refused or failed read, proposal, approval, rejection and outcome, with the connection's name, the provider and the model | Implemented & verified (store unit test; E2E: the log holds `read`, `read_failed`, `proposed`, `approved`, `executed`, `blocked` and `rejected` entries of the run). A convenience record, not tamper-proof: it can be cleared, keeps 5,000 entries, and a failure to write it is ignored |
 | Tampered installer or update | Signing, notarization, signed updates | Planned (Phase 7) |
-| SSH man-in-the-middle | Host-key verification | Planned (Phase 2b) |
+| SSH man-in-the-middle | `ssh` runs with `StrictHostKeyChecking=yes` and `BatchMode=yes` on its command line; a server not seen before is refused until the user has seen its fingerprints and trusted it; a changed key is refused, never offered for trust ("SSH tunnels" below) | Implemented & verified (live test against a private `sshd`); the end-to-end stage through the window has not run yet |
 
 ## Credential handling
 
@@ -97,7 +97,22 @@ Out of scope: an attacker who already runs code as the logged-in user or as root
 | `verify-ca` | Encrypt and verify the chain | No |
 | `verify-full` | Verify chain and host name (`VerifyIdentity` in MySQL) | No |
 
-TLS is rustls with the OS root store; an extra CA file can be set per connection. The connection test reports whether the session is encrypted, as answered by the server. An open session does not display its TLS state anywhere yet. Open item: make a stricter mode the default for Production-labelled connections.
+TLS is rustls with the OS root store; an extra CA file can be set per connection. Through an SSH tunnel `verify-full` is refused when the profile is saved or tested (the driver sees `127.0.0.1`, which no certificate names), and the form does not offer it; `verify-ca` and `require` still apply to the database's traffic inside the tunnel. The connection test reports whether the session is encrypted, as answered by the server. An open session does not display its TLS state anywhere yet. Open item: make a stricter mode the default for Production-labelled connections.
+
+## SSH tunnels
+
+[ADR 0031](docs/adr/0031-ssh-tunnels-through-system-ssh.md). The tunnel is the system's `ssh`; PuriCat holds no SSH key, passphrase or password.
+
+| Risk | Defence | Status |
+|---|---|---|
+| A server PuriCat has not seen is trusted without the user knowing | `StrictHostKeyChecking=yes` on the command line, where `~/.ssh/config` (`accept-new`, `no`) cannot loosen it; the connect fails with `host_key`; the UI shows the server's fingerprints (`ssh-keyscan`, `ssh-keygen -l`) with the command that shows them on the server; only "Trust" writes them, and only the keys that were shown (kept in the backend under a one-time token) | Implemented & verified (live test: refused first, the fingerprint shown equals the server's own, connected after trust, a token used twice refused). The same through the connection dialog and the side bar is in the end-to-end script, not yet run |
+| A server's key changed (someone in between, or a reinstalled server) | Refused with what ssh said, including the line of the known-hosts file that holds the old key; a revoked key and a key that does not match the host's DNS record are refused the same way. None of them is offered for trust: the check for a changed key comes before the one for an unknown key, because ssh's warning about a changed key also says that no key is known under the new type | Implemented & verified (live test: the `sshd` restarted with a new host key → refused as `database`, not `host_key`; unit tests on ssh 10.3's full output for a changed, a revoked and a DNS-mismatch key) |
+| A key read from the wrong machine | A server behind `ProxyJump` or `ProxyCommand`, or named by `HostKeyAlias` in `~/.ssh/config`, is not scanned (`ssh-keyscan` would dial it directly, not through the jump host); the UI says to run `ssh` to it once in Terminal and accept the key there | Implemented; unit-tested on `ssh -G` output. No jump host has been tried |
+| The user's own `known_hosts` is changed | PuriCat writes only its own file (`known_hosts` in the app-data directory, mode 0600) and `UpdateHostKeys=no` keeps ssh from adding keys | Implemented & verified (live test: `~/.ssh/known_hosts` byte for byte the same afterwards; the file's mode) |
+| A prompt the user cannot see, or an SSH password to keep | `BatchMode=yes`: no password or passphrase is ever asked; keys come from the key file named, the agent, or `~/.ssh/config` | Implemented & verified (live test: a key the server does not accept is refused with "keys only", no hang) |
+| A field read as an option of `ssh` | Host and user may not start with `-` or hold spaces or control characters, the user no `@`; the key file must be absolute or under `~/`; the host comes after `--`; the arguments are a vector, no shell | Implemented & verified (unit tests: `-oProxyCommand=…` as the host, `-l` as the user, a relative key, port 0) |
+| Another local process uses the forward | The forward listens on `127.0.0.1` only, on a port the system picks; the database still asks for its own account. Any process of the computer can reach it while it is open, as with `ssh -L` in a terminal | Known limitation |
+| Tunnels outlive their use | A session ends its tunnel when it closes; a backup or a restore when the dump tool is done; the app ends those still open when it quits. `ControlMaster=no` and `ControlPath=none` on the command line keep a config that shares connections (`ControlMaster auto`) from moving the forward into a master process that ending `ssh` would not end. A killed app leaves its tunnels until the user logs out or restarts, or the network or the SSH server drops them | Implemented & verified for the session, a backup, a restore and quitting (live test, counting `ssh` processes); the shared-connection case checked by hand (with `ControlMaster auto` and without the two options, the forward stayed open after `ssh` was ended; with them, it closed). A killed app is not handled |
 
 ## Read-only sessions
 
@@ -420,6 +435,9 @@ Subprocesses are started from Rust, never from the web view, with a fixed argume
 | `/usr/bin/open -R -- <file>` | "Show in Finder" for a backup recorded in the history | Closed | None |
 | `/usr/bin/osascript -e … <title> <text>` | A notification when a scheduled backup failed; started by the runner | Closed | None |
 | `<puricat> --run-backups --data-dir <dir>` | Not started by the app: launchd starts it at the scheduled times. PuriCat's own executable, which in this mode opens no window and runs the backups that are due | — | None |
+| `ssh -v -o BatchMode=yes -o StrictHostKeyChecking=yes -o UpdateHostKeys=no -o ControlMaster=no -o ControlPath=none -o UserKnownHostsFile=… [-p port] [-l user] [-i key -o IdentitiesOnly=yes] -N -T -o ExitOnForwardFailure=yes … -L 127.0.0.1:<port>:<host>:<port> -- <ssh host>` | The SSH tunnel of a session, a backup or a restore ([ADR 0031](docs/adr/0031-ssh-tunnels-through-system-ssh.md)). Its log is read for readiness and errors | Closed | The profile's connect timeout to be ready; then none: it lives as long as what uses it, kill-on-drop |
+| `ssh -G … -- <ssh host>`, `ssh-keyscan -T 8 -p <port> -- <host>`, `ssh-keygen -l -f -` | Reading an SSH server's keys for the user to check before trusting them | Closed; for `ssh-keygen`, the keys read | `ssh-keyscan`: 8 s |
+| `kill <pid>…` (Unix), `taskkill /F /PID <pid>` (Windows) | Ends the tunnels still open when the app quits | Closed | None |
 | `/bin/kill -KILL -<pid>` (Unix) | Ends a chat turn's whole process group on Stop, on timeout, or when the CLI does not exit after its verdict. `<pid>` is the process id of the CLI PuriCat started | Closed | None |
 
 Points to be aware of:
@@ -606,7 +624,7 @@ One hook is not debug-only: a query tab attaches its Monaco editor object to the
 
 | Item | Phase |
 |---|---|
-| SSH tunnels and host-key verification | 2b |
+| SSH: a password or a key passphrase PuriCat would ask for (today: keys from the key file, the agent or `~/.ssh/config` only); tunnels left running when the app is killed rather than quit | Not scheduled |
 | TLS verification tested against a TLS-enforcing server; stricter default for production | 2b |
 | Audit log of saves and Smart Paste runs (what the AI read, proposed and had approved is logged) | 3 |
 | Verification of the production and bulk-threshold review paths through the UI | 3 |

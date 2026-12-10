@@ -14,7 +14,7 @@ Status values: **Accepted** (decided; the record says whether it is implemented)
 | [0006](0006-data-grid.md) | Custom grid on TanStack Virtual | Accepted; performance and multi-range validation still open in Phase 3 | Browsing, editing, single-range selection, paste |
 | [0007](0007-sql-editor.md) | Monaco for the SQL editor | Accepted | Yes (query tabs; T-SQL, inline error markers and a diff view are not built) |
 | [0008](0008-ai-cli-integration.md) | AI agents as CLI subprocesses with a PuriCat-owned MCP server | Implemented in two slices: the subprocess transport and the confinement (see 0016), then the MCP server, the read-only tools and approval before any write (see 0017). Verified for Claude Code; Codex is unverified beyond its failure lines and an MCP handshake | Detection, a chat, and — off by default — database tools with proposals the user approves. Version detection is not built |
-| [0009](0009-ssh-tunnels.md) | SSH tunnels with russh | Proposed (Phase 2b) | No |
+| [0009](0009-ssh-tunnels.md) | SSH tunnels with russh | Superseded by 0031 (never built) | No |
 | [0010](0010-backup-scheduler.md) | Vendor dump tools + per-user LaunchAgent helper | Proposed (Phase 6) | No |
 | [0011](0011-i18n-and-theming.md) | i18next catalogs, CSS-variable tokens, bundled fonts | Accepted | Yes |
 | [0012](0012-e2e-testing-on-macos.md) | Injected-script end-to-end tests in debug builds | Accepted | Yes |
@@ -39,5 +39,7 @@ Status values: **Accepted** (decided; the record says whether it is implemented)
 | [0028](0028-copy-rows-between-connections.md) | Copying rows into a table that exists on any connection: columns paired by name, the source read a page at a time as text (whole, NULL kept, in key order), each page written as a large import's batch (ADR 0027) with the same matching, stop-or-skip choice and report; binary columns not copied | Accepted | MySQL 9.3.0 ↔ PostgreSQL 16.13 both ways (live test); through the window MySQL → PostgreSQL |
 
 | [0029](0029-explain-and-query-parameters.md) | EXPLAIN as the server's own plan text (MySQL `FORMAT=TREE` or the classic table, PostgreSQL text, SQLite query plan) with whole-table reads marked, on a connection of its own; `EXPLAIN ANALYZE` only for a statement that reads. `:name` parameters found by the splitter's scanner and written in as literals of the engine (hex on MySQL and `E''` on PostgreSQL for a backslash) | Accepted | MySQL 9.3.0 and PostgreSQL 16.13 (live tests); through the window on MySQL |
+
+| [0031](0031-ssh-tunnels-through-system-ssh.md) | SSH tunnels through the system's `ssh`, so `~/.ssh/config`, keys and the agent apply as in a terminal; `BatchMode` and `StrictHostKeyChecking=yes` on the command line; a server not seen before shown with its fingerprints and trusted into PuriCat's own known-hosts file; readiness from ssh's log, not a probe; the tunnel kept by the session, and by a backup or a restore while it runs; `verify-full` refused through a tunnel | Accepted | MySQL 9.3.0 and PostgreSQL 16.13 behind the system's `sshd` run on 127.0.0.1 (live tests); the stage through the window not run yet. No remote SSH server yet; Windows not tried |
 
 To add a record: copy the section layout of an existing one, use the next number, and add a row here. Do not rewrite an accepted record; supersede it with a new one.
