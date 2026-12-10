@@ -85,7 +85,9 @@
     "newTitle": "New connection",
     "editTitle": "Edit connection",
     "engine": "Database engine",
-    "sqlserverNote": "SQL Server support is planned for the next milestone.",
+    "sqlserverNote": "In this version PuriCat connects to SQL Server, browses its databases, schemas, tables and views, and reads rows. Query tabs, editing and the other tools come in later versions.",
+    "sqlserverTls": "SQL Server always encrypts the sign-in, even with TLS off. “Verify CA” and “Verify full” both check the server’s name in its certificate.",
+    "readOnlyHintSqlserver": "Not needed: this version only reads from SQL Server. SQL Server has no read-only session to ask for, so for writing later, use an account that can only read (such as a member of db_datareader).",
     "name": "Name",
     "namePlaceholder": "e.g. Shop — local",
     "environment": "Environment",
@@ -188,7 +190,8 @@
       "editing": "Excel-style editing with staged changes, plus Smart Paste: previewed INSERT / UPDATE / UPSERT from a spreadsheet, matched on a key",
       "sql": "SQL editor with completion and formatting, cancellable runs, history, and CSV / JSON / XLSX export",
       "ssh": "Servers behind another computer, through an SSH tunnel made with your own ssh: keys only, and the server's key checked before it is trusted",
-      "sqlserver": "SQL Server",
+      "sqlserver": "SQL Server, directly or through SSH: browse its databases, schemas, tables and views, and read rows (SQL Server 2012 and later)",
+      "sqlserverMore": "SQL Server query tabs, editing, and the other tools it does not have yet",
       "ai": "AI agent through your own Claude Code CLI (Codex not yet verified): it can look things up when you allow it, and every change waits for your approval",
       "backup": "Backups by hand and on a schedule, into a folder you choose, and a restore into a new database",
       "restore": "Restoring over an existing database, and encrypted backups"
@@ -237,6 +240,7 @@
     "editableBadge": "Editable",
     "readOnlyBadge": "Read-only",
     "readOnlyReason": {
+      "engine": "SQL Server tables are read-only in this version.",
       "view": "Views are shown read-only.",
       "noKey": "This table has no primary key, so rows cannot be edited safely.",
       "session": "This connection uses a read-only session."
@@ -423,12 +427,14 @@
     "contextMissing": {
       "noTab": "No context",
       "closed": "Not connected",
-      "noDatabase": "No database selected"
+      "noDatabase": "No database selected",
+      "engine": "Not for SQL Server yet"
     },
     "contextMissingBody": {
       "noTab": "Open a table or a query tab to give the AI the schema of that database. Without one, it answers from general knowledge only.",
       "closed": "This connection is closed. Connect to it to share its schema.",
-      "noDatabase": "This query tab has no database selected. Choose one in the tab to share its schema."
+      "noDatabase": "This query tab has no database selected. Choose one in the tab to share its schema.",
+      "engine": "The AI cannot see SQL Server databases yet: this version browses them and reads rows only. It answers from your messages and general knowledge."
     },
     "contextTitle": "Context shared with the AI",
     "contextBody": "The names and types of the tables and columns in the active tab's database, and the SQL in the active query tab. Never rows, host names, user names or passwords.",
@@ -469,6 +475,7 @@
         "label": "Structure and rows",
         "body": "It can also run read-only queries. The rows it reads are sent to the provider: at most 200 per query, in a read-only transaction."
       },
+      "engine": "The AI’s tools do not work on SQL Server yet: open a table or query tab of a MySQL, PostgreSQL or SQLite connection.",
       "noTab": "Open a table or a query tab: the tools work on the database of the tab in front.",
       "production": "The tab in front is a Production connection. Rows the AI reads from it are sent to the provider.",
       "codex": "Not yet verified with Codex: its tool calls could not be tested on a working account. Claude Code is verified."
@@ -860,6 +867,7 @@
   "sql": {
     "newQuery": "New query",
     "newQueryHere": "New query on {{name}}",
+    "browseOnly": "SQL Server has no query tabs yet: this version browses databases and reads rows. Query tabs work on MySQL, PostgreSQL and SQLite connections.",
     "needConnection": "Connect to a database first, then open a query tab.",
     "chooseConnection": "Several connections are open. Choose one with the + button at the end of the tabs.",
     "run": "Run",

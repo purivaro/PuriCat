@@ -1,4 +1,4 @@
-import { CircleAlert, CircleCheck, Eye, EyeOff, FolderOpen, KeyRound, Lock, LockOpen, Network, Star, TriangleAlert, X } from "lucide-react";
+import { CircleAlert, CircleCheck, Eye, EyeOff, FolderOpen, Info, KeyRound, Lock, LockOpen, Network, Star, TriangleAlert, X } from "lucide-react";
 import { Dialog } from "radix-ui";
 import { type FormEvent, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -19,7 +19,7 @@ const ENGINES: { value: Engine; available: boolean }[] = [
   { value: "mysql", available: true },
   { value: "postgres", available: true },
   { value: "sqlite", available: true },
-  { value: "sqlserver", available: false },
+  { value: "sqlserver", available: true },
 ];
 const ENVIRONMENTS: { value: Environment; selected: string }[] = [
   { value: "development", selected: "text-ok" },
@@ -113,8 +113,12 @@ function Form({ existing, onDone }: { existing: ConnectionView | null; onDone: (
   // Through SSH: the tunnel needs its server; its port is ssh's own unless given.
   const ssh = isFile ? null : form.ssh;
   const sshPortValid = sshPort === "" || validPort(sshPort);
-  // The certificate names the database's host, never the tunnel's local end.
-  const tlsBlocked = ssh !== null && form.tls === "verify-full";
+  // The certificate names the database's host, never the tunnel's local end. SQL Server's
+  // driver is told the host to check, so there the name can be verified through a tunnel.
+  const nameCheckBlocked = ssh !== null && form.engine !== "sqlserver";
+  const tlsBlocked = nameCheckBlocked && form.tls === "verify-full";
+  // SQL Server has no read-only session to ask for, and this version never writes to it.
+  const noReadOnly = form.engine === "sqlserver";
   const sshComplete = ssh === null || (ssh.host.trim() !== "" && sshPortValid && !tlsBlocked);
   const complete =
     form.name.trim() !== "" &&
@@ -142,7 +146,7 @@ function Form({ existing, onDone }: { existing: ConnectionView | null; onDone: (
   const chooseEngine = (engine: Engine) => {
     // Follow the engine's default port unless the user typed their own. A file has none.
     if (engine !== "sqlite" && (form.engine === "sqlite" || port === String(DEFAULT_PORT[form.engine]))) setPort(String(DEFAULT_PORT[engine]));
-    patch({ engine, ...(readOnlyChosen ? {} : { readOnly: engine === "sqlite" }) });
+    patch({ engine, ...(engine === "sqlserver" ? { readOnly: false } : readOnlyChosen ? {} : { readOnly: engine === "sqlite" }) });
   };
 
   const browse = async () => {
@@ -233,6 +237,11 @@ function Form({ existing, onDone }: { existing: ConnectionView | null; onDone: (
               );
             })}
           </div>
+          {form.engine === "sqlserver" && (
+            <p data-sqlserver-note className="flex items-start gap-2 rounded-lg bg-info-soft px-2.5 py-1.5 text-xs leading-snug text-fg">
+              <Info className="mt-px size-3.5 shrink-0 text-info" /> {t("connection.sqlserverNote")}
+            </p>
+          )}
         </div>
 
         <div className="grid grid-cols-[1fr_auto] items-end gap-3">
@@ -432,13 +441,14 @@ function Form({ existing, onDone }: { existing: ConnectionView | null; onDone: (
             <Field label={t("connection.tls")}>
               <select value={form.tls} onChange={(e) => patch({ tls: e.target.value as TlsMode })} className={inputClass}>
                 {TLS_MODES.map((m) => (
-                  <option key={m} value={m} disabled={ssh !== null && m === "verify-full"}>
+                  <option key={m} value={m} disabled={nameCheckBlocked && m === "verify-full"}>
                     {t(`connection.tlsMode.${m}`)}
                   </option>
                 ))}
               </select>
             </Field>
           )}
+          {!isFile && form.engine === "sqlserver" && <p className="text-xs leading-snug text-fg-subtle">{t("connection.sqlserverTls")}</p>}
           {tlsBlocked && (
             <div className="flex items-center gap-2 rounded-lg bg-warn-soft px-2.5 py-1.5 text-xs text-warn">
               <TriangleAlert className="size-3.5 shrink-0" /> {t("connection.sshNoVerifyFull")}
@@ -460,10 +470,13 @@ function Form({ existing, onDone }: { existing: ConnectionView | null; onDone: (
             </div>
             <div className="min-w-0 flex-1">
               <div className="text-[13px] font-medium">{t("connection.readOnly")}</div>
-              <div className="text-xs leading-snug text-fg-subtle">{t(isFile ? "connection.readOnlyHintFile" : "connection.readOnlyHint")}</div>
+              <div className="text-xs leading-snug text-fg-subtle">
+                {t(isFile ? "connection.readOnlyHintFile" : noReadOnly ? "connection.readOnlyHintSqlserver" : "connection.readOnlyHint")}
+              </div>
             </div>
             <Switch
               checked={form.readOnly}
+              disabled={noReadOnly}
               onChange={(readOnly) => {
                 setReadOnlyChosen(true);
                 patch({ readOnly });
@@ -490,7 +503,7 @@ function Form({ existing, onDone }: { existing: ConnectionView | null; onDone: (
               />
             </div>
           </div>
-          {form.environment === "production" && !form.readOnly && (
+          {form.environment === "production" && !form.readOnly && !noReadOnly && (
             <div className="flex items-center gap-2 rounded-lg bg-warn-soft px-2.5 py-1.5 text-xs text-warn">
               <TriangleAlert className="size-3.5 shrink-0" /> {t("connection.prodWarning")}
             </div>

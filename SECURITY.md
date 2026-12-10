@@ -83,6 +83,7 @@ Out of scope: an attacker who already runs code as the logged-in user or as root
 - Duplicating a connection copies the password inside the backend. Deleting a connection deletes its password.
 - `puricat.db` holds profiles (host, port, user name, database, TLS settings, tags; for SQLite, the path of the file) but no secrets.
 - A SQLite connection has no password: nothing is stored for it and the keychain is not asked when it is opened. An encrypted SQLite file cannot be opened.
+- A SQL Server password is given to the driver (`tiberius`) as a typed sign-in, not inside a connection string, so it cannot be read as another setting or echoed back in one. The login packet that carries it is always encrypted (see "TLS").
 - Passwords are held as ordinary strings in memory and are not zeroised.
 - The passwords of the accounts the users dialog creates or changes are not credentials PuriCat keeps. One crosses IPC from the web view to the backend for each preview and for the run, comes back only inside a preview the user asked to see, and is written into the statement as a literal; it is not stored, logged or put in the history (see "Users and privileges").
 - PuriCat never asks for, reads or stores AI account passwords or tokens. A chat turn starts the CLI with PuriCat's own environment (plus the tool's directory on `PATH`); PuriCat puts no database credential in the CLI's arguments, input or environment. That also holds with the database tools on: the CLI is given the path of PuriCat's executable and of a socket, and the tools run inside the app on the session it already holds.
@@ -97,7 +98,9 @@ Out of scope: an attacker who already runs code as the logged-in user or as root
 | `verify-ca` | Encrypt and verify the chain | No |
 | `verify-full` | Verify chain and host name (`VerifyIdentity` in MySQL) | No |
 
-TLS is rustls with the OS root store; an extra CA file can be set per connection. Through an SSH tunnel `verify-full` is refused when the profile is saved or tested (the driver sees `127.0.0.1`, which no certificate names), and the form does not offer it; `verify-ca` and `require` still apply to the database's traffic inside the tunnel. The connection test reports whether the session is encrypted, as answered by the server. An open session does not display its TLS state anywhere yet. Open item: make a stricter mode the default for Production-labelled connections.
+TLS is rustls with the OS root store; an extra CA file can be set per connection. Through an SSH tunnel `verify-full` is refused when the profile is saved or tested (the driver sees `127.0.0.1`, which no certificate names), and the form does not offer it — except for SQL Server, below; `verify-ca` and `require` still apply to the database's traffic inside the tunnel. The connection test reports whether the session is encrypted, as answered by the server. An open session does not display its TLS state anywhere yet. Open item: make a stricter mode the default for Production-labelled connections.
+
+**SQL Server** ([ADR 0032](docs/adr/0032-sql-server.md)) encrypts the login in every mode, so its password never crosses the network in clear, even with `disable`; the session after the login is encrypted with `prefer` (if the server agrees) and `require`. Outside the verify modes the server's certificate is not checked: someone in between could read and change the session, as with `require` on the other engines. `verify-ca` and `verify-full` both check the chain and the name, against the profile's host even through an SSH tunnel, so `verify-full` is allowed there. Verified against a local SQL Server 2022 in every mode, with a certificate signed by a test CA (`live_sqlserver`, `live_ssh`). rustls accepts only TLS 1.2 and 1.3 with ECDHE and AEAD ciphers, so a server limited to older protocols is refused rather than reached with them.
 
 ## SSH tunnels
 
@@ -128,6 +131,10 @@ This is a guard rail, not a privilege boundary: a session can switch itself back
 The AI's reading tool does not rely on this option. It has a guarantee of its own that a statement cannot switch off (see "AI database tools"): `SET SESSION TRANSACTION READ WRITE`, `SET default_transaction_read_only = off`, `SET TRANSACTION READ WRITE` and a `COMMIT` followed by a write are among the attempts the live tests send through the tool and see refused. An approved proposal is different: it is SQL the user chose to run, on a console like a query tab's, and `agent_proposal_run` refuses it up front when the saved profile is read-only (no automated test).
 
 The strong control is a database account that lacks write privileges.
+
+### SQL Server
+
+SQL Server has no session setting that refuses writes. PuriCat does not imitate one: a SQL Server profile marked read-only is refused when it is saved or tested, with the advice to use an account that can only read (a member of `db_datareader`). In this version nothing PuriCat sends to SQL Server writes: every path that could (the console, filters, saves, Smart Paste, schema changes, accounts, the AI's tools) goes through a `Session` method that answers a SQL Server session with an error before anything is sent, and is hidden in the UI. The live test calls eleven of those methods, the console's among them; the save, Smart Paste and schema-change methods answer through the same check without a test of their own. When writing comes, that account is the control, not an option in PuriCat.
 
 ### SQLite
 

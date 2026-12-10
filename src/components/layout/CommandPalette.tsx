@@ -4,7 +4,7 @@ import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 
 import { LANGUAGES } from "../../i18n";
-import { place } from "../../lib/connection";
+import { browseOnly, place } from "../../lib/connection";
 import type { ObjectKind, TableRef } from "../../lib/types";
 import { nodeKey, sessionOf, useConnections } from "../../stores/connections";
 import { resolveTheme, useSettings } from "../../stores/settings";
@@ -89,7 +89,7 @@ export function CommandPalette() {
             {t("palette.newConnection")}
           </Item>
           {connections
-            .filter((c) => sessionOf(sessions, c.id).status === "connected")
+            .filter((c) => sessionOf(sessions, c.id).status === "connected" && !browseOnly(c.engine))
             .map((c) => (
               <Item
                 key={`query-${c.id}`}

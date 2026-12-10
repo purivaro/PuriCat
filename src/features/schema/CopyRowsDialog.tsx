@@ -7,6 +7,7 @@ import { toast } from "sonner";
 import { Button, inputClass, Segmented, Spinner } from "../../components/ui/primitives";
 import { clipboard, toClipboardTable } from "../../lib/clipboard";
 import { cn } from "../../lib/cn";
+import { browseOnly } from "../../lib/connection";
 import { errorMessage, ipc } from "../../lib/ipc";
 import type { ColumnMeta, ConnectionView, CopyPreview, OnProblem, PasteMode, PasteRowStatus, TableRef, UniqueKey } from "../../lib/types";
 import { sessionOf, useConnections } from "../../stores/connections";
@@ -68,7 +69,8 @@ export function CopyRowsDialog() {
 function Copier({ connection, table, onBusy, onDone }: { connection: ConnectionView; table: TableRef; onBusy: (b: boolean) => void; onDone: () => void }) {
   const { t, i18n } = useTranslation();
   const number = new Intl.NumberFormat(i18n.language);
-  const connections = useConnections((s) => s.connections);
+  // Rows are not written to SQL Server in this version.
+  const connections = useConnections((s) => s.connections).filter((c) => !browseOnly(c.engine));
   const sessions = useConnections((s) => s.sessions);
 
   const [sourceColumns, setSourceColumns] = useState<ColumnMeta[] | null>(null);

@@ -12,6 +12,8 @@ Status on 2026-11-16. This is a hand-maintained summary of **direct** dependenci
 |---|---|---|---|
 | tauri | 2 | MIT OR Apache-2.0 | Desktop shell, IPC |
 | sqlx | 0.8 | MIT OR Apache-2.0 | MySQL and PostgreSQL drivers, local SQLite store |
+| tiberius | 0.13 | MIT/Apache-2.0 | SQL Server driver ([ADR 0032](docs/adr/0032-sql-server.md)). Brings in `connection-string`, `enumflags2`, `secrecy`, `async-trait`, `futures-timer` (MIT OR Apache-2.0), `asynchronous-codec` and `pretty-hex` (MIT) |
+| tokio-util | 0.7 | MIT | The compat layer between tokio's sockets and the driver's |
 | SQLite (bundled through sqlx / `libsqlite3-sys`) | — | SQLite: public domain; `libsqlite3-sys` bindings: MIT | Local settings database |
 | keyring | 3 | MIT OR Apache-2.0 | OS credential store |
 | `tauri-plugin-clipboard-manager` (+ `@tauri-apps/plugin-clipboard-manager`) | 2 | MIT OR Apache-2.0 | Plain-text copy and paste in the data grid |
@@ -29,7 +31,7 @@ Status on 2026-11-16. This is a hand-maintained summary of **direct** dependenci
 | uuid | 1 | Apache-2.0 OR MIT | Connection ids |
 | serde, serde_json | 1 | MIT OR Apache-2.0 | Serialisation |
 
-TLS is provided by rustls (Apache-2.0 OR ISC OR MIT) with `ring` (Apache-2.0 AND ISC), pulled in through sqlx's `tls-rustls-ring-native-roots` feature. `tauri-plugin-dialog` brings in `rfd` and `tauri-plugin-fs` as dependencies (the filesystem plugin is compiled in but not registered; see [SECURITY.md](SECURITY.md)); their licences were not read. The rest of the transitive tree has not been reviewed and must be covered by the generated notice.
+TLS is provided by rustls (Apache-2.0 OR ISC OR MIT) with `ring` (Apache-2.0 AND ISC), pulled in through sqlx's `tls-rustls-ring-native-roots` feature. The SQL Server driver takes `tokio-rustls` with its default features, which add `aws-lc-rs` (ISC AND (Apache-2.0 OR ISC)) and the C library it builds, `aws-lc-sys` (ISC AND (Apache-2.0 OR ISC) AND Apache-2.0 AND MIT AND BSD-3-Clause AND (Apache-2.0 OR ISC OR MIT) AND (Apache-2.0 OR ISC OR MIT-0), as its manifest declares; its build tools `cmake`, `jobserver` and `fs_extra` are MIT OR Apache-2.0 and MIT). `aws-lc-sys` carries notices of its own (OpenSSL's and BoringSSL's heritage among them) that the generated notice must include. `tauri-plugin-dialog` brings in `rfd` and `tauri-plugin-fs` as dependencies (the filesystem plugin is compiled in but not registered; see [SECURITY.md](SECURITY.md)); their licences were not read. The rest of the transitive tree has not been reviewed and must be covered by the generated notice.
 
 ## Shipped in the app — JavaScript
 

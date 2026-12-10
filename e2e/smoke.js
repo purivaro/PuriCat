@@ -2581,6 +2581,90 @@
       await stage("ssh-browse", { firstRow: gridCells(), footer: footer() });
     }
 
+    // ---- SQL Server: connect, browse and read rows; nothing else is offered yet ---------
+    // The runner makes a database and a login that can only read it, on the local container
+    // of TESTING.md; without one the placeholders stay as they are.
+    const mssqlPort = "__MSSQL_PORT__";
+    if (!mssqlPort.startsWith("__")) {
+      const flat = (el) => el.textContent.replace(/\s+/g, " ").trim();
+      const menuOf = async (row, what) => {
+        await rightClick(row);
+        const items = await waitFor(() => {
+          const open = all(`[role="menu"]${OPEN} [role="menuitem"]`);
+          return open.length > 0 && open;
+        }, what);
+        const texts = items.map(flat);
+        await key("Escape");
+        await waitFor(() => all('[role="menu"]').every((m) => m.dataset.state === "closed"), `${what} to close`);
+        return texts;
+      };
+      await click(document.querySelector('button[aria-label="New connection"]'), "new connection");
+      await waitFor(dialog, "connection dialog");
+      await click(document.querySelector('[role="dialog"] [data-engine="sqlserver"]'), "SQL Server");
+      const note = flat(await waitFor(() => document.querySelector("[data-sqlserver-note]"), "what this version does with SQL Server"));
+      // There is no read-only session to ask SQL Server for, and nothing here writes to it.
+      const readOnly = document.querySelector('[role="dialog"] [role="switch"][aria-label="Read-only session"]');
+      if (!readOnly?.disabled || readOnly.getAttribute("aria-checked") === "true") throw new Error("a read-only session is offered for SQL Server");
+      const defaultPort = field("Port").value;
+      await type(field("Name"), "Shop on SQL Server");
+      await type(field("Host"), "127.0.0.1");
+      await type(field("Port"), mssqlPort);
+      await type(field("Username"), "puricat_e2e");
+      await type(field("Password"), "__MSSQL_PASSWORD__");
+      await click(exact('[role="dialog"] button', "Test connection"), "test SQL Server");
+      const tested = flat(await waitFor(() => document.querySelector('[role="dialog"] [data-test-result]'), "the SQL Server test", 20000));
+      if (!tested.startsWith("Connected to SQL Server 20")) throw new Error(`SQL Server test: ${tested}`);
+      await stage("sqlserver-dialog", { note, defaultPort, tested });
+      await save();
+
+      // Its databases, schemas, tables and views.
+      const msRow = await waitFor(() => treeRow("Shop on SQL Server"), "the SQL Server connection in the tree");
+      await click(msRow, "connect to SQL Server");
+      const msGroup = () => treeRow("Shop on SQL Server")?.closest('[role="group"]');
+      const inMs = (label) => [...(msGroup()?.querySelectorAll("[data-tree-row]") ?? [])].find((r) => rowLabel(r) === label);
+      const msDb = await waitFor(() => inMs("puricat_e2e"), "SQL Server's databases", 20000);
+      await click(msDb, "the database on SQL Server");
+      const salesRow = await waitFor(() => inMs("sales"), "its schemas");
+      await click(salesRow, "the sales schema");
+      const ordersRow = await waitFor(() => inMs("orders"), "the tables of sales");
+      await waitFor(() => inMs("big_orders"), "the views of sales");
+      const tree = [...msGroup().querySelectorAll("[data-tree-row]")].map(rowLabel);
+      // Only what this version does is offered: no query tab, no changes, no other tools.
+      const menus = {
+        connection: await menuOf(treeRow("Shop on SQL Server"), "the connection's menu"),
+        database: await menuOf(inMs("puricat_e2e"), "the database's menu"),
+        schema: await menuOf(inMs("sales"), "the schema's menu"),
+        table: await menuOf(inMs("orders"), "the table's menu"),
+      };
+      const offered = Object.values(menus).flat();
+      const notYet = ["New query", "Open SQL file", "New database", "Users", "Sessions", "Find", "Compare", "New table", "New view", "Definition", "Rename", "Change", "Copy rows", "Empty", "Drop", "Back up"];
+      const leaked = offered.filter((item) => notYet.some((x) => item.startsWith(x)));
+      if (leaked.length) throw new Error(`SQL Server offers ${leaked.join(", ")}`);
+      if (menus.table.join() !== "Open data,Copy name") throw new Error(`the table's menu: ${menus.table}`);
+      if (menus.schema.join() !== "Refresh") throw new Error(`the schema's menu: ${menus.schema}`);
+      if (menus.database.join() !== "Copy name,Refresh") throw new Error(`the database's menu: ${menus.database}`);
+
+      // Rows, read only, with no filter to offer.
+      await click(inMs("orders"), "orders on SQL Server");
+      await waitFor(() => activePanel()?.textContent.includes("Shop on SQL Server") && gridCells().includes("SO-20001"), "rows from SQL Server", 20000);
+      const msFirstRow = gridCells();
+      if (!msFirstRow.includes("สมชาย ใจดี") || !msFirstRow.includes("1250.00") || !msFirstRow.includes("2026-12-01 09:30:00")) throw new Error(`the first row: ${msFirstRow}`);
+      if (editState() !== "read-only") throw new Error(`a SQL Server table is ${editState()}`);
+      if (document.querySelector(`${panelSel} [data-filter-toggle]`)) throw new Error("a filter is offered on SQL Server");
+      await stage("sqlserver-browse", { tree, menus, firstRow: msFirstRow, footer: footer() });
+
+      // A shortened cell, whole: read by the row's key.
+      const NOTE_MS = 6;
+      const shortened = cellText(1, NOTE_MS).length;
+      mouse(cellAt(1, NOTE_MS), "dblclick");
+      const msBox = await waitFor(() => document.querySelector("[data-cell-dialog] [data-cell-value]"), "the whole note from SQL Server", 15000);
+      await waitFor(() => msBox.value.length === 1802, "all 1802 characters of the note");
+      if (!msBox.readOnly) throw new Error("the whole value of a SQL Server cell can be edited");
+      await stage("sqlserver-cell", { shortened, whole: msBox.value.length, where: document.querySelector("[data-cell-dialog] [data-cell-where]")?.textContent.trim() });
+      await key("Escape");
+      await waitFor(() => all("[data-cell-dialog]").every((d) => d.dataset.state === "closed"), "the SQL Server cell closed");
+    }
+
     // ---- duplicate + delete through context menus -----------------------------------
     await rightClick(treeRow("Demo MySQL"));
     await click(await waitFor(() => menuItem("Duplicate"), "context menu"), "duplicate");

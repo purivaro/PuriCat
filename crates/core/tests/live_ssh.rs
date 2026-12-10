@@ -561,7 +561,7 @@ async fn databases_are_reached_through_an_ssh_tunnel() {
         );
         assert_eq!(sshd.tunnels(), 1);
         let info = session.server_info().await.unwrap();
-        assert!(info.version.starts_with("SQL Server"), "{}", info.version);
+        assert!(info.version.starts_with("20"), "{}", info.version);
         assert_eq!(info.tls, Some(true));
         let dbs = session.list_databases().await.unwrap();
         assert!(dbs.iter().any(|d| d.name == "master"));

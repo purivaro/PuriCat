@@ -4,6 +4,8 @@
 
 Accepted and implemented for MySQL and PostgreSQL. Proposed and unverified for SQL Server (Phase 2b).
 
+Update 2026-12-10: SQL Server is implemented with `tiberius` 0.13 and rustls, for connecting and browsing, and verified against SQL Server 2022 in a local container; see [ADR 0032](0032-sql-server.md). Sign-in is SQL Server's own login only, as below.
+
 ## Context
 
 PuriCat targets MySQL, PostgreSQL and SQL Server. Engines differ in namespaces, quoting, transaction semantics and catalogue queries; the brief asks for capability-aware adapters rather than SQL string substitution. The local settings store also needs SQLite.

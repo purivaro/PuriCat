@@ -167,7 +167,8 @@ impl SqlServerSession {
         Ok((version, major))
     }
 
-    /// As the server describes itself: `SQL Server 2022 (16.0.4335.5) Developer Edition (64-bit)`.
+    /// The release, build and edition: `2022 (16.0.4335.5) Developer Edition (64-bit)`; the
+    /// engine's name goes before it where it is shown, as for the other engines.
     pub async fn version(&self) -> Result<String> {
         let (number, major) = self.product_version().await?;
         let edition = self
@@ -178,18 +179,21 @@ impl SqlServerSession {
             .await?
             .unwrap_or_default();
         let release = match major {
-            11 => " 2012",
-            12 => " 2014",
-            13 => " 2016",
-            14 => " 2017",
-            15 => " 2019",
-            16 => " 2022",
-            17 => " 2025",
+            11 => "2012",
+            12 => "2014",
+            13 => "2016",
+            14 => "2017",
+            15 => "2019",
+            16 => "2022",
+            17 => "2025",
             _ => "",
         };
-        Ok(format!("SQL Server{release} ({number}) {edition}")
-            .trim()
-            .to_string())
+        let version = if release.is_empty() {
+            format!("{number} {edition}")
+        } else {
+            format!("{release} ({number}) {edition}")
+        };
+        Ok(version.trim().to_string())
     }
 
     /// Whether this session is encrypted. Reading it needs `VIEW SERVER STATE` (2019 and

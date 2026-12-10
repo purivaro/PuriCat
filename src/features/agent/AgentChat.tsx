@@ -7,7 +7,7 @@ import { toast } from "sonner";
 import { Button, IconButton, Spinner, Switch } from "../../components/ui/primitives";
 import { clipboard } from "../../lib/clipboard";
 import { cn } from "../../lib/cn";
-import { homeDatabase } from "../../lib/connection";
+import { browseOnly, homeDatabase } from "../../lib/connection";
 import { ipc } from "../../lib/ipc";
 import type { AgentAccess, AiProvider, ModelChoice } from "../../lib/types";
 import { type ChatProposal, type ChatTarget, type ChatTurn, type ToolStep, useAgent } from "../../stores/agent";
@@ -28,7 +28,7 @@ interface Scope {
   /** Shown in the app only; never sent. */
   label: string | null;
   /** Why there is no context to share. */
-  missing: "noTab" | "closed" | "noDatabase" | null;
+  missing: "noTab" | "closed" | "noDatabase" | "engine" | null;
   /** The active query tab, whose text goes along with the schema. */
   sqlTabId: string | null;
 }
@@ -41,6 +41,8 @@ function useScope(): Scope {
   return useMemo(() => {
     if (!tab || tab.kind === "welcome" || !connection) return { target: null, label: null, missing: "noTab", sqlTabId: null };
     if (session?.status !== "connected") return { target: null, label: connection.name, missing: "closed", sqlTabId: null };
+    // SQL Server: no context or tools yet.
+    if (browseOnly(connection.engine)) return { target: null, label: connection.name, missing: "engine", sqlTabId: null };
     const schemas = session.info.capabilities.schemas;
     const database = tab.kind === "table" ? tab.table.database : (tab.database ?? homeDatabase(connection, schemas));
     if (!database) return { target: null, label: connection.name, missing: "noDatabase", sqlTabId: null };
@@ -494,7 +496,11 @@ function AccessButton({ scope, provider }: { scope: Scope; provider: AiProvider 
               </button>
             ))}
           </div>
-          {access !== "none" && !scope.target && <p className="mt-3 rounded-lg bg-sunken px-3 py-2 text-xs text-fg-muted">{t("ai.access.noTab")}</p>}
+          {access !== "none" && !scope.target && (
+            <p className="mt-3 rounded-lg bg-sunken px-3 py-2 text-xs text-fg-muted">
+              {t(scope.missing === "engine" ? "ai.access.engine" : "ai.access.noTab")}
+            </p>
+          )}
           {access === "data" && production && (
             <p role="alert" className="mt-3 flex items-start gap-2 rounded-lg bg-danger-soft px-3 py-2 text-xs font-medium text-danger">
               <TriangleAlert className="mt-px size-3.5 shrink-0" />

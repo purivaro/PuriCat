@@ -8,7 +8,7 @@ Status values: **Accepted** (decided; the record says whether it is implemented)
 |---|---|---|---|
 | [0001](0001-tauri-react-desktop-shell.md) | Tauri 2 + Rust + React/TypeScript shell | Accepted | Yes |
 | [0002](0002-core-crate-and-thin-ipc.md) | Core crate without Tauri, thin IPC layer | Accepted | Yes |
-| [0003](0003-database-drivers.md) | sqlx for MySQL and PostgreSQL; tiberius planned for SQL Server | Accepted (MySQL, PostgreSQL); Proposed (SQL Server) | MySQL and PostgreSQL only |
+| [0003](0003-database-drivers.md) | sqlx for MySQL and PostgreSQL; tiberius for SQL Server | Accepted | Yes (SQL Server: browsing only, see 0032) |
 | [0004](0004-server-side-text-rendering.md) | Values rendered to text by the server on the read path | Accepted | Yes (query results use the text protocol instead, see 0015) |
 | [0005](0005-local-store-and-secrets.md) | SQLite settings store + OS credential store | Accepted | Yes |
 | [0006](0006-data-grid.md) | Custom grid on TanStack Virtual | Accepted; performance and multi-range validation still open in Phase 3 | Browsing, editing, single-range selection, paste |
@@ -43,5 +43,7 @@ Status values: **Accepted** (decided; the record says whether it is implemented)
 | [0030](0030-structure-compare.md) | Structure compare, the report: each side (a MySQL database or a PostgreSQL schema, same engine) read with four whole-schema catalogue queries, compared without the server — tables, views and columns by name, indexes and foreign keys by what they are, MySQL integer display widths ignored. Read-only; generating the changes is a later slice | Accepted | MySQL 9.3.0 and PostgreSQL 16.13 (live tests); through the window on MySQL |
 
 | [0031](0031-ssh-tunnels-through-system-ssh.md) | SSH tunnels through the system's `ssh`, so `~/.ssh/config`, keys and the agent apply as in a terminal; `BatchMode` and `StrictHostKeyChecking=yes` on the command line; a server not seen before shown with its fingerprints and trusted into PuriCat's own known-hosts file; readiness from ssh's log, not a probe; the tunnel kept by the session, and by a backup or a restore while it runs; `verify-full` refused through a tunnel | Accepted | MySQL 9.3.0 and PostgreSQL 16.13 behind the system's `sshd` run on 127.0.0.1 (live tests); the stages through the window (MySQL); a Windows SSH server and a scheduled backup by hand. No database behind a remote SSH server yet; Windows as the client not tried |
+
+| [0032](0032-sql-server.md) | SQL Server through `tiberius` with rustls: SQL login, host and port (no named-instance lookup); TLS modes mapped onto SQL Server's encryption levels, the certificate's name checked against the profile's host, so `verify-full` works through a tunnel; 2012 or later; values rendered as text by the server, whole cells read again by the key in its own type, a stoppable count. No read-only profiles (SQL Server has no such session). Browsing only: the rest is refused by the backend and hidden in the UI | Accepted | SQL Server 2022 on Linux in a local container (live tests, both rustls providers, through an SSH tunnel; the stages through the window). No other release, no Windows server, no Windows client |
 
 To add a record: copy the section layout of an existing one, use the next number, and add a row here. Do not rewrite an accepted record; supersede it with a new one.

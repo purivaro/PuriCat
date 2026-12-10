@@ -189,6 +189,16 @@ impl ConnectionProfile {
                     .into(),
             ));
         }
+        // `HOST\INSTANCE` asks the SQL Server Browser for the instance's port, which this
+        // version does not do; `HOST,PORT` is how SQL Server's own tools spell a port.
+        if self.engine == Engine::Sqlserver && self.host.contains(['\\', ',']) {
+            return Err(Error::Invalid(
+                "Enter the server's host alone, and its port under Port. A named instance \
+                 (HOST\\INSTANCE) is reached by its own TCP port: SQL Server Configuration \
+                 Manager shows it under the instance's TCP/IP"
+                    .into(),
+            ));
+        }
         self.ssh = match self.ssh.take() {
             Some(ssh) => ssh.normalized()?,
             None => None,
@@ -291,8 +301,14 @@ mod tests {
         p.port = 1433;
         assert!(p.clone().normalized().is_ok());
         p.read_only = true;
-        let refused = p.normalized().unwrap_err().to_string();
+        let refused = p.clone().normalized().unwrap_err().to_string();
         assert!(refused.contains("db_datareader"), "{refused}");
+        p.read_only = false;
+        for host in [r"db.example\SQLEXPRESS", "db.example,1433"] {
+            p.host = host.into();
+            let refused = p.clone().normalized().unwrap_err().to_string();
+            assert!(refused.contains("named instance"), "{host}: {refused}");
+        }
     }
 
     #[test]

@@ -179,11 +179,7 @@ async fn sql_server_connects_browses_and_reads_rows() {
     // The server as the status bar shows it.
     let info = session.server_info().await.unwrap();
     assert_eq!(info.engine, Engine::Sqlserver);
-    assert!(
-        info.version.starts_with("SQL Server 20"),
-        "{}",
-        info.version
-    );
+    assert!(info.version.starts_with("20"), "{}", info.version);
     assert_eq!(info.tls, Some(true));
     assert!(!info.read_only);
     assert!(info.capabilities.schemas);
