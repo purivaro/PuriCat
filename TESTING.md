@@ -862,7 +862,7 @@ macOS on Apple Silicon; local MySQL 9.3.0 and PostgreSQL 16.13; Claude Code 2.1.
 
 | Check | Result |
 |---|---|
-| Unit tests of `link` (11) | Pass: every row of "Live database tests: `live_link`" above that names the unit tests |
+| Unit tests of `link` (11) | Pass: everything the paragraph under the `live_link` table above lists |
 | `live_link` (2 tests) with MySQL and PostgreSQL | Pass, no skip message: every row of its table. The query of a caller that hung up was seen on the server and was gone well within the 10 seconds allowed (both tests together took 0.25 s) |
 | `pnpm check` | Pass (Vitest 140, every Rust test of the workspace, `cargo fmt`, `clippy -D warnings`, `tsc`) |
 | The real Claude Code with the app closed | By hand, in a scratch folder, the server given only with `--mcp-config` and `--strict-mcp-config`: the server "connected", its six tools listed, `list_connections` answered "PuriCat is not open, or its Claude Code link is off…", and the model passed that on to the person. Cost $0.0085 |
