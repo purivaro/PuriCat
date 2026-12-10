@@ -390,8 +390,8 @@ pub async fn scan_host_key(ssh: &SshTunnel) -> Result<HostKey> {
     if let Some(how) = indirect(&config) {
         return Err(Error::Unsupported(format!(
             "{} reaches its server through {how} in your SSH config, so PuriCat cannot read its key \
-             directly. Run {} once in Terminal and accept the key there; PuriCat reads \
-             ~/.ssh/known_hosts too.",
+             directly. Run {} once in Terminal and accept the key there, then connect again: \
+             PuriCat reads ~/.ssh/known_hosts too.",
             ssh.host,
             terminal_command(ssh)
         )));
