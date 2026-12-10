@@ -76,6 +76,8 @@ PuriCat talks to the **Claude Code** or **Codex** command-line tool that you hav
 
 To use the agent, install [Claude Code](https://claude.com/claude-code) and sign in (`claude auth login`); PuriCat finds it by itself. Codex is supported the same way, but its tool calls have not been verified yet. What you send to the AI goes to that provider under your own account: [AI_INTEGRATION.md](AI_INTEGRATION.md) says exactly what is sent.
 
+**Your own Claude Code sessions can read through PuriCat too.** The cable button in the AI panel opens the *Claude Code link*: turn it on, choose what each connection shares (structure, or structure and rows; a Production connection shares structure only), and run the command it shows once in your project's folder. A Claude Code session in your editor can then look things up in those connections through PuriCat, without their passwords leaving PuriCat. It can only read, and PuriCat asks you before a new project folder may use it. Sharing a connection shares every database its account can see. The link works on macOS and Linux while PuriCat is open; SQL Server connections cannot be shared yet. It has been tested with the real Claude Code, but not yet through PuriCat's window: see [ADR 0033](docs/adr/0033-tools-for-your-own-claude-code.md).
+
 ### A new database, with its SQL in view
 
 Right-click a MySQL or PostgreSQL connection and choose *New database…*: give it a name, pick the character set and collation (MySQL) or the owner, template and encoding (PostgreSQL) from what that server offers, and read the exact `CREATE DATABASE` statement before it runs.
