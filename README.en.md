@@ -22,7 +22,7 @@
 
 ![PuriCat: a PostgreSQL table next to the AI agent, which has read the data and proposed a change that waits for approval](docs/images/hero.png)
 
-> **Early development (v0.4).** PuriCat connects to **MySQL** and **PostgreSQL** servers and opens **SQLite** files, and has been tested on **macOS on Apple Silicon** only. There is no Windows or Linux build yet. Until you trust it, use it on data you can afford to lose or with a read-only account. [STATUS.md](STATUS.md) lists every feature and how it was tested.
+> **Early development (v0.5).** PuriCat connects to **MySQL** and **PostgreSQL** servers and opens **SQLite** files, and has been tested on **macOS on Apple Silicon** only. There is no Windows or Linux build yet. Until you trust it, use it on data you can afford to lose or with a read-only account. [STATUS.md](STATUS.md) lists every feature and how it was tested.
 
 ## Download
 
@@ -93,6 +93,8 @@ A MySQL or PostgreSQL connection's menu also has *Users and privileges…*: the 
 *Server sessions…* in the same menu lists who is connected to the server and what each session runs, for how long. A statement that runs too long can be stopped, or a forgotten session ended, after the statement that does it (`KILL QUERY`, `pg_cancel_backend`, …) is shown. A read-only connection only lists.
 
 *Find in database…* in a database's menu (or a PostgreSQL schema's) looks for a value in every table — contains, is exactly, or starts with — reading each table once on the server and showing, as it goes, the tables and columns that hold it and in how many rows. A result opens the table showing just those rows; *Stop* ends the search at once. It can also find the tables and columns whose *name* contains some text. Nothing is changed.
+
+*Compare structure…* on a database (on PostgreSQL, a schema) compares it with another of the same engine — local against production, say — and lists the tables each has alone and, for the tables both have, the columns, indexes and foreign keys that differ. Nothing is changed.
 
 *Copy rows to…* in a table's menu copies its rows into a table on any connection — another database, another server, even MySQL to PostgreSQL. Columns pair up by name, the first rows are checked against the target, and the rows are then written a thousand at a time, with the same choice and report as a large import.
 
