@@ -194,8 +194,10 @@ impl ConnectionProfile {
             None => None,
         };
         // The certificate names the database server; through a tunnel PuriCat reaches it at
-        // 127.0.0.1, so a check of the name would always fail.
-        if self.ssh.is_some() && self.tls == TlsMode::VerifyFull {
+        // 127.0.0.1, so a check of the name would always fail. SQL Server's driver is told the
+        // name to check, the host of the profile, so there it works.
+        if self.ssh.is_some() && self.tls == TlsMode::VerifyFull && self.engine != Engine::Sqlserver
+        {
             return Err(Error::Invalid(
                 "Checking the server's name in its certificate cannot work through an SSH tunnel: \
                  choose “Verify the certificate” or “Require” instead"
@@ -383,7 +385,10 @@ mod tests {
             host: "bastion".into(),
             ..Default::default()
         });
-        assert!(p.normalized().is_err());
+        assert!(p.clone().normalized().is_err());
+        p.engine = Engine::Sqlserver;
+        p.port = 1433;
+        assert!(p.normalized().is_ok());
         // A file has no tunnel.
         let lite: ConnectionProfile = serde_json::from_value(serde_json::json!({
             "name": "f", "engine": "sqlite", "file": "/tmp/x.db", "ssh": { "host": "bastion" }

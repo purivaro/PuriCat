@@ -88,7 +88,7 @@ impl SqlServerSession {
         let timeout = Duration::from_secs(profile.connect_timeout_secs as u64);
         let config = config(profile, password, named_host, timeout);
         // Connect once before anything else, to report the real reason it failed.
-        let first = match open(&config, timeout, profile.tls).await {
+        let first = match Box::pin(open(&config, timeout, profile.tls)).await {
             Ok(conn) => conn,
             Err(e) => {
                 return Err(match &tunnel {
@@ -123,7 +123,9 @@ impl SqlServerSession {
         let pooled = self.idle.lock().ok().and_then(|mut idle| idle.pop());
         let conn = match pooled {
             Some(conn) => conn,
-            None => open(&self.config, self.timeout, self.tls).await?,
+            // Boxed: the driver's connect is a large future, and would otherwise be part of
+            // every session call's own, on the stack of whoever awaits it.
+            None => Box::pin(open(&self.config, self.timeout, self.tls)).await?,
         };
         Ok(Lease {
             session: self,

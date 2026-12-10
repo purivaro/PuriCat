@@ -514,6 +514,30 @@ async fn tls_modes_and_the_errors_a_user_sees() {
         assert!(e.to_lowercase().contains("certificate"), "{tls:?}: {e}");
     }
 
+    // With the CA of the server's certificate (`PURICAT_TEST_SQLSERVER_CA`; TESTING.md makes
+    // one for `localhost` only), "verify" connects when the host is the certificate's name.
+    // Both modes check the name: the driver has no way to check the chain alone.
+    if let Ok(ca) = std::env::var("PURICAT_TEST_SQLSERVER_CA") {
+        let mut named = Target {
+            profile: t.profile.clone(),
+            password: t.password.clone(),
+        };
+        named.profile.host = "localhost".into();
+        named.profile.tls_ca_path = Some(ca);
+        for tls in [TlsMode::VerifyCa, TlsMode::VerifyFull] {
+            let session = connect(&named, tls)
+                .await
+                .unwrap_or_else(|e| panic!("{tls:?}: {e}"));
+            assert_eq!(session.server_info().await.unwrap().tls, Some(true));
+            session.close().await;
+        }
+        named.profile.host = "127.0.0.1".into();
+        for tls in [TlsMode::VerifyCa, TlsMode::VerifyFull] {
+            let e = refused(connect(&named, tls).await).to_string();
+            assert!(e.contains("127.0.0.1"), "{tls:?}: {e}");
+        }
+    }
+
     let wrong = Target {
         profile: t.profile.clone(),
         password: "not the password".into(),

@@ -575,6 +575,20 @@ async fn databases_are_reached_through_an_ssh_tunnel() {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+        // Through the tunnel, a certificate is checked against the host the profile names,
+        // not the tunnel's end on 127.0.0.1 (`PURICAT_TEST_SQLSERVER_CA`: see TESTING.md).
+        if let Ok(ca) = std::env::var("PURICAT_TEST_SQLSERVER_CA") {
+            let mut named = t.clone();
+            named.profile.host = "localhost".into();
+            named.profile.tls = puricat_core::model::TlsMode::VerifyFull;
+            named.profile.tls_ca_path = Some(ca);
+            let session = Session::connect(&through(&named, &tunnel), named.password.as_deref())
+                .await
+                .map_err(|e| e.to_string())
+                .expect("verified through the tunnel");
+            assert_eq!(session.server_info().await.unwrap().tls, Some(true));
+            session.close().await;
+        }
         let mut closed = t.clone();
         closed.profile.port = 1;
         let behind =
