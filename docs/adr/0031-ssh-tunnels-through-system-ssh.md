@@ -4,7 +4,7 @@
 
 Accepted. Supersedes [0009](0009-ssh-tunnels.md), which proposed `russh` and was never built. Verification is recorded in [TESTING.md](../../TESTING.md), "Results — 2026-12-10 (SSH tunnels)".
 
-Verified on this Mac (OpenSSH 10.3 client, the system's `sshd` run as the user on 127.0.0.1) with MySQL 9.3.0 and PostgreSQL 16.13 behind it: live tests on both. The end-to-end stages through the window (MySQL: the form, the key shown and trusted from the side bar, rows browsed) pass. Tried by hand: a Windows SSH server (Win32-OpenSSH 9.8) reached by an alias of `~/.ssh/config`, and a scheduled backup through a tunnel with the runner started by launchd. Not tried yet: a database behind a remote SSH server, a key held by the agent, `ProxyJump`, and Windows as the client.
+Verified on this Mac (OpenSSH 10.3 client, the system's `sshd` run as the user on 127.0.0.1) with MySQL 9.3.0 and PostgreSQL 16.13 behind it: live tests on both. The end-to-end stages through the window (MySQL: the form, the key shown and trusted from the side bar, rows browsed) pass, in a full run. Tried by hand: a Windows SSH server (Win32-OpenSSH 9.8) reached by an alias of `~/.ssh/config`, and a scheduled backup through a tunnel with the runner started by launchd. Not tried yet: a database behind a remote SSH server, a key held by the agent, `ProxyJump`, and Windows as the client.
 
 ## Context
 
