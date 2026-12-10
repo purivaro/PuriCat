@@ -1,5 +1,6 @@
 mod backups;
 mod commands;
+mod link;
 mod state;
 mod updates;
 
@@ -32,6 +33,9 @@ pub fn run() {
             tauri::async_runtime::spawn(async move {
                 let _ = backups::sync_agent(&handle.state::<state::AppState>()).await;
             });
+            // The Claude Code link comes back on if the person left it on.
+            let handle = app.handle().clone();
+            tauri::async_runtime::spawn(async move { link::start_if_enabled(&handle).await });
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -129,6 +133,13 @@ pub fn run() {
             commands::agent_proposal_reject,
             commands::agent_audit,
             commands::clear_agent_audit,
+            link::link_status,
+            link::link_set_enabled,
+            link::link_set_share,
+            link::link_allow_folder,
+            link::link_decline_folder,
+            link::link_forget_folder,
+            link::link_clear_calls,
             backups::backup_plan,
             backups::pick_backup_folder,
             backups::save_backup_job,
@@ -141,6 +152,7 @@ pub fn run() {
             updates::install_update,
             updates::restart_app,
             commands::e2e_report,
+            link::e2e_link_client,
         ]);
 
     #[cfg(target_os = "macos")]

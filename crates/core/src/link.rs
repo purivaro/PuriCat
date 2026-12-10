@@ -1,0 +1,1195 @@
+//! PuriCat's database tools for the user's own Claude Code sessions (ADR 0033).
+//!
+//! The person's CLI starts `puricat --mcp` as an MCP server. That process answers the
+//! handshake and the tool list itself, from [`tools`], and forwards each call over the
+//! [`Listener`]'s Unix socket to the running app, together with who is asking. The app
+//! decides with [`run_tool`] over the connections the person shared. The bridge holds no
+//! credentials and has no database code; the socket exists only while the link is on.
+//!
+//! Only reading is here (slice 1): the catalogue and `run_select`. `propose_sql` of
+//! [`DbTools`] is never reachable through the link.
+
+use std::future::Future;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::agent_tools::{DbTools, MAX_ROWS};
+use crate::db::Session;
+use crate::mcp::{ToolHost, ToolOutput, ToolSpec};
+use crate::model::{Engine, Environment};
+use crate::{Error, Result};
+
+/// The name the tools are registered under (`mcp__puricat__…` in Claude Code).
+pub const SERVER_NAME: &str = crate::mcp::SERVER_NAME;
+/// PuriCat's bundle identifier, which names its data folder.
+pub const APP_IDENTIFIER: &str = "com.purivaro.puricat";
+/// A Unix socket's path is limited to 104 bytes on macOS, the terminating zero included.
+const MAX_SOCKET_PATH: usize = 103;
+/// A request longer than this is not read.
+const MAX_REQUEST_BYTES: u64 = 1 << 20;
+/// The request line must arrive this soon after connecting.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+/// Calls the app works on at the same time; more wait their turn. `run_select` opens a
+/// database connection of its own, so this also bounds those.
+const MAX_CONCURRENT_CALLS: usize = 4;
+/// How long the bridge waits for the app's answer. `run_select` gives up after 30 seconds.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(90);
+/// What a client claims about itself is cut to this before it is kept or shown.
+pub const MAX_CLIENT_CHARS: usize = 100;
+pub const MAX_FOLDER_CHARS: usize = 500;
+
+/// What the person shares of one connection.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Level {
+    /// The catalogue: databases, schemas, tables, columns.
+    Structure,
+    /// The catalogue and `run_select`.
+    Rows,
+}
+
+impl Level {
+    pub fn parse(text: &str) -> Option<Level> {
+        match text {
+            "structure" => Some(Level::Structure),
+            "rows" => Some(Level::Rows),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::Structure => "structure",
+            Level::Rows => "rows",
+        }
+    }
+}
+
+/// The most a connection with this label may be shared at. Rows of a Production database
+/// are not shared in this version (ADR 0033, decision 1).
+pub fn cap(level: Level, environment: Environment) -> Level {
+    match environment {
+        Environment::Production => Level::Structure,
+        _ => level,
+    }
+}
+
+/// A connection the person shares, as it is at the time of the call.
+pub struct Shared {
+    pub id: String,
+    pub name: String,
+    pub engine: Engine,
+    pub environment: Environment,
+    /// The database the profile opens by default, if it names one.
+    pub database: Option<String>,
+    /// What the person chose; [`cap`] is applied on top at every call.
+    pub level: Level,
+    /// The session PuriCat holds, if the connection is open.
+    pub session: Option<Arc<Session>>,
+}
+
+impl Shared {
+    pub fn effective_level(&self) -> Level {
+        cap(self.level, self.environment)
+    }
+}
+
+/// One call, from the bridge to the app: one JSON line.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Request {
+    /// `clientInfo` of the CLI, for example `claude-code 2.1.332`. A label only.
+    pub client: String,
+    /// The bridge's working directory: the project folder for Claude Code. A label only.
+    pub folder: String,
+    pub tool: String,
+    #[serde(default)]
+    pub arguments: Value,
+}
+
+/// The app's answer: one JSON line.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct Reply {
+    pub text: String,
+    #[serde(rename = "isError")]
+    pub is_error: bool,
+}
+
+impl From<ToolOutput> for Reply {
+    fn from(output: ToolOutput) -> Reply {
+        Reply {
+            text: output.text,
+            is_error: output.is_error,
+        }
+    }
+}
+
+fn cut(text: &str, max: usize) -> String {
+    match text.char_indices().nth(max) {
+        Some((at, _)) => format!("{}…", &text[..at]),
+        None => text.to_string(),
+    }
+}
+
+fn text_arg<'a>(arguments: &'a Value, key: &str) -> Option<&'a str> {
+    arguments
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+pub fn engine_name(engine: Engine) -> &'static str {
+    match engine {
+        Engine::Mysql => "MySQL",
+        Engine::Postgres => "PostgreSQL",
+        Engine::Sqlite => "SQLite",
+        Engine::Sqlserver => "SQL Server",
+    }
+}
+
+fn environment_name(environment: Environment) -> &'static str {
+    match environment {
+        Environment::Development => "Development",
+        Environment::Staging => "Staging",
+        Environment::Production => "Production",
+    }
+}
+
+/// The tools, the same whatever is shared: a tool that is not allowed for the connection it
+/// names is refused when called, with the reason.
+pub fn tools() -> Vec<ToolSpec> {
+    let connection = json!({
+        "type": "string",
+        "description": "The connection's name exactly as list_connections gives it."
+    });
+    let database = json!({ "type": "string", "description": "The database's name." });
+    let schema = json!({
+        "type": "string",
+        "description": "PostgreSQL only: the schema. Leave out for \"public\"."
+    });
+    vec![
+        ToolSpec {
+            name: "list_connections",
+            description: "List the database connections the person shares from the PuriCat \
+                          app: name, engine, label (Development, Staging, Production), what \
+                          is shared (structure, or structure and rows) and whether it is open \
+                          in PuriCat. Start here. No host, user name or password is ever \
+                          given out; the tools use the connection PuriCat holds, and only \
+                          while it is open there."
+                .into(),
+            input_schema: json!({ "type": "object", "properties": {} }),
+            read_only: true,
+        },
+        ToolSpec {
+            name: "list_databases",
+            description: "List the databases of a shared connection.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "connection": connection },
+                "required": ["connection"],
+            }),
+            read_only: true,
+        },
+        ToolSpec {
+            name: "list_schemas",
+            description: "List the schemas of a PostgreSQL database.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "connection": connection, "database": database },
+                "required": ["connection", "database"],
+            }),
+            read_only: true,
+        },
+        ToolSpec {
+            name: "list_tables",
+            description: "List the tables and views of a database (of a schema, on \
+                          PostgreSQL)."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": { "connection": connection, "database": database, "schema": schema },
+                "required": ["connection", "database"],
+            }),
+            read_only: true,
+        },
+        ToolSpec {
+            name: "describe_table",
+            description: "Columns, types, defaults and keys of one table or view.".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "connection": connection, "database": database, "schema": schema,
+                    "table": { "type": "string" },
+                },
+                "required": ["connection", "database", "table"],
+            }),
+            read_only: true,
+        },
+        ToolSpec {
+            name: "run_select",
+            description: format!(
+                "Run ONE read-only statement (SELECT, WITH, SHOW, EXPLAIN) on a database of a \
+                 connection shared with rows, and get its rows. It runs in a read-only \
+                 transaction; anything that writes is refused. Returns at most max_rows rows \
+                 (default 50, at most {MAX_ROWS}); select only the columns you need. Qualify \
+                 names with the schema on PostgreSQL."
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "connection": connection, "database": database,
+                    "sql": { "type": "string" },
+                    "max_rows": { "type": "integer", "minimum": 1, "maximum": MAX_ROWS },
+                },
+                "required": ["connection", "database", "sql"],
+            }),
+            read_only: true,
+        },
+    ]
+}
+
+fn render_connections(shared: &[Shared]) -> String {
+    if shared.is_empty() {
+        return "No connection is shared yet. The person chooses what to share in the PuriCat \
+                app: AI panel → Claude Code link."
+            .into();
+    }
+    let mut out = format!(
+        "{} connection{} shared from PuriCat. Name a connection exactly as written here.\n",
+        shared.len(),
+        if shared.len() == 1 { " is" } else { "s are" }
+    );
+    for connection in shared {
+        let level = match (connection.effective_level(), connection.level) {
+            (Level::Rows, _) => "structure and rows",
+            (Level::Structure, Level::Rows) => {
+                "structure only (rows of a Production connection are not shared)"
+            }
+            (Level::Structure, Level::Structure) => "structure only",
+        };
+        out.push_str(&format!(
+            "- \"{}\": {}, {}, {level}",
+            connection.name,
+            engine_name(connection.engine),
+            environment_name(connection.environment),
+        ));
+        if let Some(database) = &connection.database {
+            out.push_str(&format!(", default database {database}"));
+        }
+        if connection.engine == Engine::Sqlserver {
+            out.push_str(", not usable from here yet (SQL Server)");
+        } else if connection.session.is_some() {
+            out.push_str(", open in PuriCat");
+        } else {
+            out.push_str(", not open: ask the person to open it in PuriCat");
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// The connection a call names. A name two shared connections have is refused rather than
+/// guessed.
+pub fn resolve<'a>(shared: &'a [Shared], arguments: &Value) -> Result<&'a Shared> {
+    let name = text_arg(arguments, "connection").ok_or_else(|| {
+        Error::Invalid(
+            "Give the connection's name in \"connection\"; list_connections lists them".into(),
+        )
+    })?;
+    let exact: Vec<&Shared> = shared.iter().filter(|c| c.name == name).collect();
+    let matches = if exact.is_empty() {
+        let lower = name.to_lowercase();
+        shared
+            .iter()
+            .filter(|c| c.name.to_lowercase() == lower)
+            .collect()
+    } else {
+        exact
+    };
+    match matches.as_slice() {
+        [one] => Ok(one),
+        [] => Err(Error::Invalid(format!(
+            "No shared connection is named \"{name}\". list_connections lists the shared ones."
+        ))),
+        _ => Err(Error::Invalid(format!(
+            "More than one shared connection is named \"{name}\". Ask the person to rename one \
+             in PuriCat."
+        ))),
+    }
+}
+
+async fn list_databases(session: &Session) -> Result<String> {
+    let databases = session.list_databases().await?;
+    let (system, own): (Vec<_>, Vec<_>) = databases.iter().partition(|d| d.system);
+    let names = |list: &[&crate::db::Namespace]| {
+        list.iter()
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let mut out = if own.is_empty() {
+        "No databases besides the system ones.".to_string()
+    } else {
+        format!("Databases: {}", names(&own))
+    };
+    if !system.is_empty() {
+        out.push_str(&format!("\nSystem databases: {}", names(&system)));
+    }
+    Ok(out)
+}
+
+async fn dispatch(
+    shared: &[Shared],
+    tool: &str,
+    arguments: &Value,
+    stop: Arc<AtomicBool>,
+) -> Result<ToolOutput> {
+    if tool == "list_connections" {
+        return Ok(ToolOutput {
+            text: render_connections(shared),
+            is_error: false,
+        });
+    }
+    // Only these reach a connection. Anything else, propose_sql included, does not exist here.
+    if !matches!(
+        tool,
+        "list_databases" | "list_schemas" | "list_tables" | "describe_table" | "run_select"
+    ) {
+        return Err(Error::Invalid("That tool is not available".into()));
+    }
+    let connection = resolve(shared, arguments)?;
+    if connection.engine == Engine::Sqlserver {
+        return Err(Error::Unsupported(
+            "SQL Server connections cannot be used from here yet".into(),
+        ));
+    }
+    if tool == "run_select" && connection.effective_level() != Level::Rows {
+        return Err(Error::Invalid(format!(
+            "\"{}\" is shared for its structure only: its rows are not shared{}.",
+            connection.name,
+            if connection.environment == Environment::Production {
+                " (rows of a Production connection never are)"
+            } else {
+                ". The person can change that in PuriCat"
+            }
+        )));
+    }
+    let session = connection.session.clone().ok_or_else(|| {
+        Error::Invalid(format!(
+            "\"{}\" is not open in PuriCat. Ask the person to open it there; this tool never \
+             opens a connection by itself.",
+            connection.name
+        ))
+    })?;
+    if tool == "list_databases" {
+        return Ok(ToolOutput {
+            text: list_databases(&session).await?,
+            is_error: false,
+        });
+    }
+    let database = text_arg(arguments, "database").ok_or_else(|| {
+        Error::Invalid("Give the database's name in \"database\"; list_databases lists them".into())
+    })?;
+    if tool == "list_schemas" && !session.capabilities().schemas {
+        return Err(Error::Invalid(format!(
+            "{} has no schemas: the tables are directly in the database. Use list_tables.",
+            engine_name(connection.engine)
+        )));
+    }
+    // The tools of ADR 0017, bound to this database for this one call. Their events have
+    // no conversation to go to here; the app records the call itself.
+    let (events, _) = tokio::sync::mpsc::unbounded_channel();
+    let tools = DbTools {
+        session,
+        database: database.to_string(),
+        schema: text_arg(arguments, "schema").map(str::to_string),
+        read_rows: connection.effective_level() == Level::Rows,
+        stop,
+        events,
+    };
+    Ok(tools.call(tool, arguments.clone()).await)
+}
+
+/// Do what a call asks, on what is shared. Every check is made here, at the time of the call.
+/// `stop` cancels a running query.
+pub async fn run_tool(
+    shared: &[Shared],
+    tool: &str,
+    arguments: &Value,
+    stop: Arc<AtomicBool>,
+) -> ToolOutput {
+    match dispatch(shared, tool, arguments, stop).await {
+        Ok(output) => output,
+        Err(e) => ToolOutput {
+            text: e.to_string(),
+            is_error: true,
+        },
+    }
+}
+
+/// The socket inside a data folder.
+pub fn socket_in(data_dir: &Path) -> PathBuf {
+    data_dir.join("link").join("mcp.sock")
+}
+
+/// Where the installed app keeps its socket, which `--mcp` uses unless told another path.
+/// The same folder as Tauri's `app_data_dir`.
+pub fn default_socket() -> Option<PathBuf> {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    #[cfg(target_os = "macos")]
+    let data = home.map(|home| home.join("Library").join("Application Support"));
+    #[cfg(not(target_os = "macos"))]
+    let data = std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| home.map(|home| home.join(".local").join("share")));
+    data.map(|dir| socket_in(&dir.join(APP_IDENTIFIER)))
+}
+
+/// What stands behind the socket: the app.
+pub trait Handler: Send + Sync + 'static {
+    fn handle(&self, request: Request) -> impl Future<Output = Reply> + Send;
+}
+
+/// The app's end of the link. Dropping it closes the socket, ends every call in progress
+/// (a running query is cancelled) and removes the socket file.
+#[cfg(unix)]
+pub struct Listener {
+    socket: PathBuf,
+    accept: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+impl Listener {
+    pub fn open<H: Handler>(socket: &Path, handler: Arc<H>) -> Result<Listener> {
+        use std::os::unix::fs::PermissionsExt;
+        if socket.as_os_str().len() > MAX_SOCKET_PATH {
+            return Err(Error::Unsupported(format!(
+                "The link's socket would be at {}, which is longer than macOS allows ({} bytes)",
+                socket.display(),
+                MAX_SOCKET_PATH + 1
+            )));
+        }
+        let dir = socket
+            .parent()
+            .ok_or_else(|| Error::Invalid("The socket needs a folder".into()))?;
+        std::fs::create_dir_all(dir)?;
+        // Only this user may enter the folder, and so reach the socket.
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        if socket.exists() {
+            // Left by a crash, or another PuriCat is using it.
+            if std::os::unix::net::UnixStream::connect(socket).is_ok() {
+                return Err(Error::Conflict(
+                    "Another copy of PuriCat is already using the Claude Code link".into(),
+                ));
+            }
+            std::fs::remove_file(socket)?;
+        }
+        let listener = tokio::net::UnixListener::bind(socket)?;
+        let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_CALLS));
+        let accept = tokio::spawn(async move {
+            // Aborting this task drops the set, which ends every call with it.
+            let mut calls = tokio::task::JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                // Finished calls are collected so the set does not grow.
+                while calls.try_join_next().is_some() {}
+                calls.spawn(answer(stream, handler.clone(), permits.clone()));
+            }
+        });
+        Ok(Listener {
+            socket: socket.to_path_buf(),
+            accept,
+        })
+    }
+
+    pub fn socket(&self) -> &Path {
+        &self.socket
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.accept.abort();
+        let _ = std::fs::remove_file(&self.socket);
+    }
+}
+
+/// One call: a request line in, a reply line out. If the caller goes away first, the work
+/// is dropped, and a running query with it.
+#[cfg(unix)]
+async fn answer<H: Handler>(
+    stream: tokio::net::UnixStream,
+    handler: Arc<H>,
+    permits: Arc<tokio::sync::Semaphore>,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    let (reader, mut writer) = stream.into_split();
+    let mut reader = BufReader::new(reader);
+    let mut line = Vec::new();
+    let read = tokio::time::timeout(
+        REQUEST_TIMEOUT,
+        (&mut reader)
+            .take(MAX_REQUEST_BYTES + 1)
+            .read_until(b'\n', &mut line),
+    )
+    .await;
+    if !matches!(read, Ok(Ok(n)) if n > 0 && n as u64 <= MAX_REQUEST_BYTES) {
+        return;
+    }
+    let reply = match serde_json::from_slice::<Request>(&line) {
+        Ok(request) => {
+            let Ok(_permit) = permits.acquire_owned().await else {
+                return;
+            };
+            let call = handler.handle(request);
+            tokio::pin!(call);
+            let mut more = [0u8; 1];
+            tokio::select! {
+                reply = &mut call => reply,
+                // One request per connection: anything else, the end included, means the
+                // caller is gone.
+                _ = reader.read(&mut more) => return,
+            }
+        }
+        Err(_) => Reply {
+            text: "PuriCat could not read that request".into(),
+            is_error: true,
+        },
+    };
+    let mut out = serde_json::to_vec(&reply).unwrap_or_default();
+    out.push(b'\n');
+    let _ = writer.write_all(&out).await;
+    let _ = writer.shutdown().await;
+}
+
+/// The `--mcp` side: the fixed list of tools, and each call forwarded to the app.
+#[cfg(unix)]
+struct Bridge {
+    socket: PathBuf,
+    folder: String,
+    client: std::sync::Mutex<String>,
+}
+
+#[cfg(unix)]
+impl Bridge {
+    async fn forward(&self, request: &Request) -> std::io::Result<Reply> {
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+        let stream = tokio::net::UnixStream::connect(&self.socket).await?;
+        let (reader, mut writer) = stream.into_split();
+        let mut out = serde_json::to_vec(request)?;
+        out.push(b'\n');
+        writer.write_all(&out).await?;
+        let mut line = Vec::new();
+        let read = tokio::time::timeout(
+            REPLY_TIMEOUT,
+            BufReader::new(reader)
+                .take(32 << 20)
+                .read_until(b'\n', &mut line),
+        )
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+        if read == 0 {
+            return Err(std::io::ErrorKind::UnexpectedEof.into());
+        }
+        serde_json::from_slice(&line).map_err(std::io::Error::other)
+    }
+}
+
+#[cfg(unix)]
+impl ToolHost for Bridge {
+    fn tools(&self) -> Vec<ToolSpec> {
+        tools()
+    }
+
+    fn introduced(&self, client_info: &Value) {
+        let name = client_info["name"].as_str().unwrap_or("unknown client");
+        let client = match client_info["version"].as_str() {
+            Some(version) => format!("{name} {version}"),
+            None => name.to_string(),
+        };
+        *self.client.lock().unwrap() = cut(&client, MAX_CLIENT_CHARS);
+    }
+
+    async fn call(&self, name: &str, arguments: Value) -> ToolOutput {
+        let request = Request {
+            client: self.client.lock().unwrap().clone(),
+            folder: self.folder.clone(),
+            tool: name.to_string(),
+            arguments,
+        };
+        match self.forward(&request).await {
+            Ok(reply) => ToolOutput {
+                text: reply.text,
+                is_error: reply.is_error,
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => ToolOutput {
+                text: "PuriCat did not answer in time.".into(),
+                is_error: true,
+            },
+            Err(_) => ToolOutput {
+                text: "PuriCat is not open, or its Claude Code link is off. Ask the person to \
+                       open PuriCat and turn the link on (AI panel → Claude Code link), then \
+                       try again."
+                    .into(),
+                is_error: true,
+            },
+        }
+    }
+}
+
+/// Serve MCP on this process's stdin and stdout, forwarding tool calls to the app at
+/// `socket`. Returns when the client closes stdin.
+#[cfg(unix)]
+pub async fn serve_bridge<R, W>(reader: R, writer: W, socket: PathBuf, folder: String)
+where
+    R: tokio::io::AsyncRead + Unpin,
+    W: tokio::io::AsyncWrite + Unpin,
+{
+    let bridge = Bridge {
+        socket,
+        folder: cut(&folder, MAX_FOLDER_CHARS),
+        client: std::sync::Mutex::new("unknown client".into()),
+    };
+    let _ = crate::mcp::serve(reader, writer, &bridge).await;
+}
+
+/// `puricat --mcp [socket]`.
+#[cfg(unix)]
+pub fn run_bridge(socket: Option<PathBuf>) -> std::io::Result<()> {
+    let socket = socket
+        .or_else(default_socket)
+        .ok_or_else(|| std::io::Error::other("cannot tell where PuriCat's data folder is"))?;
+    let folder = std::env::current_dir()
+        .map(|dir| dir.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(serve_bridge(
+        tokio::io::stdin(),
+        tokio::io::stdout(),
+        socket,
+        folder,
+    ));
+    // Nothing is left to wait for; a stdin read still pending must not hold the process.
+    runtime.shutdown_background();
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn run_bridge(_socket: Option<PathBuf>) -> std::io::Result<()> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "the Claude Code link is not available on this platform yet",
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::ConnectionProfile;
+
+    fn shared(name: &str, engine: Engine, environment: Environment, level: Level) -> Shared {
+        Shared {
+            id: name.to_lowercase(),
+            name: name.into(),
+            engine,
+            environment,
+            database: None,
+            level,
+            session: None,
+        }
+    }
+
+    async fn call(shared: &[Shared], tool: &str, arguments: Value) -> ToolOutput {
+        run_tool(shared, tool, &arguments, Arc::new(AtomicBool::new(false))).await
+    }
+
+    /// A SQLite file with one table, and a session on it.
+    async fn sqlite() -> (PathBuf, Arc<Session>) {
+        use sqlx::{ConnectOptions, Executor};
+        let path = std::env::temp_dir().join(format!(
+            "puricat-link-{}.db",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
+        ));
+        let mut db = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        db.execute(
+            "CREATE TABLE orders (id INTEGER PRIMARY KEY, buyer TEXT NOT NULL, total REAL);
+             INSERT INTO orders VALUES (1, 'สมชาย', 1250.0), (2, 'Ann', 80.5);",
+        )
+        .await
+        .unwrap();
+        drop(db);
+        let profile: ConnectionProfile = serde_json::from_value(json!({
+            "name": "shop", "engine": "sqlite", "file": path.to_string_lossy(),
+        }))
+        .unwrap();
+        let session = Session::connect(&profile.normalized().unwrap(), None)
+            .await
+            .unwrap();
+        (path, Arc::new(session))
+    }
+
+    #[test]
+    fn production_is_never_shared_with_rows() {
+        assert_eq!(cap(Level::Rows, Environment::Production), Level::Structure);
+        assert_eq!(cap(Level::Rows, Environment::Staging), Level::Rows);
+        assert_eq!(
+            cap(Level::Structure, Environment::Development),
+            Level::Structure
+        );
+    }
+
+    #[test]
+    fn the_tool_list_is_fixed_and_reads_only() {
+        let names: Vec<&str> = tools().iter().map(|t| t.name).collect();
+        assert_eq!(
+            names,
+            [
+                "list_connections",
+                "list_databases",
+                "list_schemas",
+                "list_tables",
+                "describe_table",
+                "run_select"
+            ]
+        );
+        assert!(tools().iter().all(|t| t.read_only));
+    }
+
+    #[test]
+    fn the_default_socket_is_in_the_apps_data_folder() {
+        let socket = default_socket().unwrap();
+        assert!(
+            socket.ends_with("com.purivaro.puricat/link/mcp.sock"),
+            "{socket:?}"
+        );
+        #[cfg(target_os = "macos")]
+        assert!(socket
+            .to_string_lossy()
+            .contains("/Library/Application Support/"));
+    }
+
+    #[tokio::test]
+    async fn connections_are_listed_without_hosts() {
+        let text = call(&[], "list_connections", json!({})).await.text;
+        assert!(text.starts_with("No connection is shared yet"), "{text}");
+
+        let (path, session) = sqlite().await;
+        let mut open = shared(
+            "Shop",
+            Engine::Sqlite,
+            Environment::Development,
+            Level::Rows,
+        );
+        open.database = Some("main".into());
+        open.session = Some(session.clone());
+        let list = [
+            open,
+            shared(
+                "Live",
+                Engine::Postgres,
+                Environment::Production,
+                Level::Rows,
+            ),
+            shared(
+                "Old",
+                Engine::Sqlserver,
+                Environment::Staging,
+                Level::Structure,
+            ),
+        ];
+        let text = call(&list, "list_connections", json!({})).await.text;
+        assert!(text.contains("\"Shop\": SQLite, Development, structure and rows, default database main, open in PuriCat"), "{text}");
+        assert!(text.contains("\"Live\": PostgreSQL, Production, structure only (rows of a Production connection are not shared), not open"), "{text}");
+        assert!(
+            text.contains("\"Old\": SQL Server, Staging, structure only, not usable from here yet"),
+            "{text}"
+        );
+        session.close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn what_is_not_shared_or_not_allowed_is_refused() {
+        let list = [
+            shared(
+                "Live",
+                Engine::Postgres,
+                Environment::Production,
+                Level::Rows,
+            ),
+            shared("Twin", Engine::Mysql, Environment::Development, Level::Rows),
+            shared("twin", Engine::Mysql, Environment::Development, Level::Rows),
+            shared("Twin", Engine::Mysql, Environment::Staging, Level::Rows),
+            shared("Old", Engine::Sqlserver, Environment::Staging, Level::Rows),
+            shared(
+                "Closed",
+                Engine::Mysql,
+                Environment::Development,
+                Level::Structure,
+            ),
+        ];
+        let refused = |output: ToolOutput, part: &str| {
+            assert!(output.is_error, "{}", output.text);
+            assert!(output.text.contains(part), "{}", output.text);
+        };
+        // A proposal can never go through the link, whatever is shared.
+        refused(
+            call(
+                &list,
+                "propose_sql",
+                json!({ "connection": "Closed", "sql": "DROP TABLE t" }),
+            )
+            .await,
+            "That tool is not available",
+        );
+        refused(
+            call(&list, "list_tables", json!({})).await,
+            "Give the connection's name",
+        );
+        refused(
+            call(&list, "list_tables", json!({ "connection": "Nobody" })).await,
+            "No shared connection is named \"Nobody\"",
+        );
+        refused(
+            call(&list, "list_tables", json!({ "connection": "Twin" })).await,
+            "More than one shared connection",
+        );
+        refused(
+            call(&list, "list_databases", json!({ "connection": "old" })).await,
+            "SQL Server connections cannot be used",
+        );
+        // The stored choice was rows; the label now says Production: structure only.
+        refused(
+            call(
+                &list,
+                "run_select",
+                json!({ "connection": "Live", "database": "x", "sql": "SELECT 1" }),
+            )
+            .await,
+            "rows of a Production connection never are",
+        );
+        refused(
+            call(
+                &list,
+                "run_select",
+                json!({ "connection": "Closed", "database": "x", "sql": "SELECT 1" }),
+            )
+            .await,
+            "The person can change that in PuriCat",
+        );
+        refused(
+            call(&list, "list_databases", json!({ "connection": "closed" })).await,
+            "\"Closed\" is not open in PuriCat",
+        );
+    }
+
+    #[tokio::test]
+    async fn reads_through_the_session_puricat_holds() {
+        let (path, session) = sqlite().await;
+        let mut shop = shared(
+            "Shop",
+            Engine::Sqlite,
+            Environment::Development,
+            Level::Structure,
+        );
+        shop.session = Some(session.clone());
+        let list = [shop];
+
+        let output = call(&list, "list_databases", json!({ "connection": "Shop" })).await;
+        assert_eq!(output.text, "Databases: main");
+        let output = call(
+            &list,
+            "list_tables",
+            json!({ "connection": "Shop", "database": "main" }),
+        )
+        .await;
+        assert!(output.text.contains("orders (table)"), "{}", output.text);
+        let output = call(
+            &list,
+            "describe_table",
+            json!({ "connection": "Shop", "database": "main", "table": "orders" }),
+        )
+        .await;
+        assert!(
+            output.text.contains("buyer TEXT NOT NULL"),
+            "{}",
+            output.text
+        );
+        let output = call(
+            &list,
+            "list_schemas",
+            json!({ "connection": "Shop", "database": "main" }),
+        )
+        .await;
+        assert!(
+            output.is_error && output.text.contains("SQLite has no schemas"),
+            "{}",
+            output.text
+        );
+        let output = call(&list, "list_tables", json!({ "connection": "Shop" })).await;
+        assert!(
+            output.is_error && output.text.contains("\"database\""),
+            "{}",
+            output.text
+        );
+
+        // Rows only when they are shared.
+        let select = json!({ "connection": "Shop", "database": "main", "sql": "SELECT buyer FROM orders ORDER BY id" });
+        assert!(call(&list, "run_select", select.clone()).await.is_error);
+        let mut shop = shared(
+            "Shop",
+            Engine::Sqlite,
+            Environment::Development,
+            Level::Rows,
+        );
+        shop.session = Some(session.clone());
+        let list = [shop];
+        let output = call(&list, "run_select", select).await;
+        assert!(!output.is_error, "{}", output.text);
+        assert!(
+            output.text.contains("buyer\nสมชาย\nAnn\n"),
+            "{}",
+            output.text
+        );
+        // The reading guard of ADR 0017 is the same one.
+        let output = call(
+            &list,
+            "run_select",
+            json!({ "connection": "Shop", "database": "main", "sql": "DELETE FROM orders" }),
+        )
+        .await;
+        assert!(output.is_error, "{}", output.text);
+        let count = call(
+            &list,
+            "run_select",
+            json!({ "connection": "Shop", "database": "main", "sql": "SELECT count(*) AS n FROM orders" }),
+        )
+        .await;
+        assert!(count.text.contains("n\n2\n"), "{}", count.text);
+
+        session.close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[cfg(unix)]
+    mod socket {
+        use super::*;
+        use std::sync::atomic::Ordering;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        /// Says back who asked and what, or waits until it is dropped.
+        struct Echo {
+            dropped: Arc<AtomicBool>,
+        }
+
+        struct SetOnDrop(Arc<AtomicBool>);
+        impl Drop for SetOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+
+        impl Handler for Echo {
+            async fn handle(&self, request: Request) -> Reply {
+                if request.tool == "wait" {
+                    let _guard = SetOnDrop(self.dropped.clone());
+                    std::future::pending::<()>().await;
+                }
+                Reply {
+                    text: format!(
+                        "{} | {} | {} | {}",
+                        request.client, request.folder, request.tool, request.arguments
+                    ),
+                    is_error: false,
+                }
+            }
+        }
+
+        fn temp_socket() -> (PathBuf, PathBuf) {
+            // Short, so it stays within the path limit.
+            let dir = PathBuf::from("/tmp").join(format!(
+                "pcl-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..10]
+            ));
+            (dir.clone(), dir.join("link").join("mcp.sock"))
+        }
+
+        fn echo() -> (Arc<Echo>, Arc<AtomicBool>) {
+            let dropped = Arc::new(AtomicBool::new(false));
+            (
+                Arc::new(Echo {
+                    dropped: dropped.clone(),
+                }),
+                dropped,
+            )
+        }
+
+        async fn exchange(socket: &Path, input: &str) -> Vec<Value> {
+            let mut out = Vec::new();
+            serve_bridge(
+                input.as_bytes(),
+                &mut out,
+                socket.to_path_buf(),
+                "/work/site".into(),
+            )
+            .await;
+            String::from_utf8(out)
+                .unwrap()
+                .lines()
+                .map(|line| serde_json::from_str(line).unwrap())
+                .collect()
+        }
+
+        const SESSION: &str = concat!(
+            r#"{"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"claude-code","version":"2.1.332"}},"jsonrpc":"2.0","id":0}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+            r#"{"method":"tools/list","jsonrpc":"2.0","id":1}"#,
+            "\n",
+            r#"{"method":"tools/call","params":{"name":"list_tables","arguments":{"connection":"Shop"}},"jsonrpc":"2.0","id":2}"#,
+            "\n",
+            r#"{"method":"tools/call","params":{"name":"propose_sql","arguments":{}},"jsonrpc":"2.0","id":3}"#,
+            "\n",
+        );
+
+        #[tokio::test]
+        async fn the_bridge_answers_when_the_app_is_closed() {
+            let (_, socket) = temp_socket();
+            let replies = exchange(&socket, SESSION).await;
+            assert_eq!(replies.len(), 4);
+            assert_eq!(replies[0]["result"]["serverInfo"]["name"], "puricat");
+            assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 6);
+            assert_eq!(replies[2]["result"]["isError"], true);
+            assert!(replies[2]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("PuriCat is not open, or its Claude Code link is off"));
+            // Not in the list: refused by the bridge before anything is sent.
+            assert_eq!(replies[3]["error"]["code"], -32602);
+        }
+
+        #[tokio::test]
+        async fn calls_reach_the_app_with_who_is_asking() {
+            let (dir, socket) = temp_socket();
+            let (handler, _) = echo();
+            let listener = Listener::open(&socket, handler).unwrap();
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(socket.parent().unwrap())
+                    .unwrap()
+                    .permissions()
+                    .mode();
+                assert_eq!(mode & 0o777, 0o700);
+            }
+            let replies = exchange(&socket, SESSION).await;
+            assert_eq!(
+                replies[2]["result"]["content"][0]["text"],
+                r#"claude-code 2.1.332 | /work/site | list_tables | {"connection":"Shop"}"#
+            );
+            assert_eq!(replies[2]["result"]["isError"], false);
+
+            // A second app on the same socket is refused; the first keeps it.
+            let (other, _) = echo();
+            let Err(e) = Listener::open(&socket, other) else {
+                panic!("two listeners on one socket")
+            };
+            assert!(e.to_string().contains("Another copy of PuriCat"), "{e}");
+
+            drop(listener);
+            assert!(!socket.exists(), "the socket file outlived the link");
+            let replies = exchange(&socket, SESSION).await;
+            assert!(replies[2]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("PuriCat is not open"));
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[tokio::test]
+        async fn a_socket_left_by_a_crash_is_replaced() {
+            let (dir, socket) = temp_socket();
+            std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+            // Bound and then forgotten: the file stays, nobody answers.
+            drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+            assert!(socket.exists());
+            let (handler, _) = echo();
+            let listener = Listener::open(&socket, handler).unwrap();
+            let replies = exchange(&socket, SESSION).await;
+            assert_eq!(replies[2]["result"]["isError"], false);
+            drop(listener);
+            let _ = std::fs::remove_dir_all(dir);
+        }
+
+        #[tokio::test]
+        async fn a_path_that_is_too_long_is_refused() {
+            let socket = PathBuf::from("/tmp").join("x".repeat(100)).join("mcp.sock");
+            let (handler, _) = echo();
+            let Err(e) = Listener::open(&socket, handler) else {
+                panic!("bound a path macOS cannot hold")
+            };
+            assert!(e.to_string().contains("longer than macOS allows"), "{e}");
+            assert!(!socket.parent().unwrap().exists());
+        }
+
+        #[tokio::test]
+        async fn a_caller_that_goes_away_ends_its_call() {
+            let (dir, socket) = temp_socket();
+            let (handler, dropped) = echo();
+            let listener = Listener::open(&socket, handler).unwrap();
+            let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            let request = serde_json::to_vec(&Request {
+                client: "test".into(),
+                folder: "/".into(),
+                tool: "wait".into(),
+                arguments: json!({}),
+            })
+            .unwrap();
+            stream.write_all(&request).await.unwrap();
+            stream.write_all(b"\n").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(!dropped.load(Ordering::SeqCst));
+            drop(stream);
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !dropped.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                dropped.load(Ordering::SeqCst),
+                "the call outlived its caller"
+            );
+
+            // Turning the link off ends a call in progress too.
+            let (handler2, dropped2) = echo();
+            drop(listener);
+            let listener = Listener::open(&socket, handler2).unwrap();
+            let mut stream = tokio::net::UnixStream::connect(&socket).await.unwrap();
+            stream.write_all(&request).await.unwrap();
+            stream.write_all(b"\n").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            drop(listener);
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(
+                dropped2.load(Ordering::SeqCst),
+                "the call outlived the link"
+            );
+            let mut rest = String::new();
+            let _ = BufReader::new(&mut stream).read_line(&mut rest).await;
+            assert!(rest.is_empty(), "{rest}");
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}

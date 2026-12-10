@@ -1,0 +1,553 @@
+//! The app's end of the Claude Code link (ADR 0033): the switch, what is shared, the folders
+//! the person allowed, and the calls of this run.
+//!
+//! What is shared and which folders are allowed live in the settings table, under `link.`.
+//! The web view changes them only through the commands here, which check what they store;
+//! every call is checked again at the time it is made.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use puricat_core::link::{self, Level, Reply, Request, Shared};
+use puricat_core::model::{Engine, Environment};
+use puricat_core::{Error, Result};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::state::AppState;
+
+/// Sent to the web view whenever something in [`LinkStatus`] changed.
+pub const CHANGED_EVENT: &str = "link-changed";
+const ENABLED_KEY: &str = "link.enabled";
+const SHARE_PREFIX: &str = "link.share.";
+const FOLDERS_KEY: &str = "link.folders";
+/// Calls kept in memory for the panel; the activity log keeps the reads.
+const MAX_CALLS: usize = 100;
+/// Folders waiting for the person at once. Any process of this user can claim a folder;
+/// it cannot flood the window with questions.
+const MAX_ASKING: usize = 3;
+const MAX_FOLDERS: usize = 50;
+
+/// A folder whose first call is waiting for the person.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Asking {
+    pub folder: String,
+    pub client: String,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+pub struct Call {
+    pub id: u64,
+    pub at: i64,
+    pub client: String,
+    pub folder: String,
+    pub tool: String,
+    pub connection: Option<String>,
+    pub database: Option<String>,
+    /// The SQL or the table the call named, if any.
+    pub input: Option<String>,
+    pub ok: bool,
+    /// Exactly what the client was given.
+    pub output: String,
+}
+
+#[derive(Default)]
+pub struct LinkState {
+    #[cfg(unix)]
+    listener: Mutex<Option<link::Listener>>,
+    /// Why the link did not start when the app opened, if it did not.
+    error: Mutex<Option<String>>,
+    asking: Mutex<Vec<Asking>>,
+    /// Folders the person said "Not now" to, for this run of the app.
+    declined: Mutex<Vec<String>>,
+    calls: Mutex<VecDeque<Call>>,
+    next_call: AtomicU64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SharedRow {
+    pub id: String,
+    pub name: String,
+    pub engine: Engine,
+    pub environment: Environment,
+    /// `None`: not shared.
+    pub level: Option<Level>,
+    pub open: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkStatus {
+    /// The link works on this platform.
+    pub supported: bool,
+    pub enabled: bool,
+    pub running: bool,
+    pub error: Option<String>,
+    /// What the person runs in their project's folder.
+    pub command: String,
+    pub connections: Vec<SharedRow>,
+    pub folders: Vec<String>,
+    pub asking: Vec<Asking>,
+    pub declined: Vec<String>,
+    /// Most recent first.
+    pub calls: Vec<Call>,
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn cut(text: &str, max: usize) -> String {
+    text.chars().take(max).collect()
+}
+
+/// A shell word: quoted only when it has to be.
+fn shell_word(text: &str) -> String {
+    let plain = !text.is_empty()
+        && text
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "/._-+:@%=,".contains(c));
+    if plain {
+        text.to_string()
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
+    }
+}
+
+/// `claude mcp add puricat -- <this executable> --mcp [socket]`. The socket is named only
+/// when it is not where `--mcp` looks by itself (a development build).
+fn command(state: &AppState) -> String {
+    let exe = std::env::current_exe()
+        .map(|exe| exe.to_string_lossy().into_owned())
+        .unwrap_or_else(|_| "puricat".into());
+    let socket = link::socket_in(&state.data_dir);
+    let mut command = format!(
+        "claude mcp add {} -- {} --mcp",
+        link::SERVER_NAME,
+        shell_word(&exe)
+    );
+    if link::default_socket().as_deref() != Some(socket.as_path()) {
+        command.push(' ');
+        command.push_str(&shell_word(&socket.to_string_lossy()));
+    }
+    command
+}
+
+async fn allowed_folders(state: &AppState) -> Vec<String> {
+    let settings = state.store.settings().await.unwrap_or_default();
+    settings
+        .get(FOLDERS_KEY)
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default()
+}
+
+async fn save_folders(state: &AppState, folders: &[String]) -> Result<()> {
+    let text = serde_json::to_string(folders).map_err(|e| Error::Invalid(e.to_string()))?;
+    state.store.set_setting(FOLDERS_KEY, &text).await
+}
+
+/// The connections the person shares, as they are now: the label is read from the profile
+/// at every call, so a connection relabelled Production loses its rows at once.
+async fn shared(state: &AppState) -> Vec<Shared> {
+    let settings = state.store.settings().await.unwrap_or_default();
+    let profiles = state.store.list_connections().await.unwrap_or_default();
+    let mut shared = Vec::new();
+    for profile in profiles {
+        let Some(level) = settings
+            .get(&format!("{SHARE_PREFIX}{}", profile.id))
+            .and_then(|text| Level::parse(text))
+        else {
+            continue;
+        };
+        let session = state.session(&profile.id).await.ok();
+        shared.push(Shared {
+            id: profile.id,
+            name: profile.name,
+            engine: profile.engine,
+            environment: profile.environment,
+            database: profile.database,
+            level,
+            session,
+        });
+    }
+    shared
+}
+
+fn changed(app: &AppHandle) {
+    let _ = app.emit(CHANGED_EVENT, ());
+}
+
+pub async fn status(state: &AppState) -> LinkStatus {
+    let settings = state.store.settings().await.unwrap_or_default();
+    let profiles = state.store.list_connections().await.unwrap_or_default();
+    let mut connections = Vec::new();
+    for profile in profiles {
+        let level = settings
+            .get(&format!("{SHARE_PREFIX}{}", profile.id))
+            .and_then(|text| Level::parse(text))
+            .map(|level| link::cap(level, profile.environment));
+        let open = state.session(&profile.id).await.is_ok();
+        connections.push(SharedRow {
+            id: profile.id,
+            name: profile.name,
+            engine: profile.engine,
+            environment: profile.environment,
+            level,
+            open,
+        });
+    }
+    let folders = allowed_folders(state).await;
+    let link = &state.link;
+    #[cfg(unix)]
+    let running = link.listener.lock().unwrap().is_some();
+    #[cfg(not(unix))]
+    let running = false;
+    LinkStatus {
+        supported: cfg!(unix),
+        enabled: settings.get(ENABLED_KEY).map(String::as_str) == Some("true"),
+        running,
+        error: link.error.lock().unwrap().clone(),
+        command: command(state),
+        connections,
+        folders,
+        asking: link.asking.lock().unwrap().clone(),
+        declined: link.declined.lock().unwrap().clone(),
+        calls: link.calls.lock().unwrap().iter().cloned().collect(),
+    }
+}
+
+/// Open the socket. An error says why, in words for the panel.
+#[cfg(unix)]
+fn start(app: &AppHandle) -> Result<()> {
+    let state = app.state::<AppState>();
+    let mut listener = state.link.listener.lock().unwrap();
+    if listener.is_none() {
+        let socket = link::socket_in(&state.data_dir);
+        *listener = Some(link::Listener::open(
+            &socket,
+            Arc::new(Host { app: app.clone() }),
+        )?);
+    }
+    *state.link.error.lock().unwrap() = None;
+    Ok(())
+}
+
+#[cfg(not(unix))]
+fn start(_app: &AppHandle) -> Result<()> {
+    Err(Error::Unsupported(
+        "The Claude Code link is not available on this platform yet".into(),
+    ))
+}
+
+/// Close the socket: every client loses access, and calls in progress end.
+fn stop(state: &AppState) {
+    #[cfg(unix)]
+    drop(state.link.listener.lock().unwrap().take());
+    state.link.asking.lock().unwrap().clear();
+}
+
+/// When the app opens: start the link if the person left it on.
+pub async fn start_if_enabled(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let settings = state.store.settings().await.unwrap_or_default();
+    if settings.get(ENABLED_KEY).map(String::as_str) == Some("true") {
+        if let Err(e) = start(app) {
+            *state.link.error.lock().unwrap() = Some(e.to_string());
+        }
+        changed(app);
+    }
+}
+
+/// The folder may use the link, or the refusal that says why not. An unknown folder is put
+/// in front of the person.
+async fn consent(
+    app: &AppHandle,
+    state: &AppState,
+    asking: Asking,
+) -> std::result::Result<(), String> {
+    if allowed_folders(state).await.contains(&asking.folder) {
+        return Ok(());
+    }
+    if state.link.declined.lock().unwrap().contains(&asking.folder) {
+        return Err(format!(
+            "The person did not allow this folder ({}) to use PuriCat. They can allow it in \
+             PuriCat: AI panel → Claude Code link.",
+            asking.folder
+        ));
+    }
+    {
+        let mut waiting = state.link.asking.lock().unwrap();
+        if !waiting.iter().any(|a| a.folder == asking.folder) && waiting.len() < MAX_ASKING {
+            waiting.push(asking.clone());
+        }
+    }
+    changed(app);
+    Err(format!(
+        "PuriCat is asking the person whether Claude Code in this folder ({}) may use it. Ask \
+         them to answer in PuriCat's window, then try again.",
+        asking.folder
+    ))
+}
+
+fn record(app: &AppHandle, state: &AppState, mut call: Call) {
+    call.id = state.link.next_call.fetch_add(1, Ordering::Relaxed);
+    let mut calls = state.link.calls.lock().unwrap();
+    calls.push_front(call);
+    calls.truncate(MAX_CALLS);
+    drop(calls);
+    changed(app);
+}
+
+struct Host {
+    app: AppHandle,
+}
+
+impl link::Handler for Host {
+    async fn handle(&self, request: Request) -> Reply {
+        let state = self.app.state::<AppState>();
+        let client = cut(&request.client, link::MAX_CLIENT_CHARS);
+        let folder = cut(&request.folder, link::MAX_FOLDER_CHARS);
+        let text_arg = |key: &str| {
+            request
+                .arguments
+                .get(key)
+                .and_then(|v| v.as_str())
+                .map(|s| cut(s, 10_000))
+        };
+        let mut call = Call {
+            id: 0,
+            at: now_ms(),
+            client: client.clone(),
+            folder: folder.clone(),
+            tool: cut(&request.tool, 64),
+            connection: text_arg("connection"),
+            database: text_arg("database"),
+            input: text_arg("sql").or_else(|| text_arg("table")),
+            ok: false,
+            output: String::new(),
+        };
+        let asking = Asking {
+            folder: folder.clone(),
+            client: client.clone(),
+        };
+        if let Err(refusal) = consent(&self.app, &state, asking).await {
+            call.output = refusal.clone();
+            record(&self.app, &state, call);
+            return Reply {
+                text: refusal,
+                is_error: true,
+            };
+        }
+        let shared = shared(&state).await;
+        let output = link::run_tool(
+            &shared,
+            &request.tool,
+            &request.arguments,
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+        // Reading rows goes into the activity log, as in the AI panel: the client and the
+        // folder take the place of the provider and the model.
+        if request.tool == "run_select" {
+            if let Ok(connection) = link::resolve(&shared, &request.arguments) {
+                let event = if output.is_error {
+                    "read_failed"
+                } else {
+                    "read"
+                };
+                crate::commands::audit(
+                    &state,
+                    &connection.id,
+                    call.database.as_deref().unwrap_or(""),
+                    "link",
+                    Some(&format!("{client} · {folder}")),
+                    event,
+                    call.input.as_deref().unwrap_or(""),
+                    output.text.lines().next().unwrap_or(""),
+                )
+                .await;
+            }
+        }
+        call.ok = !output.is_error;
+        call.output = output.text.clone();
+        record(&self.app, &state, call);
+        output.into()
+    }
+}
+
+// ---- commands -----------------------------------------------------------------------------
+
+#[tauri::command]
+pub async fn link_status(state: State<'_, AppState>) -> Result<LinkStatus> {
+    Ok(status(&state).await)
+}
+
+#[tauri::command]
+pub async fn link_set_enabled(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<LinkStatus> {
+    if enabled {
+        // Saved only once it works, so a failure does not come back at the next launch.
+        start(&app)?;
+        state.store.set_setting(ENABLED_KEY, "true").await?;
+    } else {
+        stop(&state);
+        state.store.set_setting(ENABLED_KEY, "false").await?;
+        *state.link.error.lock().unwrap() = None;
+    }
+    changed(&app);
+    Ok(status(&state).await)
+}
+
+/// `level`: `"structure"`, `"rows"`, or anything else for not shared.
+#[tauri::command]
+pub async fn link_set_share(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    connection_id: String,
+    level: String,
+) -> Result<LinkStatus> {
+    let profile = state.store.get_connection(&connection_id).await?;
+    let key = format!("{SHARE_PREFIX}{}", profile.id);
+    match Level::parse(&level) {
+        None => state.store.set_setting(&key, "").await?,
+        Some(_) if profile.engine == Engine::Sqlserver => {
+            return Err(Error::Unsupported(
+                "SQL Server connections cannot be shared yet".into(),
+            ))
+        }
+        Some(Level::Rows) if profile.environment == Environment::Production => {
+            return Err(Error::Invalid(
+                "Rows of a Production connection are not shared".into(),
+            ))
+        }
+        Some(level) => state.store.set_setting(&key, level.as_str()).await?,
+    }
+    changed(&app);
+    Ok(status(&state).await)
+}
+
+#[tauri::command]
+pub async fn link_allow_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder: String,
+) -> Result<LinkStatus> {
+    let folder = cut(&folder, link::MAX_FOLDER_CHARS);
+    let mut folders = allowed_folders(&state).await;
+    if !folders.contains(&folder) {
+        if folders.len() >= MAX_FOLDERS {
+            return Err(Error::Invalid(
+                "Remove a folder from the list before allowing another".into(),
+            ));
+        }
+        folders.push(folder.clone());
+        save_folders(&state, &folders).await?;
+    }
+    state
+        .link
+        .asking
+        .lock()
+        .unwrap()
+        .retain(|a| a.folder != folder);
+    state.link.declined.lock().unwrap().retain(|f| *f != folder);
+    changed(&app);
+    Ok(status(&state).await)
+}
+
+/// "Not now": calls from the folder are refused, without asking again, until the person
+/// allows it or the app is restarted.
+#[tauri::command]
+pub async fn link_decline_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder: String,
+) -> Result<LinkStatus> {
+    state
+        .link
+        .asking
+        .lock()
+        .unwrap()
+        .retain(|a| a.folder != folder);
+    {
+        let mut declined = state.link.declined.lock().unwrap();
+        if !declined.contains(&folder) {
+            declined.push(cut(&folder, link::MAX_FOLDER_CHARS));
+        }
+    }
+    changed(&app);
+    Ok(status(&state).await)
+}
+
+#[tauri::command]
+pub async fn link_forget_folder(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    folder: String,
+) -> Result<LinkStatus> {
+    let mut folders = allowed_folders(&state).await;
+    folders.retain(|f| *f != folder);
+    save_folders(&state, &folders).await?;
+    state.link.declined.lock().unwrap().retain(|f| *f != folder);
+    changed(&app);
+    Ok(status(&state).await)
+}
+
+#[tauri::command]
+pub async fn link_clear_calls(app: AppHandle, state: State<'_, AppState>) -> Result<LinkStatus> {
+    state.link.calls.lock().unwrap().clear();
+    changed(&app);
+    Ok(status(&state).await)
+}
+
+/// The end-to-end test's stand-in for Claude Code: this executable in `--mcp` mode, started
+/// in a folder of the test's data directory and given a scripted session on stdin. Returns
+/// what it wrote on stdout. Only debug builds started by the end-to-end runner do anything.
+#[tauri::command]
+pub async fn e2e_link_client(
+    state: State<'_, AppState>,
+    folder: String,
+    input: String,
+) -> Result<String> {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("PURICAT_E2E_SCRIPT").is_some() {
+        use tokio::io::AsyncWriteExt;
+        if folder.is_empty()
+            || !folder
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
+            return Err(Error::Invalid("A plain folder name, please".into()));
+        }
+        let folder = state.data_dir.join(folder);
+        std::fs::create_dir_all(&folder)?;
+        let mut child = tokio::process::Command::new(std::env::current_exe()?)
+            .arg("--mcp")
+            .arg(link::socket_in(&state.data_dir))
+            .current_dir(&folder)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()?;
+        if let Some(mut stdin) = child.stdin.take() {
+            stdin.write_all(input.as_bytes()).await?;
+        }
+        let output =
+            tokio::time::timeout(std::time::Duration::from_secs(60), child.wait_with_output())
+                .await
+                .map_err(|_| Error::Invalid("The stand-in client did not finish".into()))??;
+        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
+    }
+    let _ = (state, folder, input);
+    Err(Error::Unsupported("Not available in this build".into()))
+}

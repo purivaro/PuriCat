@@ -69,6 +69,8 @@ pub struct AppState {
     /// The update the last check found. What is installed is this, not something the web
     /// view names.
     pub update: std::sync::Mutex<Option<tauri_plugin_updater::Update>>,
+    /// The Claude Code link: its socket, the folders asking and the calls of this run.
+    pub link: crate::link::LinkState,
     /// How many files the end-to-end test has been handed in place of the dialog.
     #[cfg(debug_assertions)]
     pub e2e_picks: std::sync::atomic::AtomicUsize,
@@ -95,6 +97,7 @@ impl AppState {
             picked_file: Default::default(),
             file_rows: Default::default(),
             update: Default::default(),
+            link: Default::default(),
             #[cfg(debug_assertions)]
             e2e_picks: Default::default(),
         })

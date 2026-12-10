@@ -10,6 +10,7 @@ pub mod backup;
 pub mod backup_schedule;
 pub mod db;
 pub mod error;
+pub mod link;
 pub mod mcp;
 pub mod model;
 pub mod restore;

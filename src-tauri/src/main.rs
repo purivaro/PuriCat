@@ -18,6 +18,17 @@ fn main() {
         }
         return;
     }
+    // Started by the person's own Claude Code as its MCP server (ADR 0033): answer the
+    // handshake and forward each tool call to the running app's link. No window, no
+    // credentials. An optional path names another app's socket (a development build).
+    let mut args = std::env::args_os().skip(1);
+    if args.next().as_deref() == Some(std::ffi::OsStr::new("--mcp")) {
+        if let Err(e) = puricat_core::link::run_bridge(args.next().map(Into::into)) {
+            eprintln!("puricat: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     // Started by macOS for the scheduled backups: run the jobs that are due and end. No window.
     let mut args = std::env::args_os().skip(1);
     if args.next().as_deref() == Some(std::ffi::OsStr::new("--run-backups")) {

@@ -1527,6 +1527,11 @@ pub async fn set_setting(state: State<'_, AppState>, key: String, value: String)
     if key.is_empty() || key.len() > 128 {
         return Err(Error::Invalid("Invalid setting key".into()));
     }
+    // What the Claude Code link shares is changed only through its own commands, which
+    // check what they store.
+    if key.starts_with("link.") {
+        return Err(Error::Invalid("Use the Claude Code link panel".into()));
+    }
     state.store.set_setting(&key, &value).await
 }
 
@@ -1585,7 +1590,7 @@ pub async fn agent_context(
 /// Append to the AI activity log. The log is a record, not a gate: failing to write it does
 /// not fail what was done.
 #[allow(clippy::too_many_arguments)]
-async fn audit(
+pub(crate) async fn audit(
     state: &AppState,
     connection_id: &str,
     database: &str,
