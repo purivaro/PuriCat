@@ -214,10 +214,7 @@ impl Tunnel {
     pub(crate) async fn explain_failed_connect(&self, error: Error) -> Error {
         // ssh logs the refusal about when the driver sees the connection end.
         for _ in 0..10 {
-            let refusal = self.said.lock().unwrap().iter().find_map(|l| {
-                l.split_once("open failed:")
-                    .map(|(_, why)| why.trim().to_string())
-            });
+            let refusal = refusal(&self.said.lock().unwrap());
             if let Some(why) = refusal {
                 return Error::Database(format!(
                     "The SSH server {} could not reach the database at {} ({why}). \
@@ -227,7 +224,36 @@ impl Tunnel {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        error
+        closed_early(&self.via, &self.to, error)
+    }
+}
+
+/// Why the SSH server refused to open the way to the database, as ssh logs it.
+fn refusal(said: &[String]) -> Option<String> {
+    said.iter().find_map(|l| {
+        l.split_once("open failed:")
+            .map(|(_, why)| why.trim().to_string())
+    })
+}
+
+/// The connection ended before the database said anything, and ssh logged no refusal: Windows'
+/// OpenSSH server accepts the way to the database before it tries it, then closes it without a
+/// word when the database cannot be reached. The driver alone would only say that it read
+/// nothing.
+fn closed_early(via: &str, to: &str, error: Error) -> Error {
+    match &error {
+        // PostgreSQL's driver asks for TLS first; when nothing comes back it reports a zero byte.
+        Error::Database(m)
+            if m.starts_with("error communicating with database")
+                || m.contains("unexpected response from SSLRequest: 0x00") =>
+        {
+            Error::Database(format!(
+                "The connection through the SSH server {via} ended before the database at {to} answered ({m}). \
+                 Most often the SSH server cannot reach the database: the host and port are as the SSH server \
+                 sees them, often 127.0.0.1 and the database's port."
+            ))
+        }
+        _ => error,
     }
 }
 
@@ -623,6 +649,48 @@ mod tests {
             })
             .len(),
             if KNOWN_HOSTS.get().is_some() { 12 } else { 10 }
+        );
+    }
+
+    #[test]
+    fn a_way_to_the_database_that_ends_at_once_is_explained() {
+        // OpenSSH on Unix refuses the channel; the refusal is quoted.
+        assert_eq!(
+            refusal(&said(&[
+                "channel 2: open failed: connect failed: Connection refused"
+            ])),
+            Some("connect failed: Connection refused".into())
+        );
+        assert_eq!(
+            refusal(&said(&["Authenticated to h using \"publickey\"."])),
+            None
+        );
+        // Windows' OpenSSH server closes it without a refusal: what the driver saw (a real
+        // message, through a Windows Server 2012 R2 sshd to a port nothing listens on).
+        let eof = Error::Database(
+            "error communicating with database: expected to read 4 bytes, got 0 bytes at EOF"
+                .into(),
+        );
+        let explained = closed_early("win", "127.0.0.1:1", eof).to_string();
+        assert!(
+            explained.contains(
+                "through the SSH server win ended before the database at 127.0.0.1:1 answered"
+            ),
+            "{explained}"
+        );
+        assert!(explained.contains("got 0 bytes at EOF"), "{explained}");
+        let postgres = Error::Database(
+            "encountered unexpected or invalid data: unexpected response from SSLRequest: 0x00 (sqlx_postgres::connection::tls:95)".into(),
+        );
+        assert!(closed_early("win", "127.0.0.1:1", postgres)
+            .to_string()
+            .contains("ended before the database"));
+        // An answer of the database itself is left as it is.
+        let denied =
+            Error::Database("error returned from database: 1045 (28000): Access denied".into());
+        assert_eq!(
+            closed_early("win", "127.0.0.1:3306", denied).to_string(),
+            "error returned from database: 1045 (28000): Access denied"
         );
     }
 
