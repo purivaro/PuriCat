@@ -154,7 +154,7 @@
     "server": "Server",
     "fingerprint_one": "Fingerprint",
     "fingerprint_other": "Fingerprints",
-    "howToCheck": "The administrator can show it on the server with",
+    "howToCheck": "The administrator can show it on the server with ssh-keygen -lf and the server's key file of the same type, usually in /etc/ssh (on Windows, in C:\\ProgramData\\ssh): ssh_host_ed25519_key.pub for ED25519.",
     "trust": "Trust this key",
     "trustAndTest": "Trust and test again",
     "trustAndConnect": "Trust and connect",

@@ -105,32 +105,58 @@ impl Sshd {
         )
         .unwrap();
         let log = dir.join("sshd.log");
-        let child = Command::new(SSHD)
-            .arg("-D")
-            .arg("-e")
-            .arg("-f")
-            .arg(&config)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(std::fs::File::create(&log).unwrap())
-            .spawn()
-            .unwrap();
-        let sshd = Sshd {
+        let child = Self::run(&config, &log);
+        Some(Sshd {
             child,
             port,
             dir,
             log,
-        };
+        })
+    }
+
+    // The child is returned to the `Sshd` that holds it, whose `Drop` kills and waits for it.
+    #[allow(clippy::zombie_processes)]
+    fn run(config: &Path, log: &Path) -> std::process::Child {
+        let child = Command::new(SSHD)
+            .arg("-D")
+            .arg("-e")
+            .arg("-f")
+            .arg(config)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(log).unwrap())
+            .spawn()
+            .unwrap();
         let started = Instant::now();
-        while !sshd.said().contains("Server listening on") {
+        loop {
+            let said = std::fs::read_to_string(log).unwrap_or_default();
+            if said.contains("Server listening on") {
+                return child;
+            }
             assert!(
                 started.elapsed() < Duration::from_secs(10),
-                "sshd did not start: {}",
-                sshd.said()
+                "sshd did not start: {said}"
             );
             std::thread::sleep(Duration::from_millis(50));
         }
-        Some(sshd)
+    }
+
+    /// The same server on the same port, with another host key: a reinstalled server, or
+    /// someone in between.
+    fn new_host_key(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        keygen(&self.dir.join("host2"));
+        let config = self.dir.join("sshd_config");
+        let d = self.dir.display();
+        let text = std::fs::read_to_string(&config).unwrap().replace(
+            &format!("HostKey {d}/host\n"),
+            &format!("HostKey {d}/host2\n"),
+        );
+        assert!(text.contains("/host2\n"));
+        std::fs::write(&config, text).unwrap();
+        self.log = self.dir.join("sshd2.log");
+        self.child = Self::run(&config, &self.log);
     }
 
     fn said(&self) -> String {
@@ -390,7 +416,7 @@ async fn databases_are_reached_through_an_ssh_tunnel() {
         eprintln!("skipped: neither PURICAT_TEST_MYSQL nor PURICAT_TEST_POSTGRES is set");
         return;
     }
-    let Some(sshd) = Sshd::start().map(Arc::new) else {
+    let Some(mut sshd) = Sshd::start().map(Arc::new) else {
         eprintln!("skipped: {SSHD} is not installed");
         return;
     };
@@ -534,6 +560,17 @@ async fn databases_are_reached_through_an_ssh_tunnel() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     drop(held);
+
+    // The server's key changes: refused, with a warning, and never offered for trust (ssh
+    // ends this message too with "Host key verification failed").
+    Arc::get_mut(&mut sshd)
+        .expect("the tunnel tests are done")
+        .new_host_key();
+    let changed =
+        refused(Session::connect(&through(first, &tunnel), first.password.as_deref()).await);
+    assert_eq!(changed.kind(), "database", "{changed}");
+    assert!(changed.to_string().contains("different key"), "{changed}");
+    assert_eq!(sshd.tunnels(), 0);
 
     // The user's own known-hosts file was never written.
     let after = std::env::var_os("HOME")

@@ -152,7 +152,7 @@
     "reading": "กำลังอ่านกุญแจของ {{host}}…",
     "server": "เซิร์ฟเวอร์",
     "fingerprint_other": "ลายนิ้วมือ",
-    "howToCheck": "ผู้ดูแลดูได้บนเซิร์ฟเวอร์ด้วยคำสั่ง",
+    "howToCheck": "ผู้ดูแลดูได้บนเซิร์ฟเวอร์ด้วย ssh-keygen -lf กับไฟล์กุญแจของเซิร์ฟเวอร์ชนิดเดียวกัน ปกติอยู่ใน /etc/ssh (Windows อยู่ใน C:\\ProgramData\\ssh) เช่น ssh_host_ed25519_key.pub สำหรับ ED25519",
     "trust": "ไว้ใจกุญแจนี้",
     "trustAndTest": "ไว้ใจแล้วทดสอบอีกครั้ง",
     "trustAndConnect": "ไว้ใจแล้วเชื่อมต่อ",

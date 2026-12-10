@@ -99,7 +99,9 @@ fn expand(path: &str) -> String {
 fn options(ssh: &SshTunnel) -> Vec<String> {
     // Set here, not left to ~/.ssh/config: a config that accepts new host keys by itself
     // (`StrictHostKeyChecking accept-new`) would skip the user's check of the fingerprint,
-    // and none of the user's known-hosts files is ever rewritten.
+    // and none of the user's known-hosts files is ever rewritten. No multiplexing either:
+    // with `ControlMaster auto` the forward would belong to another ssh process, which
+    // neither reports readiness to this one nor ends with it.
     let mut args: Vec<String> = [
         "-o",
         "BatchMode=yes",
@@ -107,6 +109,10 @@ fn options(ssh: &SshTunnel) -> Vec<String> {
         "StrictHostKeyChecking=yes",
         "-o",
         "UpdateHostKeys=no",
+        "-o",
+        "ControlMaster=no",
+        "-o",
+        "ControlPath=none",
     ]
     .map(String::from)
     .to_vec();
@@ -152,18 +158,35 @@ fn explain(host: &str, said: &[String]) -> Error {
         .find(|l| !l.trim().is_empty())
         .map(|l| l.trim().to_string())
         .unwrap_or_default();
-    if all.contains("Host key verification failed")
-        || (all.contains("host key for") && all.contains("is not known"))
+    // A key that differs from a known one also ends in "Host key verification failed":
+    // it is looked for first, and is never reported as a key to trust.
+    if all.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+        || all.contains("has changed and you have requested strict checking")
+        || all.contains("POSSIBLE DNS SPOOFING")
     {
+        let known = said
+            .iter()
+            .find_map(|l| l.trim().strip_prefix("Offending ").map(str::to_string))
+            .map(|k| format!(" (the known key: {k})"))
+            .unwrap_or_default();
+        return Error::Database(format!(
+            "The SSH server {host} shows a different key than the one known for it{known}. This can mean someone is in between: \
+             find out why before connecting. PuriCat does not offer to trust a changed key."
+        ));
+    }
+    if all.contains("REVOKED HOST KEY") {
+        return Error::Database(format!(
+            "The SSH server {host} shows a key that has been revoked. PuriCat does not connect to it."
+        ));
+    }
+    // Only ssh's own words for a key it has never seen make it a key to show and trust.
+    if all.contains("host key is known for") {
         return Error::HostKey(format!(
             "The SSH server {host} is not known yet. Check its key's fingerprint before trusting it."
         ));
     }
-    if all.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") {
-        return Error::Database(format!(
-            "The SSH server {host} shows a different key than the one known for it. This can mean someone is in between: \
-             find out why before connecting (the known key is in ~/.ssh/known_hosts)."
-        ));
+    if all.contains("Host key verification failed") {
+        return Error::Database(format!("SSH could not verify the key of {host}: {last}"));
     }
     if all.contains("Permission denied") {
         return Error::Database(format!(
@@ -361,6 +384,18 @@ pub async fn scan_host_key(ssh: &SshTunnel) -> Result<HostKey> {
     if host.starts_with('-') {
         return Err(Error::Invalid("The SSH host cannot start with “-”".into()));
     }
+    // ssh-keyscan dials host:port straight from this machine: behind a jump host it would read
+    // some other machine's key (or none), and under a key alias ssh looks the key up by a
+    // different name. Such a server is trusted the way ssh itself does it, once in Terminal.
+    if let Some(how) = indirect(&config) {
+        return Err(Error::Unsupported(format!(
+            "{} reaches its server through {how} in your SSH config, so PuriCat cannot read its key \
+             directly. Run {} once in Terminal and accept the key there; PuriCat reads \
+             ~/.ssh/known_hosts too.",
+            ssh.host,
+            terminal_command(ssh)
+        )));
+    }
     let scan = Command::new("ssh-keyscan")
         .args(["-T", "8", "-p", &port.to_string(), "--", &host])
         .output()
@@ -409,6 +444,35 @@ pub async fn scan_host_key(ssh: &SshTunnel) -> Result<HostKey> {
     })
 }
 
+/// The `ssh -G` setting that puts something between this machine and the server's key, if any.
+fn indirect(config: &str) -> Option<&'static str> {
+    ["proxyjump", "proxycommand", "hostkeyalias"]
+        .into_iter()
+        .find(|name| {
+            config.lines().any(|l| {
+                l.strip_prefix(name)
+                    .and_then(|rest| rest.strip_prefix(' '))
+                    .is_some_and(|v| v.trim() != "none")
+            })
+        })
+}
+
+/// The command that reaches the same server by hand, for the user to accept its key in Terminal.
+fn terminal_command(ssh: &SshTunnel) -> String {
+    let mut command = String::from("ssh");
+    if let Some(port) = ssh.port {
+        command.push_str(&format!(" -p {port}"));
+    }
+    if let Some(key) = &ssh.identity_file {
+        command.push_str(&format!(" -i {key}"));
+    }
+    match &ssh.user {
+        Some(user) => command.push_str(&format!(" {user}@{}", ssh.host)),
+        None => command.push_str(&format!(" {}", ssh.host)),
+    }
+    command
+}
+
 /// Trust the keys a scan found (by its token) from now on: they are added to PuriCat's own
 /// known-hosts file. The user's `~/.ssh/known_hosts` is never written.
 pub fn trust_host_key(token: &str) -> Result<()> {
@@ -449,10 +513,49 @@ mod tests {
 
     #[test]
     fn what_ssh_said_becomes_an_error_to_act_on() {
-        assert_eq!(
-            explain("bastion", &said(&["Host key verification failed."])).kind(),
-            "host_key"
+        // ssh's own words for a server it has never seen.
+        let unknown_key = explain(
+            "bastion",
+            &said(&[
+                "No ED25519 host key is known for [127.0.0.1]:22022 and you have requested strict checking.",
+                "Host key verification failed.",
+            ]),
         );
+        assert_eq!(unknown_key.kind(), "host_key", "{unknown_key}");
+        // A changed key ends the same way, and must never be offered for trust (ssh 10.3's
+        // whole message, as a server with a new host key gave it).
+        let changed = explain(
+            "bastion",
+            &said(&[
+                "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@",
+                "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @",
+                "@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@@",
+                "IT IS POSSIBLE THAT SOMEONE IS DOING SOMETHING NASTY!",
+                "Someone could be eavesdropping on you right now (man-in-the-middle attack)!",
+                "It is also possible that a host key has just been changed.",
+                "The fingerprint for the ED25519 key sent by the remote host is",
+                "SHA256:uVzSY7u7MI8w2RoKucnz9gfDoGKMTFboBshFi13BYns.",
+                "Please contact your system administrator.",
+                "Add correct host key in /tmp/known_hosts to get rid of this message.",
+                "Offending ED25519 key in /tmp/known_hosts:1",
+                "Host key for [127.0.0.1]:22022 has changed and you have requested strict checking.",
+                "Host key verification failed.",
+            ]),
+        );
+        assert_eq!(changed.kind(), "database", "{changed}");
+        let changed = changed.to_string();
+        assert!(
+            changed.contains("different key") && changed.contains("/tmp/known_hosts:1"),
+            "{changed}"
+        );
+        for other in [
+            "@@@ WARNING: REVOKED HOST KEY DETECTED! @@@",
+            "@@@ WARNING: POSSIBLE DNS SPOOFING DETECTED! @@@",
+            "",
+        ] {
+            let refused = explain("bastion", &said(&[other, "Host key verification failed."]));
+            assert_ne!(refused.kind(), "host_key", "{other}: {refused}");
+        }
         let denied = explain(
             "bastion",
             &said(&["user@bastion: Permission denied (publickey)."]),
@@ -486,14 +589,18 @@ mod tests {
         };
         let args = options(&ssh);
         assert_eq!(
-            &args[..6],
+            &args[..10],
             [
                 "-o",
                 "BatchMode=yes",
                 "-o",
                 "StrictHostKeyChecking=yes",
                 "-o",
-                "UpdateHostKeys=no"
+                "UpdateHostKeys=no",
+                "-o",
+                "ControlMaster=no",
+                "-o",
+                "ControlPath=none"
             ]
         );
         assert!(args.windows(2).any(|w| w == ["-p", "2222"]));
@@ -515,7 +622,43 @@ mod tests {
                 ..Default::default()
             })
             .len(),
-            if KNOWN_HOSTS.get().is_some() { 8 } else { 6 }
+            if KNOWN_HOSTS.get().is_some() { 12 } else { 10 }
+        );
+    }
+
+    #[test]
+    fn a_server_behind_a_jump_host_is_not_scanned_from_here() {
+        // What `ssh -G` prints: an unset setting is absent, ProxyCommand=none is "none".
+        assert_eq!(
+            indirect("hostname 10.9.9.9\nport 22\nproxyjump jumpbox\n"),
+            Some("proxyjump")
+        );
+        assert_eq!(
+            indirect("hostname h\nproxycommand nc %h %p\n"),
+            Some("proxycommand")
+        );
+        assert_eq!(
+            indirect("hostname h\nhostkeyalias inner\n"),
+            Some("hostkeyalias")
+        );
+        assert_eq!(indirect("hostname h\nport 22\nproxycommand none\n"), None);
+        assert_eq!(indirect("hostname proxyjump.example\nport 22\n"), None);
+        let ssh = SshTunnel {
+            host: "inner".into(),
+            port: Some(2222),
+            user: Some("me".into()),
+            identity_file: Some("~/.ssh/id_x".into()),
+        };
+        assert_eq!(
+            terminal_command(&ssh),
+            "ssh -p 2222 -i ~/.ssh/id_x me@inner"
+        );
+        assert_eq!(
+            terminal_command(&SshTunnel {
+                host: "inner".into(),
+                ..Default::default()
+            }),
+            "ssh inner"
         );
     }
 }

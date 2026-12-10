@@ -87,10 +87,7 @@ export function HostKeyCheck({ ssh, onTrusted, trustLabel }: { ssh: SshTunnel; o
               ))}
             </dd>
           </dl>
-          <div className="text-xs leading-snug text-fg-subtle">
-            {t("ssh.howToCheck")}{" "}
-            <code className="rounded bg-surface px-1 py-px font-mono text-[11px] text-fg-muted">ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub</code>
-          </div>
+          <div className="text-xs leading-snug text-fg-subtle">{t("ssh.howToCheck")}</div>
           <div className="flex justify-end">
             <Button size="sm" variant="primary" loading={trusting} icon={<ShieldCheck className="size-3.5" />} onClick={() => void trust(scan.key)}>
               {trustLabel ?? t("ssh.trust")}
