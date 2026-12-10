@@ -2678,6 +2678,8 @@
     if (problems.length > 0) throw new Error(`the page reported ${problems.length} problem(s); see "problems" in the report`);
     await report("done");
   } catch (e) {
-    await report("FAILED", { error: `${e?.message ?? e}\n${e?.stack ?? ""}`, where: document.querySelector('[role="dialog"]')?.textContent.slice(0, 300) });
+    // What the dialog and the side bar said when it failed: a wait that timed out says only what it waited for.
+    const text = (sel) => document.querySelector(sel)?.innerText.replace(/\s+/g, " ").trim().slice(0, 600);
+    await report("FAILED", { error: `${e?.message ?? e}\n${e?.stack ?? ""}`, where: text('[role="dialog"]'), tree: text('[role="tree"]') });
   }
 })();
