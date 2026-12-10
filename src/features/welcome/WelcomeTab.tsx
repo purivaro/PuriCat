@@ -8,7 +8,7 @@ import { nodeKey, useConnections } from "../../stores/connections";
 import { useSettings } from "../../stores/settings";
 import { useUi } from "../../stores/ui";
 
-const READY = ["connections", "engines", "browse", "grid", "editing", "sql", "ai", "backup", "themes"] as const;
+const READY = ["connections", "engines", "ssh", "browse", "grid", "editing", "sql", "ai", "backup", "themes"] as const;
 const NEXT = ["sqlserver", "restore"] as const;
 
 export function WelcomeTab() {

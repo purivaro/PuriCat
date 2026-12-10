@@ -187,7 +187,8 @@
       "themes": "Light and dark themes, English and Thai",
       "editing": "Excel-style editing with staged changes, plus Smart Paste: previewed INSERT / UPDATE / UPSERT from a spreadsheet, matched on a key",
       "sql": "SQL editor with completion and formatting, cancellable runs, history, and CSV / JSON / XLSX export",
-      "sqlserver": "SQL Server and SSH tunnels",
+      "ssh": "Servers behind another computer, through an SSH tunnel made with your own ssh: keys only, and the server's key checked before it is trusted",
+      "sqlserver": "SQL Server",
       "ai": "AI agent through your own Claude Code CLI (Codex not yet verified): it can look things up when you allow it, and every change waits for your approval",
       "backup": "Backups by hand and on a schedule, into a folder you choose, and a restore into a new database",
       "restore": "Restoring over an existing database, and encrypted backups"
