@@ -4,6 +4,28 @@ export type Engine = "mysql" | "postgres" | "sqlite" | "sqlserver";
 export type Environment = "development" | "staging" | "production";
 export type TlsMode = "disable" | "prefer" | "require" | "verify-ca" | "verify-full";
 
+/**
+ * Reach the database through the system's `ssh` (keys, agent and ~/.ssh/config apply).
+ * Unset fields are left to ssh's own settings.
+ */
+export interface SshTunnel {
+  /** A host name, an address, or an alias of ~/.ssh/config. */
+  host: string;
+  port: number | null;
+  user: string | null;
+  /** An absolute path or one under `~/`. */
+  identityFile: string | null;
+}
+
+/** An SSH server's key PuriCat does not know yet, to check before trusting it. */
+export interface HostKey {
+  token: string;
+  host: string;
+  port: number;
+  /** "ED25519 SHA256:…" */
+  fingerprints: string[];
+}
+
 export interface ConnectionProfile {
   id: string;
   name: string;
@@ -17,6 +39,8 @@ export interface ConnectionProfile {
   file: string | null;
   tls: TlsMode;
   tlsCaPath: string | null;
+  /** Through an SSH tunnel: the host and port above are as the SSH server sees them. */
+  ssh: SshTunnel | null;
   readOnly: boolean;
   favorite: boolean;
   tags: string[];

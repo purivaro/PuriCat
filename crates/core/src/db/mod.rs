@@ -235,12 +235,15 @@ pub struct QueryPreview {
 impl Session {
     /// Connect and verify the credentials by asking the server for its version.
     pub async fn connect(profile: &ConnectionProfile, password: Option<&str>) -> Result<Session> {
+        // Through an SSH tunnel, the session dials the tunnel's local end and keeps it open.
+        let (reached, tunnel) = crate::ssh::reach(profile).await?;
+        let profile = &reached;
         match profile.engine {
             Engine::Mysql => Ok(Session::MySql(
-                mysql::MySqlSession::connect(profile, password).await?,
+                mysql::MySqlSession::connect(profile, password, tunnel).await?,
             )),
             Engine::Postgres => Ok(Session::Postgres(Box::new(
-                postgres::PgSession::connect(profile, password).await?,
+                postgres::PgSession::connect(profile, password, tunnel).await?,
             ))),
             // A file has no password: nothing is read from the keychain for it.
             Engine::Sqlite => Ok(Session::Sqlite(Box::new(

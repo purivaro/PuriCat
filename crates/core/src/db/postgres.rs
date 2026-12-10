@@ -32,10 +32,16 @@ pub struct PgSession {
     timeout: Duration,
     home: String,
     pools: Mutex<HashMap<String, PgPool>>,
+    /// The SSH tunnel the pools dial through, kept open with the session.
+    _tunnel: Option<crate::ssh::Tunnel>,
 }
 
 impl PgSession {
-    pub async fn connect(profile: &ConnectionProfile, password: Option<&str>) -> Result<Self> {
+    pub async fn connect(
+        profile: &ConnectionProfile,
+        password: Option<&str>,
+        tunnel: Option<crate::ssh::Tunnel>,
+    ) -> Result<Self> {
         let mut options = PgConnectOptions::new()
             .host(&profile.host)
             .port(profile.port)
@@ -64,9 +70,15 @@ impl PgSession {
             timeout: Duration::from_secs(profile.connect_timeout_secs as u64),
             home,
             pools: Mutex::new(HashMap::new()),
+            _tunnel: tunnel,
         };
         // Fail now, not on first use, if the credentials or the database are wrong.
-        session.pool(&session.home).await?;
+        if let Err(e) = session.pool(&session.home).await {
+            return Err(match &session._tunnel {
+                Some(t) => t.explain_failed_connect(e).await,
+                None => e,
+            });
+        }
         Ok(session)
     }
 

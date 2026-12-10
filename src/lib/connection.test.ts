@@ -15,6 +15,7 @@ const base: ConnectionProfile = {
   file: null,
   tls: "prefer",
   tlsCaPath: null,
+  ssh: null,
   readOnly: false,
   favorite: false,
   tags: [],
@@ -30,6 +31,15 @@ describe("where a connection points", () => {
   it("is host and port for a server", () => {
     expect(place(base)).toBe("db.local:3306");
     expect(fullPlace(base)).toBe("app@db.local:3306");
+  });
+
+  it("names the SSH server first when the database is reached through one", () => {
+    const tunnelled: ConnectionProfile = { ...base, host: "127.0.0.1", ssh: { host: "bastion", port: null, user: null, identityFile: null } };
+    expect(place(tunnelled)).toBe("bastion → 127.0.0.1:3306");
+    expect(fullPlace(tunnelled)).toBe("ssh bastion → app@127.0.0.1:3306");
+    expect(fullPlace({ ...tunnelled, ssh: { host: "10.0.0.5", port: 2222, user: "me", identityFile: "~/.ssh/id_x" } })).toBe(
+      "ssh me@10.0.0.5:2222 → app@127.0.0.1:3306",
+    );
   });
 
   it("is the file for SQLite: its name in a list, its path in full", () => {

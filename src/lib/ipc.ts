@@ -33,6 +33,7 @@ import type {
   FileTable,
   FlushKind,
   HistoryEntry,
+  HostKey,
   ModelChoice,
   Namespace,
   NewDatabase,
@@ -52,6 +53,7 @@ import type {
   RunOutcome,
   SavedScript,
   ServerInfo,
+  SshTunnel,
   ServerProcess,
   TypeChoice,
   NewTable,
@@ -99,6 +101,9 @@ export const ipc = {
   testConnection: (profile: ConnectionProfile, password: PasswordChange) =>
     invoke<ServerInfo>("test_connection", { profile, password }),
   openConnection: (id: string) => invoke<ServerInfo>("open_connection", { id }),
+  /** Reads the SSH server's key for the user to check; `trustSshHostKey` keeps it in PuriCat's known hosts. */
+  scanSshHostKey: (ssh: SshTunnel) => invoke<HostKey>("scan_ssh_host_key", { ssh }),
+  trustSshHostKey: (token: string) => invoke<void>("trust_ssh_host_key", { token }),
   closeConnection: (id: string) => invoke<void>("close_connection", { id }),
   listDatabases: (id: string) => invoke<Namespace[]>("list_databases", { id }),
   listSchemas: (id: string, database: string) => invoke<Namespace[]>("list_schemas", { id, database }),

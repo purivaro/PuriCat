@@ -36,10 +36,16 @@ const SPATIAL_TYPES: &[&str] = &[
 
 pub struct MySqlSession {
     pool: MySqlPool,
+    /// The SSH tunnel the pool dials through, kept open with the session.
+    _tunnel: Option<Box<crate::ssh::Tunnel>>,
 }
 
 impl MySqlSession {
-    pub async fn connect(profile: &ConnectionProfile, password: Option<&str>) -> Result<Self> {
+    pub async fn connect(
+        profile: &ConnectionProfile,
+        password: Option<&str>,
+        tunnel: Option<crate::ssh::Tunnel>,
+    ) -> Result<Self> {
         let mut opts = MySqlConnectOptions::new()
             .host(&profile.host)
             .port(profile.port)
@@ -70,7 +76,12 @@ impl MySqlSession {
         // Connect once directly: a pool would retry until its timeout and then report only
         // "pool timed out", hiding the real reason (refused, bad password, unknown database).
         let timeout = Duration::from_secs(profile.connect_timeout_secs as u64);
-        super::probe(timeout, opts.connect()).await?;
+        if let Err(e) = super::probe(timeout, opts.connect()).await {
+            return Err(match &tunnel {
+                Some(t) => t.explain_failed_connect(e).await,
+                None => e,
+            });
+        }
 
         let read_only = profile.read_only;
         let pool = MySqlPoolOptions::new()
@@ -94,7 +105,10 @@ impl MySqlSession {
                 })
             })
             .connect_lazy_with(opts);
-        Ok(MySqlSession { pool })
+        Ok(MySqlSession {
+            pool,
+            _tunnel: tunnel.map(Box::new),
+        })
     }
 
     pub async fn version(&self) -> Result<String> {

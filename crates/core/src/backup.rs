@@ -650,6 +650,9 @@ pub async fn run(
     }
 
     let started = Instant::now();
+    // Through an SSH tunnel the dump tool dials its local end, open for the whole dump.
+    let (reached, _tunnel) = crate::ssh::reach(profile).await?;
+    let profile = &reached;
     let name = file_name(
         &profile.name,
         &request.database,

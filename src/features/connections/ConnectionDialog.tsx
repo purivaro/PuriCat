@@ -1,4 +1,4 @@
-import { CircleAlert, CircleCheck, Eye, EyeOff, FolderOpen, KeyRound, Lock, LockOpen, Star, TriangleAlert, X } from "lucide-react";
+import { CircleAlert, CircleCheck, Eye, EyeOff, FolderOpen, KeyRound, Lock, LockOpen, Network, Star, TriangleAlert, X } from "lucide-react";
 import { Dialog } from "radix-ui";
 import { type FormEvent, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -8,10 +8,11 @@ import { EngineTag } from "../../components/Brand";
 import { Button, Field, IconButton, Input, inputClass, Segmented, Switch } from "../../components/ui/primitives";
 import { cn } from "../../lib/cn";
 import { fileName } from "../../lib/connection";
-import { errorMessage, ipc } from "../../lib/ipc";
-import type { ConnectionProfile, ConnectionView, Engine, Environment, PasswordChange, ServerInfo, TlsMode } from "../../lib/types";
+import { errorMessage, ipc, toAppError } from "../../lib/ipc";
+import type { ConnectionProfile, ConnectionView, Engine, Environment, PasswordChange, ServerInfo, SshTunnel, TlsMode } from "../../lib/types";
 import { useConnections } from "../../stores/connections";
 import { useUi } from "../../stores/ui";
+import { HostKeyCheck } from "./HostKeyCheck";
 
 const DEFAULT_PORT: Record<Engine, number> = { mysql: 3306, postgres: 5432, sqlite: 0, sqlserver: 1433 };
 const ENGINES: { value: Engine; available: boolean }[] = [
@@ -40,6 +41,7 @@ function blank(): ConnectionProfile {
     file: null,
     tls: "prefer",
     tlsCaPath: null,
+    ssh: null,
     readOnly: false,
     favorite: false,
     tags: [],
@@ -51,7 +53,15 @@ function blank(): ConnectionProfile {
   };
 }
 
-type TestState = { status: "idle" } | { status: "running" } | { status: "ok"; info: ServerInfo } | { status: "error"; message: string };
+type TestState =
+  | { status: "idle" }
+  | { status: "running" }
+  | { status: "ok"; info: ServerInfo }
+  | { status: "error"; message: string; kind: string };
+
+const NO_TUNNEL: SshTunnel = { host: "", port: null, user: null, identityFile: null };
+
+const validPort = (text: string) => /^\d+$/.test(text) && Number(text) >= 1 && Number(text) <= 65535;
 
 export function ConnectionDialog() {
   const target = useUi((s) => s.connectionDialog);
@@ -84,6 +94,7 @@ function Form({ existing, onDone }: { existing: ConnectionView | null; onDone: (
   const [showPassword, setShowPassword] = useState(false);
   const [tags, setTags] = useState(form.tags.join(", "));
   const [port, setPort] = useState(String(form.port));
+  const [sshPort, setSshPort] = useState(form.ssh?.port ? String(form.ssh.port) : "");
   const [test, setTest] = useState<TestState>({ status: "idle" });
   // A new SQLite connection starts read-only; once the switch is used, it is left alone.
   const [readOnlyChosen, setReadOnlyChosen] = useState(existing !== null);
@@ -98,19 +109,35 @@ function Form({ existing, onDone }: { existing: ConnectionView | null; onDone: (
 
   const isFile = form.engine === "sqlite";
   const portNumber = Number(port);
-  const portValid = /^\d+$/.test(port) && portNumber >= 1 && portNumber <= 65535;
+  const portValid = validPort(port);
+  // Through SSH: the tunnel needs its server; its port is ssh's own unless given.
+  const ssh = isFile ? null : form.ssh;
+  const sshPortValid = sshPort === "" || validPort(sshPort);
+  // The certificate names the database's host, never the tunnel's local end.
+  const tlsBlocked = ssh !== null && form.tls === "verify-full";
+  const sshComplete = ssh === null || (ssh.host.trim() !== "" && sshPortValid && !tlsBlocked);
   const complete =
     form.name.trim() !== "" &&
-    (isFile ? (form.file ?? "").trim() !== "" : form.host.trim() !== "" && form.username.trim() !== "" && portValid);
+    (isFile ? (form.file ?? "").trim() !== "" : form.host.trim() !== "" && form.username.trim() !== "" && portValid && sshComplete);
 
   const profile = (): ConnectionProfile => ({
     ...form,
     // A file has no host, port, user or default database; the backend clears them too.
-    ...(isFile ? { host: "", port: 0, username: "", database: null } : { port: portNumber, file: null }),
+    ...(isFile ? { host: "", port: 0, username: "", database: null, ssh: null } : { port: portNumber, file: null }),
+    ...(ssh && {
+      ssh: {
+        host: ssh.host.trim(),
+        port: sshPort === "" ? null : Number(sshPort),
+        user: ssh.user?.trim() || null,
+        identityFile: ssh.identityFile?.trim() || null,
+      },
+    }),
     tags: tags.split(",").map((s) => s.trim()).filter(Boolean),
   });
   const passwordChange = (): PasswordChange =>
     isFile ? { action: "keep" } : clearPassword ? { action: "clear" } : password !== "" ? { action: "set", value: password } : { action: "keep" };
+
+  const patchSsh = (p: Partial<SshTunnel>) => patch({ ssh: { ...(form.ssh ?? NO_TUNNEL), ...p } });
 
   const chooseEngine = (engine: Engine) => {
     // Follow the engine's default port unless the user typed their own. A file has none.
@@ -135,9 +162,12 @@ function Form({ existing, onDone }: { existing: ConnectionView | null; onDone: (
     try {
       setTest({ status: "ok", info: await ipc.testConnection(profile(), passwordChange()) });
     } catch (e) {
-      setTest({ status: "error", message: errorMessage(e) });
+      const { kind, message } = toAppError(e);
+      setTest({ status: "error", message, kind });
     }
   };
+  // An SSH server not seen before: its key is shown to check, instead of only an error.
+  const unknownServer = test.status === "error" && test.kind === "host_key" ? profile().ssh : null;
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -246,8 +276,8 @@ function Form({ existing, onDone }: { existing: ConnectionView | null; onDone: (
         {!isFile && (
           <>
             <div className="grid grid-cols-[1fr_96px] gap-3">
-              <Field label={t("connection.host")}>
-                <Input value={form.host} placeholder="localhost" onChange={(e) => patch({ host: e.target.value })} />
+              <Field label={t(ssh ? "connection.hostViaSsh" : "connection.host")}>
+                <Input value={form.host} placeholder={ssh ? "127.0.0.1" : "localhost"} onChange={(e) => patch({ host: e.target.value })} />
               </Field>
               <Field label={t("connection.port")}>
                 <Input
@@ -322,6 +352,77 @@ function Form({ existing, onDone }: { existing: ConnectionView | null; onDone: (
                 </button>
               </div>
             </Field>
+
+            <fieldset data-ssh className="flex flex-col gap-3 rounded-xl border border-border p-3.5">
+              <legend className="px-1 text-xs font-semibold text-fg-muted">{t("connection.ssh")}</legend>
+              <div className="flex items-center gap-3">
+                <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-sunken text-fg-muted">
+                  <Network className="size-4" />
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="text-[13px] font-medium">{t("connection.sshUse")}</div>
+                  <div className="text-xs leading-snug text-fg-subtle">{t("connection.sshHint")}</div>
+                </div>
+                <Switch checked={ssh !== null} onChange={(on) => patch({ ssh: on ? NO_TUNNEL : null })} label={t("connection.sshUse")} />
+              </div>
+              {ssh && (
+                <>
+                  <div className="grid grid-cols-[1fr_96px] gap-3">
+                    <Field label={t("connection.sshHost")}>
+                      <Input
+                        data-ssh-host
+                        value={ssh.host}
+                        placeholder={t("connection.sshHostPlaceholder")}
+                        spellCheck={false}
+                        autoCapitalize="off"
+                        autoCorrect="off"
+                        onChange={(e) => patchSsh({ host: e.target.value })}
+                      />
+                    </Field>
+                    <Field label={t("connection.port")}>
+                      <Input
+                        data-ssh-port
+                        value={sshPort}
+                        placeholder="22"
+                        inputMode="numeric"
+                        aria-invalid={!sshPortValid}
+                        className={cn("tabular-nums", !sshPortValid && "border-danger focus:border-danger")}
+                        onChange={(e) => {
+                          setSshPort(e.target.value.trim());
+                          setTest({ status: "idle" });
+                        }}
+                      />
+                    </Field>
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <Field label={t("connection.sshUser")} optional={t("common.optional")}>
+                      <Input
+                        data-ssh-user
+                        value={ssh.user ?? ""}
+                        placeholder={t("connection.sshUserPlaceholder")}
+                        spellCheck={false}
+                        autoCapitalize="off"
+                        autoCorrect="off"
+                        onChange={(e) => patchSsh({ user: e.target.value || null })}
+                      />
+                    </Field>
+                    <Field label={t("connection.sshKey")} optional={t("common.optional")}>
+                      <Input
+                        data-ssh-key
+                        value={ssh.identityFile ?? ""}
+                        placeholder="~/.ssh/id_ed25519"
+                        spellCheck={false}
+                        autoCapitalize="off"
+                        autoCorrect="off"
+                        className="font-mono text-xs"
+                        onChange={(e) => patchSsh({ identityFile: e.target.value || null })}
+                      />
+                    </Field>
+                  </div>
+                  <div className="text-xs leading-snug text-fg-subtle">{t("connection.sshKeysOnly")}</div>
+                </>
+              )}
+            </fieldset>
           </>
         )}
 
@@ -331,12 +432,17 @@ function Form({ existing, onDone }: { existing: ConnectionView | null; onDone: (
             <Field label={t("connection.tls")}>
               <select value={form.tls} onChange={(e) => patch({ tls: e.target.value as TlsMode })} className={inputClass}>
                 {TLS_MODES.map((m) => (
-                  <option key={m} value={m}>
+                  <option key={m} value={m} disabled={ssh !== null && m === "verify-full"}>
                     {t(`connection.tlsMode.${m}`)}
                   </option>
                 ))}
               </select>
             </Field>
+          )}
+          {tlsBlocked && (
+            <div className="flex items-center gap-2 rounded-lg bg-warn-soft px-2.5 py-1.5 text-xs text-warn">
+              <TriangleAlert className="size-3.5 shrink-0" /> {t("connection.sshNoVerifyFull")}
+            </div>
           )}
           {!isFile && usesCa && (
             <Field label={t("connection.tlsCa")} optional={t("common.optional")}>
@@ -389,11 +495,6 @@ function Form({ existing, onDone }: { existing: ConnectionView | null; onDone: (
               <TriangleAlert className="size-3.5 shrink-0" /> {t("connection.prodWarning")}
             </div>
           )}
-          {!isFile && (
-            <div className="border-t border-border pt-2.5 text-xs leading-snug text-fg-subtle">
-              <span className="font-medium text-fg-muted">{t("connection.ssh")}</span> — {t("connection.sshPlanned")}
-            </div>
-          )}
         </fieldset>
 
         <Field label={t("connection.tags")} optional={t("common.optional")}>
@@ -410,7 +511,8 @@ function Form({ existing, onDone }: { existing: ConnectionView | null; onDone: (
               </span>
             </div>
           )}
-          {(test.status === "error" || error) && (
+          {unknownServer && !error && <HostKeyCheck ssh={unknownServer} trustLabel={t("ssh.trustAndTest")} onTrusted={() => void runTest()} />}
+          {((test.status === "error" && !unknownServer) || error) && (
             <div role="alert" data-test-result="error" className="flex items-start gap-2 rounded-lg bg-danger-soft px-3 py-2 text-[13px] text-danger">
               <CircleAlert className="mt-0.5 size-4 shrink-0" />
               <span data-selectable className="min-w-0 flex-1 break-words">

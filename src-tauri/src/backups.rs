@@ -762,6 +762,8 @@ fn notify(title: &str, body: &str) {
 /// The exit code is 0 unless the runner itself could not work; a failed backup is in the
 /// history, in the log and in a notification.
 pub fn run_backups(data_dir: &Path) -> std::result::Result<(), String> {
+    // The same trusted SSH host keys as the app's, for a connection through a tunnel.
+    puricat_core::ssh::use_known_hosts(data_dir.join("known_hosts"));
     // One runner at a time: launchd may start another while a long backup is running.
     let lock = std::fs::OpenOptions::new()
         .create(true)

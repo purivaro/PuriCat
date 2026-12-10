@@ -29,6 +29,7 @@ import { cn } from "../../lib/cn";
 import { errorMessage, ipc, toAppError } from "../../lib/ipc";
 import type { ApplyResult, RowFilter, RowPage, SortSpec } from "../../lib/types";
 import { sessionOf, useConnections } from "../../stores/connections";
+import { HostKeyButton } from "../connections/HostKeyCheck";
 import { type TableTab, useWorkspace } from "../../stores/workspace";
 import { CellDialog } from "./CellDialog";
 import { DataGrid, rangeOf, type Selection } from "./DataGrid";
@@ -447,14 +448,18 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
             title={session.status === "error" ? t("explorer.failed") : t("table.notConnected")}
             body={session.status === "error" ? session.message : t("table.notConnectedBody", { name: connection.name })}
             action={
-              <Button
-                variant="primary"
-                loading={session.status === "connecting"}
-                icon={<Plug className="size-3.5" />}
-                onClick={() => void useConnections.getState().connect(connection.id)}
-              >
-                {session.status === "connecting" ? t("explorer.connecting") : t("explorer.connect")}
-              </Button>
+              session.status === "error" && session.kind === "host_key" && connection.ssh ? (
+                <HostKeyButton ssh={connection.ssh} name={connection.name} onTrusted={() => void useConnections.getState().connect(connection.id)} />
+              ) : (
+                <Button
+                  variant="primary"
+                  loading={session.status === "connecting"}
+                  icon={<Plug className="size-3.5" />}
+                  onClick={() => void useConnections.getState().connect(connection.id)}
+                >
+                  {session.status === "connecting" ? t("explorer.connecting") : t("explorer.connect")}
+                </Button>
+              )
             }
           />
         ) : load.status === "error" ? (

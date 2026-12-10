@@ -27,6 +27,9 @@ pub enum Error {
     Conflict(String),
     #[error("{0}")]
     Io(#[from] std::io::Error),
+    /// The SSH server's host key is not known yet; the UI can offer to trust it.
+    #[error("{0}")]
+    HostKey(String),
 }
 
 impl Error {
@@ -40,6 +43,7 @@ impl Error {
             Error::Unsupported(_) => "unsupported",
             Error::Conflict(_) => "conflict",
             Error::Io(_) => "io",
+            Error::HostKey(_) => "host_key",
         }
     }
 
