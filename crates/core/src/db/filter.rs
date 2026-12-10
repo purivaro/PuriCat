@@ -92,6 +92,11 @@ pub(crate) fn where_clause(
     filters: &[Filter],
     match_any: bool,
 ) -> Result<Where> {
+    if engine == Engine::Sqlserver && !filters.is_empty() {
+        return Err(Error::Unsupported(
+            "Filters are not available for SQL Server tables yet".into(),
+        ));
+    }
     if filters.len() > MAX_FILTERS {
         return Err(Error::Invalid(format!(
             "{} filter conditions exceeds the limit of {MAX_FILTERS}",

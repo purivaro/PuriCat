@@ -9,7 +9,7 @@ pub enum Engine {
     Postgres,
     /// A database file on this computer. No server, host, user or password.
     Sqlite,
-    /// Declared so saved profiles stay forward compatible; no adapter yet.
+    /// Connect, browse and read rows so far (ADR 0032).
     Sqlserver,
 }
 
@@ -179,6 +179,16 @@ impl ConnectionProfile {
         if self.username.is_empty() {
             return Err(Error::Invalid("Username is required".into()));
         }
+        // PuriCat's read-only mode is the server's own refusal to write; SQL Server has no
+        // such session setting, and an imitation would only look the same.
+        if self.engine == Engine::Sqlserver && self.read_only {
+            return Err(Error::Invalid(
+                "SQL Server has no read-only session for PuriCat to ask for. Turn “Read-only” \
+                 off, and connect with an account that can only read (for example a member of \
+                 db_datareader)"
+                    .into(),
+            ));
+        }
         self.ssh = match self.ssh.take() {
             Some(ssh) => ssh.normalized()?,
             None => None,
@@ -270,6 +280,17 @@ mod tests {
         assert_eq!(p.tls, TlsMode::Prefer);
         assert_eq!(p.connect_timeout_secs, 10);
         assert_eq!(p.bulk_review_rows, 10);
+    }
+
+    #[test]
+    fn sql_server_has_no_read_only_session_to_ask_for() {
+        let mut p = sample();
+        p.engine = Engine::Sqlserver;
+        p.port = 1433;
+        assert!(p.clone().normalized().is_ok());
+        p.read_only = true;
+        let refused = p.normalized().unwrap_err().to_string();
+        assert!(refused.contains("db_datareader"), "{refused}");
     }
 
     #[test]

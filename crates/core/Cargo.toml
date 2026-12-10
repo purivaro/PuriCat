@@ -29,3 +29,6 @@ encoding_rs = "0.8.35"
 # Backups: the local time in a file name and in schedules; gzip for SQL dumps.
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 flate2 = "1"
+# SQL Server (TDS), which sqlx does not speak. rustls like the rest of the app; ADR 0032.
+tiberius = { version = "0.13", default-features = false, features = ["tds80", "rustls"] }
+tokio-util = { version = "0.7", features = ["compat"] }

@@ -516,6 +516,7 @@ impl Session {
     /// one a new user is for.
     async fn user_facts(&self, database: Option<&str>) -> Result<Facts> {
         match self {
+            Session::SqlServer(_) => Err(super::not_for_sqlserver()),
             Session::MySql(s) => s.account_facts().await,
             Session::Postgres(s) => {
                 let on = s
@@ -548,6 +549,7 @@ impl Session {
     /// The account this session is logged in as.
     async fn own_account(&self) -> Result<AccountRef> {
         match self {
+            Session::SqlServer(_) => Err(super::not_for_sqlserver()),
             Session::MySql(s) => {
                 let rows = s.query_text("SELECT CURRENT_USER()", &[]).await?;
                 let own = rows.first().and_then(|r| cell(r, 0)).unwrap_or_default();
@@ -577,6 +579,7 @@ impl Session {
         supported(engine)?;
         let own = self.own_account().await?;
         let rows = match self {
+            Session::SqlServer(_) => return Err(super::not_for_sqlserver()),
             Session::MySql(s) => {
                 s.query_text(
                     "SELECT CAST(User AS CHAR), CAST(Host AS CHAR), CAST(account_locked AS CHAR)
@@ -623,6 +626,7 @@ impl Session {
         let who = account_sql(engine, account)?;
         let missing = || Error::NotFound(format!("Account {}", display_name(engine, account)));
         match self {
+            Session::SqlServer(_) => Err(super::not_for_sqlserver()),
             Session::MySql(s) => {
                 let rows = s
                     .query_text(
@@ -750,6 +754,7 @@ impl Session {
             })
         };
         match self {
+            Session::SqlServer(_) => Err(super::not_for_sqlserver()),
             Session::MySql(s) => {
                 // One connection for all of it: the mode its literals are written for is
                 // the mode they are read in.
@@ -855,6 +860,7 @@ impl Session {
         self.refuse_untouchable(account, "change the password of")
             .await?;
         let facts = match self {
+            Session::SqlServer(_) => return Err(super::not_for_sqlserver()),
             Session::MySql(s) => {
                 let (mut conn, facts) = s.account_connection().await?;
                 let sql = change_password(engine, account, password, &facts, Show::Run)?;
@@ -886,6 +892,7 @@ impl Session {
     pub async fn drop_user(&self, account: &AccountRef) -> Result<String> {
         let sql = self.plan_drop_user(account).await?;
         match self {
+            Session::SqlServer(_) => return Err(super::not_for_sqlserver()),
             Session::MySql(s) => s.execute_statement(&sql).await?,
             Session::Postgres(s) => s.execute_statement(&sql).await?,
             Session::Sqlite(_) => unreachable!("refused above"),
