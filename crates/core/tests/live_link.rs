@@ -40,15 +40,16 @@ struct App {
     engine: Engine,
     level: Mutex<Level>,
     environment: Mutex<Environment>,
-    seen: Mutex<Vec<(String, String)>>,
+    seen: Mutex<Vec<(String, String, String)>>,
 }
 
 impl Handler for App {
     async fn handle(&self, request: Request) -> Reply {
-        self.seen
-            .lock()
-            .unwrap()
-            .push((request.client.clone(), request.folder.clone()));
+        self.seen.lock().unwrap().push((
+            request.client.clone(),
+            request.folder.clone(),
+            request.tool.clone(),
+        ));
         let shared = [Shared {
             id: "c1".into(),
             name: "Shop DB".into(),
@@ -199,14 +200,13 @@ async fn scenario<F, Fut>(
     ok(6, "n\n2\n");
     // The bridge does not offer it, so it never reaches the app.
     assert_eq!(results[7], (true, "Unknown tool".to_string()));
-    assert!(
-        app.seen
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|(client, folder)| client == "claude-code 2.1.332"
-                && folder == "/Users/someone/site")
-    );
+    assert!(app
+        .seen
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(client, folder, _)| client == "claude-code 2.1.332"
+            && folder == "/Users/someone/site"));
 
     // Structure only, then a Production label over a stored "rows": no rows either way.
     let read = (
@@ -444,4 +444,128 @@ async fn session_schemas(socket: &Path, database: &str) -> (bool, String) {
     )
     .await
     .remove(0)
+}
+
+/// The real Claude Code, in a scratch project folder, given PuriCat's server only through
+/// `--mcp-config` and `--strict-mcp-config` (the owner's own configuration is never used).
+/// `PURICAT_TEST_BRIDGE` names the `puricat` executable whose `--mcp` mode is the server.
+#[tokio::test]
+#[ignore = "uses the real Claude Code CLI and account; run with `cargo test --test live_link -- --ignored real_claude`"]
+async fn real_claude_code_reads_through_the_link() {
+    let Some((profile, password)) = target(Engine::Postgres, "PURICAT_TEST_POSTGRES") else {
+        eprintln!("skipped: PURICAT_TEST_POSTGRES is not set");
+        return;
+    };
+    let Ok(bridge) = std::env::var("PURICAT_TEST_BRIDGE") else {
+        eprintln!("skipped: PURICAT_TEST_BRIDGE (the puricat executable) is not set");
+        return;
+    };
+    let db = scratch_name();
+    let connect = |database: &str| {
+        let mut opts = sqlx::postgres::PgConnectOptions::new()
+            .host(&profile.host)
+            .port(profile.port)
+            .username(&profile.username)
+            .database(database);
+        if let Some(pw) = &password {
+            opts = opts.password(pw);
+        }
+        opts
+    };
+    let mut admin = sqlx::PgConnection::connect_with(&connect("postgres"))
+        .await
+        .unwrap();
+    admin
+        .execute(format!("CREATE DATABASE \"{db}\"").as_str())
+        .await
+        .unwrap();
+    let mut setup = sqlx::PgConnection::connect_with(&connect(&db))
+        .await
+        .unwrap();
+    setup
+        .execute(
+            "CREATE TABLE fruit_basket (id int PRIMARY KEY, fruit text NOT NULL, pieces int NOT NULL);
+             INSERT INTO fruit_basket VALUES (1, 'mango', 7), (2, 'durian', 2), (3, 'rambutan', 31);",
+        )
+        .await
+        .unwrap();
+    setup.close().await.unwrap();
+
+    let name = db.clone();
+    let outcome = tokio::spawn(async move {
+        let mut profile = profile.clone();
+        profile.database = Some(name.clone());
+        let session = Arc::new(Session::connect(&profile, password.as_deref()).await.unwrap());
+        let (dir, socket) = socket_path();
+        let app = Arc::new(App {
+            session: session.clone(),
+            engine: Engine::Postgres,
+            level: Mutex::new(Level::Rows),
+            environment: Mutex::new(Environment::Staging),
+            seen: Mutex::new(Vec::new()),
+        });
+        let listener = Listener::open(&socket, app.clone()).unwrap();
+        // The project folder the session works in, as Claude Code would be started in it.
+        let project = dir.join("site");
+        std::fs::create_dir_all(&project).unwrap();
+        let config = dir.join("mcp.json");
+        std::fs::write(
+            &config,
+            json!({ "mcpServers": { "puricat": {
+                "command": bridge,
+                "args": ["--mcp", socket.to_string_lossy()],
+            } } })
+            .to_string(),
+        )
+        .unwrap();
+        let tools = [
+            "list_connections",
+            "list_databases",
+            "list_schemas",
+            "list_tables",
+            "describe_table",
+            "run_select",
+        ]
+        .map(|t| format!("mcp__puricat__{t}"));
+        let output = tokio::process::Command::new("claude")
+            .current_dir(&project)
+            .args(["-p", "Which fruit has the most pieces, and how many? It is in a database shared with you through the puricat tools; I have told you nothing about the connections or tables, so look it up."])
+            .arg("--mcp-config")
+            .arg(&config)
+            .args(["--strict-mcp-config", "--tools", "", "--setting-sources", "", "--model", "haiku", "--output-format", "json"])
+            .arg("--allowedTools")
+            .args(&tools)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .await
+            .expect("the claude CLI");
+        let result: Value = serde_json::from_slice(&output.stdout)
+            .unwrap_or_else(|_| json!({ "result": String::from_utf8_lossy(&output.stdout) }));
+        let answer = result["result"].as_str().unwrap_or("").to_string();
+        let seen = app.seen.lock().unwrap().clone();
+        eprintln!("answer: {answer}");
+        eprintln!("cost: {}", result["total_cost_usd"]);
+        for (client, folder, tool) in &seen {
+            eprintln!("call: {tool} from {client} in {folder}");
+        }
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+        session.close().await;
+        // It could only have learned this through the link.
+        assert!(answer.to_lowercase().contains("rambutan") && answer.contains("31"), "{answer}");
+        assert!(seen.iter().any(|(_, _, tool)| tool == "run_select"), "{seen:?}");
+        // The folder is the one Claude Code was started in; the client is Claude Code.
+        let project = std::fs::canonicalize(dir.join("site")).unwrap_or(project);
+        assert!(
+            seen.iter().all(|(client, folder, _)| client.starts_with("claude-code ")
+                && (PathBuf::from(folder) == project || folder.ends_with("/site"))),
+            "{seen:?}"
+        );
+    })
+    .await;
+    admin
+        .execute(format!("DROP DATABASE \"{db}\" WITH (FORCE)").as_str())
+        .await
+        .unwrap();
+    outcome.unwrap();
 }
