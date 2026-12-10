@@ -10,6 +10,27 @@ import type { HostKey, SshTunnel } from "../../lib/types";
 
 type Scan = { status: "reading" } | { status: "read"; key: HostKey } | { status: "error"; message: string };
 
+// A scan is three connections that do not log in, and OpenSSH 9.8 and later shut out an address
+// for a while after many of those. So a server is read once at a time and its keys kept for a
+// minute: the connection form and the side bar (and React's second run of an effect in
+// development) show the same scan. "Retry" reads the keys again.
+const SCAN_KEPT_MS = 60_000;
+const scans = new Map<string, { at: number; settled: boolean; key: Promise<HostKey> }>();
+const scanId = (ssh: SshTunnel) => JSON.stringify([ssh.host, ssh.port ?? null, ssh.user ?? null, ssh.identityFile ?? null]);
+
+function scanOnce(ssh: SshTunnel, again: boolean): Promise<HostKey> {
+  const id = scanId(ssh);
+  const kept = scans.get(id);
+  if (kept && (!kept.settled || (!again && Date.now() - kept.at < SCAN_KEPT_MS))) return kept.key;
+  const entry = { at: Date.now(), settled: false, key: ipc.scanSshHostKey(ssh) };
+  scans.set(id, entry);
+  entry.key.then(
+    () => (entry.settled = true),
+    () => scans.get(id) === entry && scans.delete(id),
+  );
+  return entry.key;
+}
+
 /**
  * An SSH server PuriCat has not seen before: its key is read and its fingerprint shown, to be
  * compared with the one the server's administrator gives, before it is trusted. Trusting adds
@@ -24,7 +45,7 @@ export function HostKeyCheck({ ssh, onTrusted, trustLabel }: { ssh: SshTunnel; o
   useEffect(() => {
     let current = true;
     setScan({ status: "reading" });
-    ipc.scanSshHostKey(ssh).then(
+    scanOnce(ssh, attempt > 0).then(
       (key) => current && setScan({ status: "read", key }),
       (e: unknown) => current && setScan({ status: "error", message: errorMessage(e) }),
     );
@@ -38,6 +59,8 @@ export function HostKeyCheck({ ssh, onTrusted, trustLabel }: { ssh: SshTunnel; o
     setTrusting(true);
     try {
       await ipc.trustSshHostKey(key.token);
+      // The scan's token is used up.
+      scans.delete(scanId(ssh));
       onTrusted();
     } catch (e) {
       setScan({ status: "error", message: errorMessage(e) });

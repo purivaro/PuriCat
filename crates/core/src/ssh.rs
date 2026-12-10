@@ -205,6 +205,16 @@ fn explain(host: &str, said: &[String]) -> Error {
             "SSH could not set up the tunnel through {host}: {last}"
         ));
     }
+    // Closed before the two sides even greeted: OpenSSH 9.8 and later penalise for a while an
+    // address that made several connections without logging in (PerSourcePenalties), and a
+    // scan of the server's keys is such connections.
+    if all.contains("kex_exchange_identification") {
+        return Error::Database(format!(
+            "The SSH server {host} closed the connection before the login ({last}). An OpenSSH server (9.8 or later) \
+             does this for a while to an address that made several connections without logging in, such as reading \
+             its keys: wait about half a minute, then try again. If it keeps happening, the server may refuse this computer."
+        ));
+    }
     Error::Database(format!("SSH to {host} failed: {last}"))
 }
 
@@ -422,8 +432,19 @@ pub async fn scan_host_key(ssh: &SshTunnel) -> Result<HostKey> {
             terminal_command(ssh)
         )));
     }
+    // One connection per key type, none of which logs in: only the three types servers use
+    // for their host keys, since OpenSSH 9.8 and later penalise an address for many of them.
     let scan = Command::new("ssh-keyscan")
-        .args(["-T", "8", "-p", &port.to_string(), "--", &host])
+        .args([
+            "-T",
+            "8",
+            "-t",
+            "ed25519,ecdsa,rsa",
+            "-p",
+            &port.to_string(),
+            "--",
+            &host,
+        ])
         .output()
         .await
         .map_err(|e| Error::Unsupported(format!("Could not start ssh-keyscan: {e}")))?;
@@ -650,6 +671,22 @@ mod tests {
             .len(),
             if KNOWN_HOSTS.get().is_some() { 12 } else { 10 }
         );
+    }
+
+    #[test]
+    fn a_server_that_drops_this_address_for_a_while_says_to_wait() {
+        // ssh 10.3's words when an sshd 10.3 dropped it after several key scans.
+        let e = explain(
+            "h",
+            &said(&[
+                "kex_exchange_identification: Connection closed by remote host",
+                "Connection closed by 127.0.0.1 port 58423",
+            ]),
+        );
+        assert_eq!(e.kind(), "database");
+        let m = e.to_string();
+        assert!(m.contains("closed the connection before the login (Connection closed by 127.0.0.1 port 58423)"), "{m}");
+        assert!(m.contains("wait about half a minute"), "{m}");
     }
 
     #[test]
