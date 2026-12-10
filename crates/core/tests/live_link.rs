@@ -3,7 +3,7 @@
 //! Same opt-in environment variables and disposable-database rule as `live_db.rs`.
 #![cfg(unix)]
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -70,7 +70,7 @@ impl Handler for App {
 }
 
 /// One MCP session through the bridge: the handshake, then each call. Returns the results.
-async fn session(socket: &PathBuf, calls: &[(&str, Value)]) -> Vec<(bool, String)> {
+async fn session(socket: &Path, calls: &[(&str, Value)]) -> Vec<(bool, String)> {
     let mut input = String::from(concat!(
         r#"{"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"claude-code","version":"2.1.332"}}}"#,
         "\n",
@@ -89,7 +89,7 @@ async fn session(socket: &PathBuf, calls: &[(&str, Value)]) -> Vec<(bool, String
     link::serve_bridge(
         input.as_bytes(),
         &mut out,
-        socket.clone(),
+        socket.to_path_buf(),
         "/Users/someone/site".into(),
     )
     .await;
@@ -227,7 +227,7 @@ async fn scenario<F, Fut>(
     assert!(!results[1].0, "{:?}", results[1]);
     *app.level.lock().unwrap() = Level::Rows;
     *app.environment.lock().unwrap() = Environment::Production;
-    let results = session(&socket, &[read.clone()]).await;
+    let results = session(&socket, std::slice::from_ref(&read)).await;
     assert!(
         results[0].0 && results[0].1.contains("Production"),
         "{:?}",
@@ -434,7 +434,7 @@ async fn postgres_link() {
     outcome.unwrap();
 }
 
-async fn session_schemas(socket: &PathBuf, database: &str) -> (bool, String) {
+async fn session_schemas(socket: &Path, database: &str) -> (bool, String) {
     session(
         socket,
         &[(
