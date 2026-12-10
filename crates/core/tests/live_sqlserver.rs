@@ -135,6 +135,14 @@ INSERT INTO sales.orders (note) VALUES (N'two');
 INSERT INTO dbo.events (n, label)
   SELECT TOP 250 ROW_NUMBER() OVER (ORDER BY (SELECT NULL)), 'e' FROM sys.all_objects a CROSS JOIN sys.all_objects b;
 INSERT INTO dbo.stamps VALUES ('2026-12-10T08:00:00.003', 'ก-1', REPLICATE(CONVERT(nvarchar(max), N'ข'), 1200));
+GO
+-- Messages with emoji: one whose page preview ends inside an emoji (unit 1001 of 1002 is its
+-- first half), one that holds half an emoji alone, as old data can, and one that is whole.
+CREATE TABLE dbo.chat (id int PRIMARY KEY, said nvarchar(max) NULL);
+INSERT INTO dbo.chat VALUES
+  (1, REPLICATE(CONVERT(nvarchar(max), N'a'), 1000) + N'🙏b'),
+  (2, NCHAR(55357) + N'x'),
+  (3, N'ขอบคุณ 🙏');
 ";
 
 async fn make_scratch(t: &Target) -> String {
@@ -304,6 +312,26 @@ async fn sql_server_connects_browses_and_reads_rows() {
         .await
         .unwrap();
     assert_eq!(memo.value.map(|v| v.chars().count()), Some(1200));
+
+    // Emoji: the server cuts a preview by UTF-16 units, so it can end inside one; a value can
+    // also hold half of one. Neither may stop the page from loading.
+    let chat = table(&db, "dbo", "chat");
+    let said = session
+        .fetch_rows(&chat, &page(0, 10))
+        .await
+        .expect("a page with emoji");
+    assert!(said.truncated.contains(&[0, 1]), "{:?}", said.truncated);
+    assert_eq!(said.rows[1][1].as_deref(), Some("\u{FFFD}x"));
+    assert_eq!(said.rows[2][1].as_deref(), Some("ขอบคุณ 🙏"));
+    let whole = session
+        .fetch_cell(&chat, &key(&[("id", "1")]), "said")
+        .await
+        .unwrap();
+    let whole = whole.value.unwrap();
+    assert_eq!(
+        (whole.chars().count(), whole.ends_with("🙏b")),
+        (1002, true)
+    );
 
     // Sorting by a column, then the key; NULL sorts first in SQL Server.
     let sorted = |descending: bool| -> PageRequest {

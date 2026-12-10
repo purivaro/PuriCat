@@ -484,6 +484,10 @@ fn config(
     }
     config.application_name("PuriCat");
     config.handshake_timeout(Some(timeout));
+    // Half of a character outside the BMP (an emoji) becomes U+FFFD instead of failing the
+    // whole result: the server cuts a preview by UTF-16 units, so it can end inside one, and
+    // old rows can hold half of one.
+    config.lossy_utf16_decoding(true);
     // SQL Server encrypts the login in every case, so a certificate is always presented.
     // Without "verify", it is not checked, as with the other engines' `prefer` and `require`
     // (servers commonly use the self-signed certificate they made themselves).

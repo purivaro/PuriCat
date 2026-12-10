@@ -9,7 +9,7 @@ Status on 2026-11-19. Labels: **Implemented & verified** (a test against a real 
 | MySQL | 9.3.0 (local) | Untested, including 8.x, 5.7 and MariaDB |
 | PostgreSQL | 16.13 (local) | Untested |
 | SQLite | 3.46.0 (the library compiled into the app); files made by that same library | Files written by other versions or other programs: untested |
-| SQL Server | 2022 Developer Edition (16.0.4335.5) on Linux, in a local container | Untested: 2012 to 2019, 2025, servers on Windows, Azure SQL. Before 2012: refused |
+| SQL Server | 2022 Developer Edition (16.0.4335.5) on Linux, in a local container. 2022 Standard Edition (16.0.4135.4) on Windows: tried by hand, browsing only | Untested: 2012 to 2019, 2025, Azure SQL. Before 2012: refused |
 
 Only these versions have been exercised. Nothing is claimed for older, newer or compatible-protocol servers (MariaDB, Aurora, CockroachDB and similar).
 
@@ -24,7 +24,7 @@ SQLite has its own section, "SQLite — a database file", further down: what app
 | TLS `prefer` (default) | Implemented & verified (local; session encrypted) | Implemented & verified (local; session not encrypted) | Implemented & verified (local; session encrypted) |
 | TLS `disable` / `require` / `verify-ca` / `verify-full`, custom CA | Implemented, not yet verified | Implemented, not yet verified | Implemented & verified (local, every mode, with a certificate signed by a test CA; `verify-ca` checks the name too, [ADR 0032](docs/adr/0032-sql-server.md)) |
 | Server-enforced read-only session | Implemented & verified | Implemented & verified | Not available: SQL Server has no such session, and a read-only profile is refused ([ADR 0032](docs/adr/0032-sql-server.md)) |
-| SSH tunnel (the system's `ssh`, [ADR 0031](docs/adr/0031-ssh-tunnels-through-system-ssh.md)) | Implemented & verified (the system's `sshd` on 127.0.0.1: connect, query, cancel, backup, restore) | Implemented & verified (the same) | Implemented & verified (the same `sshd`: connect, browse; `verify-full` checks the profile's host through the tunnel) |
+| SSH tunnel (the system's `ssh`, [ADR 0031](docs/adr/0031-ssh-tunnels-through-system-ssh.md)) | Implemented & verified (the system's `sshd` on 127.0.0.1: connect, query, cancel, backup, restore) | Implemented & verified (the same) | Implemented & verified (the same `sshd`: connect, browse; `verify-full` checks the profile's host through the tunnel). By hand: through a Windows SSH server to a SQL Server on another machine |
 | Several open connections at once, mixed engines | Implemented & verified | Implemented & verified | Implemented, not yet verified |
 | List databases | Implemented & verified | Implemented & verified | Implemented & verified |
 | List schemas | Not applicable (no schemas inside a database) | Implemented & verified | Implemented & verified |
@@ -753,6 +753,8 @@ The driver checks the name whenever it verifies, so `verify-ca` behaves as `veri
 | An alias type (`CREATE TYPE … FROM`) | As its base type |
 
 The live test reads `datetime`, `smalldatetime`, `datetime2`, `date`, `time`, `datetimeoffset`, `money`, `decimal`, `bigint`, `int`, `float`, `real`, `bit`, `varbinary`, `rowversion`, `uniqueidentifier`, `nvarchar`, `varchar`, `geography`, an alias type and a computed column. The others in the table (`smallmoney`, `numeric`, `tinyint`, `smallint`, `binary`, `nchar`, `char`, `xml`, `sql_variant`, `hierarchyid`, `geometry`, and the old `text`, `ntext` and `image`) take the same paths, untested.
+
+Text outside the BMP (emoji) is shown as stored; half of one — where the server cut a preview, or in old rows — is shown as U+FFFD instead of failing the page. A `varchar` column cannot hold an emoji at all: what was saved into one is already `?` on the server, and is shown as such.
 
 A table without a primary key, and a view, are paged in the server's own order (`ORDER BY (SELECT NULL)`) unless a column is sorted; such a page is not stable while rows change. A cell is read whole by the row's primary key, each part of the key turned back into its own type.
 
