@@ -542,6 +542,34 @@ AI database tools limitations:
 - Backend enforcement of the access level.
 - Codex verified with tools, or refused for them.
 
+## The Claude Code link
+
+Off by default ([ADR 0033](docs/adr/0033-tools-for-your-own-claude-code.md), slice 1: reading only). With it on, a Claude Code session outside PuriCat — the person's own, in an editor, with its own shell, files and network — can call reading tools on the connections the person shared in the link panel. Its CLI starts `puricat --mcp`, which answers the handshake and the tool list itself and forwards each call to the running app over a Unix socket, with the client's name and its working folder. The bridge holds no secret and has no database code.
+
+| Defence | Detail | Status |
+|---|---|---|
+| Off unless turned on | One switch. With it off no socket exists; turning it off removes the socket and ends every call in progress, a running query included | Implemented & verified (E2E: off at first and after it is turned off, a call answers "PuriCat is not open…"; live tests: the socket file gone and a call refused after the listener is dropped, a query cancelled when its caller hangs up) |
+| Nothing is shared until the person shares it | Per connection: not shared (default), structure, or structure and rows. A connection that is not shared is neither listed nor reachable by name | Implemented & verified (unit tests; E2E: `Demo MySQL`, not shared, is absent from the list and refused by name) |
+| No rows of a Production connection | Refused when the choice is stored, and checked again at every call against the profile's label at that time, so a connection relabelled Production loses its rows at once | Implemented & verified (unit and live tests: a stored "rows" on a Production label refuses `run_select`; E2E: the choice is disabled in the panel) |
+| Only connections open in PuriCat | A tool never opens a connection, reads the Keychain or starts an SSH tunnel; a closed connection is refused with the advice to open it in PuriCat | Implemented & verified (unit test) |
+| Reading only | Six tools: `list_connections` and the catalogue tools, and `run_select`, which is ADR 0017's reading tool unchanged (one statement, prepared by the server, in a read-only transaction that is rolled back; 50 rows, 200 at most; cells cut at 300 characters; 30 seconds). `propose_sql` is not offered by the bridge, and the app refuses any tool outside the five that reach a connection | Implemented & verified (unit tests; live tests on MySQL and PostgreSQL: a `DELETE` through the link refused and the rows unchanged, `propose_sql` refused; E2E: the same through the window) |
+| A private socket | `link/mcp.sock` in the data folder, the folder set to mode 0700; no TCP port. A socket file left by a crash is replaced; one that answers belongs to another PuriCat and the switch is refused. A path longer than macOS allows is refused. A development build uses its own data folder, so it never binds the installed app's socket | Implemented & verified (unit tests) |
+| Bounded calls | At most four calls at once; a request of at most 1 MiB that must arrive within 10 seconds; the bridge waits 90 seconds for the answer | Implemented; the limits themselves have no test |
+| Who is asking is shown, and asked about | The first call from a folder is refused and the person is asked, wherever they are in the app: the folder's path and the client's name, the focus on "Not now", Esc as "Not now". At most three folders wait at once; the folder and the name are cut to 500 and 100 characters. Allowed folders are listed and can be removed | Implemented & verified (E2E: the refusal, the question with the folder and the focus on "Not now", the folder allowed). "Not now" and removing a folder have no test |
+| What a session was given is visible | The panel lists the calls of this run with exactly the text each client got. Reads (`run_select`, refused or failed ones included) go into the activity log with the provider `link` and "client · folder" as the model | Implemented & verified (E2E: the read's text in the panel equals what the client got; the log has a `read` and a `read_failed`) |
+| The link's settings change only through its commands | The general settings command refuses keys that start with `link.`; the link's commands check what they store | Implemented; no test |
+| PuriCat does not configure the CLI | The panel shows a `claude mcp add …` command for the person to run in a project's folder. It names PuriCat's executable, and the socket only in a development build | Implemented & verified (E2E: the command's text) |
+
+Claude Code link limitations:
+
+- **The client is not confined.** Rows read through the link reach a session that can run commands, write files and use the network, and text in a table name, a column or a row reaches an agent with a shell (prompt injection). That is why rows are shared per connection, never from Production, and why the panel warns where rows are allowed.
+- **Same-user processes are trusted while the link is on.** Any process of the same OS user can connect to the socket and claim any folder and any client name. The folder question is a label and a reminder, not a boundary; what holds is what the person shared.
+- **"Structure and rows" reads what the account can read**, which can include the server's own identity (host name, current user, version) and, if the account may, the server's account tables with their password hashes. "Credentials and hosts stay in PuriCat" means what PuriCat stores.
+- **Catalogue calls and refusals are not in the activity log**, only in the panel's list of calls, which is in memory and gone when the app closes.
+- **Claude Code asks before each tool call** unless the person allows `mcp__puricat` in Claude Code's own settings; PuriCat neither sets nor checks that.
+- **The bridge answers one call at a time**, so calls a model sends together wait for each other.
+- **Unix only. SQL Server connections cannot be shared yet. Codex is not verified.**
+
 ## Backups
 
 How it is built is in [ADR 0021](docs/adr/0021-backups-with-dump-tools.md); what a backup holds and how to restore one is in [BACKUP_RESTORE.md](BACKUP_RESTORE.md).
@@ -623,6 +651,8 @@ Not done: the manifest is not signed (the signed version closes the gap that mat
 | `PURICAT_UPDATE_ENDPOINT` | The address of the update manifest. A debug build asks only this address, plain HTTP included, and refuses to check without it: it never asks GitHub. The public key and the signature checks are the same as in a release build |
 
 `PURICAT_E2E_PICK` also answers the Open dialog of the SQLite connection form and the one of "Open SQL file…".
+
+The `e2e_link_client` command starts this executable as `puricat --mcp`, in a folder of the data directory named by the test, and returns what it printed for a scripted MCP session. It does that only in a debug build started with `PURICAT_E2E_SCRIPT`; in a release build it is registered but only returns an error, like `e2e_report`.
 
 They exist so tests never touch real settings or the Keychain ([ADR 0012](docs/adr/0012-e2e-testing-on-macos.md)). All seven are behind `#[cfg(debug_assertions)]` and are absent from release builds. With `PURICAT_E2E_SCRIPT` set, the window is also kept on top of other windows, because a covered web view pauses its timers. The `e2e_report` command remains registered in release builds but only returns an error. Debug builds must not be distributed.
 

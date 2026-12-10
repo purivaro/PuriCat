@@ -7,7 +7,7 @@
 | Rust unit tests | `crates/core/src/**` (`#[cfg(test)]`) | Nothing | Yes | Yes |
 | Frontend unit tests (Vitest) | `src/**/*.test.ts` | Nothing | Yes | Yes |
 | Static checks | `tsc`, `cargo fmt`, `cargo clippy -D warnings` | Nothing | Yes | Yes |
-| Live database tests | `crates/core/tests/live_table_design.rs` (the table form), `crates/core/tests/live_monitor.rs` (server sessions), `crates/core/tests/live_backup.rs` (backups: the dump tools installed on the computer are needed too), `crates/core/tests/live_db.rs` (connect, browse), `crates/core/tests/live_write.rs` (save edits, Smart Paste), `crates/core/tests/live_console.rs` (SQL console), `crates/core/tests/live_agent_tools.rs` (the AI's database tools; its whole-turn part also needs `python3` and `/usr/bin/nc`, and uses the stand-in `claude` of `e2e/fixtures/bin`), `crates/core/tests/live_ddl.rs` (creating, changing and dropping a database and MySQL's `FLUSH`, through the backend of the database forms; the definition, rename, empty and drop of a table or a view, through the backend of the table menu; creating a view, changing its query and previewing a query, through the backend of the view form; its SQLite test needs no server), `crates/core/tests/live_users.rs` (the accounts of a server, a new user from each template, another password and a drop, through the backend of the users dialog; the new accounts are then used; its SQLite test needs no server), `crates/core/tests/live_sqlserver.rs` and `live_sqlserver_ring.rs` (SQL Server: connect, TLS, browse, read, count; the second with the TLS provider the app's updater installs) | Disposable MySQL and PostgreSQL servers; for the SQL Server tests a disposable SQL Server ("A disposable SQL Server" below) | Server tests run only if the variables are set | Server tests skip (variables unset) |
+| Live database tests | `crates/core/tests/live_table_design.rs` (the table form), `crates/core/tests/live_monitor.rs` (server sessions), `crates/core/tests/live_backup.rs` (backups: the dump tools installed on the computer are needed too), `crates/core/tests/live_db.rs` (connect, browse), `crates/core/tests/live_write.rs` (save edits, Smart Paste), `crates/core/tests/live_console.rs` (SQL console), `crates/core/tests/live_agent_tools.rs` (the AI's database tools; its whole-turn part also needs `python3` and `/usr/bin/nc`, and uses the stand-in `claude` of `e2e/fixtures/bin`), `crates/core/tests/live_link.rs` (the Claude Code link: the reading tools through the app's socket and the `--mcp` bridge), `crates/core/tests/live_ddl.rs` (creating, changing and dropping a database and MySQL's `FLUSH`, through the backend of the database forms; the definition, rename, empty and drop of a table or a view, through the backend of the table menu; creating a view, changing its query and previewing a query, through the backend of the view form; its SQLite test needs no server), `crates/core/tests/live_users.rs` (the accounts of a server, a new user from each template, another password and a drop, through the backend of the users dialog; the new accounts are then used; its SQLite test needs no server), `crates/core/tests/live_sqlserver.rs` and `live_sqlserver_ring.rs` (SQL Server: connect, TLS, browse, read, count; the second with the TLS provider the app's updater installs) | Disposable MySQL and PostgreSQL servers; for the SQL Server tests a disposable SQL Server ("A disposable SQL Server" below) | Server tests run only if the variables are set | Server tests skip (variables unset) |
 | SQLite tests | `crates/core/tests/sqlite.rs` | Nothing: each test makes its own database file in the system's temporary folder and removes it | Yes | Yes |
 | OS credential store test | `secrets::tests::os_keychain_round_trip` (ignored by default) | A real Keychain / Credential Manager | No | No |
 | Real AI CLI test | `agent::tests::real_claude_cli_answers` (ignored by default) | The real Claude Code CLI, installed and signed in; sends one small prompt on that account | No | No |
@@ -54,7 +54,7 @@ e2e/update.sh
 ```sh
 PURICAT_TEST_MYSQL=you@127.0.0.1:3306      PURICAT_TEST_MYSQL_PASSWORD=...      \
 PURICAT_TEST_POSTGRES=you@127.0.0.1:5432   PURICAT_TEST_POSTGRES_PASSWORD=...   \
-  cargo test -p puricat-core --test live_db --test live_write --test live_console --test live_agent_tools --test live_ddl --test live_users --test live_ssh -- --nocapture
+  cargo test -p puricat-core --test live_db --test live_write --test live_console --test live_agent_tools --test live_link --test live_ddl --test live_users --test live_ssh -- --nocapture
 
 # SQL Server, on the container of "A disposable SQL Server" below (the password from the Keychain):
 PURICAT_TEST_SQLSERVER=sa@127.0.0.1:1433 \
@@ -63,7 +63,7 @@ PURICAT_TEST_SQLSERVER_CA=$HOME/.puricat-test/mssql-tls/ca.pem \
   cargo test -p puricat-core --test live_sqlserver --test live_sqlserver_ring --test live_ssh -- --nocapture
 ```
 
-`live_db` covers connecting and browsing; `live_write` covers the save path and Smart Paste; `live_console` covers the SQL console; `live_agent_tools` covers the AI's database tools; `live_ddl` covers creating, changing and dropping a database and MySQL's `FLUSH`, through the backend of the database forms, the definition, rename, empty and drop of a table or a view, through the backend of the table menu, and creating a view, changing its query and previewing a query, through the backend of the view form; `live_users` covers the users dialog's backend: the list of accounts, what one may do, a new user from each template, another password and a drop. Each can be run alone with a single `--test`.
+`live_db` covers connecting and browsing; `live_write` covers the save path and Smart Paste; `live_console` covers the SQL console; `live_agent_tools` covers the AI's database tools; `live_link` covers the Claude Code link through its socket and bridge; `live_ddl` covers creating, changing and dropping a database and MySQL's `FLUSH`, through the backend of the database forms, the definition, rename, empty and drop of a table or a view, through the backend of the table menu, and creating a view, changing its query and previewing a query, through the backend of the view form; `live_users` covers the users dialog's backend: the list of accounts, what one may do, a new user from each template, another password and a drop. Each can be run alone with a single `--test`.
 
 | Variable | Format | Required |
 |---|---|---|
@@ -544,6 +544,26 @@ Not covered by `live_ssh` (the first two were tried by hand, "Results — 2026-1
 
 Checked by hand, not in a test: with `ControlMaster auto` and a `ControlPath` in an `ssh` config, and without `ControlMaster=no` / `ControlPath=none` on the command line, the forward stayed open after the `ssh` that made it was ended (it lived in the master); with the two options, it closed with it. Both options are asserted by the unit test on `options()`.
 
+### Live database tests: `live_link` (2 tests)
+
+Added with the Claude Code link ([ADR 0033](docs/adr/0033-tools-for-your-own-claude-code.md)). `mysql_link` and `postgres_link` each make a scratch database with a table `items` (two rows, one with a Thai name; on PostgreSQL in a schema `shop`) and drop it afterwards. The app's side is a `Handler` that calls `link::run_tool` over one shared connection holding the test's real `Session`, behind a real `link::Listener` on a socket in `/tmp`; the client's side is `link::serve_bridge`, the code of `puricat --mcp`, given a scripted MCP session (an `initialize` as Claude Code 2.1.332 sends it, then the calls).
+
+| Checked through the socket and the bridge | MySQL | PostgreSQL |
+|---|---|---|
+| `list_connections` names the connection with "structure and rows, open in PuriCat", and no host | Yes | Yes |
+| `list_databases` (the name given in another case) lists the scratch database; `list_tables`, `describe_table` (a column, the primary key) | Yes | Yes (in `shop`) |
+| `list_schemas` names `shop` and not `pg_catalog` | — | Yes |
+| `run_select` gives the rows with Thai text; a `DELETE` through it is refused and the table still has its 2 rows | Yes | Yes |
+| `propose_sql` is refused by the bridge ("Unknown tool") and never reaches the app | Yes | Yes |
+| Every call reached the app with the client's name and the folder the bridge was given | Yes | Yes |
+| Shared at "Structure": `run_select` refused, `describe_table` answered. Shared with rows but labelled Production: `run_select` refused, naming Production | Yes | Yes |
+| A caller that hangs up during `SELECT SLEEP(29)` / `SELECT pg_sleep(29)`: the query is seen running on the server, then gone within 10 seconds of the hang-up | Yes | Yes |
+| The listener dropped (the link off): the socket file is gone, and the next call says "PuriCat is not open, or its Claude Code link is off" | Yes | Yes |
+
+The unit tests of `link` (11, no server: a SQLite file for the reading part) cover the rest of `run_tool`'s refusals (no connection named, a name two shared connections have, matching a name without regard to case, SQL Server, a connection that is not open, `list_schemas` on SQLite, a missing database), the fixed tool list, the default socket's place, the bridge with the app closed, the socket folder's mode 0700, a second listener on the same socket refused, a socket file left by a crash replaced, a path longer than macOS allows refused, and a call ended when its caller goes away or the link is turned off.
+
+Not covered by `live_link`: the app's side (`src-tauri/src/link.rs`: the folder question, what is shared read from the settings, the activity log, the panel) — the end-to-end stages below take that path; SQLite through the socket; several calls at once; a request that is too long or too slow.
+
 ### Live database tests: `live_sqlserver` (4 tests) and `live_sqlserver_ring` (1 test)
 
 Added with SQL Server ([ADR 0032](docs/adr/0032-sql-server.md)). Each test makes a database `puricat_it_<random>` through an admin connection of the driver (`tiberius`, as `PURICAT_TEST_SQLSERVER`'s account) and drops it afterwards. The fixture holds a schema `sales`, an alias type `dbo.Phone`, a table `sales.orders` with a column of nearly every type (`datetime2(3)`, `datetime`, `smalldatetime`, `money`, `float`, `real`, `decimal`, `bigint` beyond 2^53, `bit`, `uniqueidentifier`, `varbinary`, `date`, `time`, `datetimeoffset`, the alias type, `geography`, `nvarchar(max)` of 1,500 Thai characters, a computed column, `rowversion`), a view, a table of 250 rows without a key, a table whose key is a `datetime` and a `varchar`, and a table of messages with emoji (one whose preview the server cuts inside an emoji, one that holds half of one alone, one whole).
@@ -608,6 +628,17 @@ Restore (stages `restore-plan`, `restore-done`, inside the backup stages: right 
 After a full run the runner asks the servers: MySQL's restored database has 1,250 orders, the view and the source's character set; PostgreSQL's has 1,250 orders. Both are dropped by the runner afterwards. Not covered here: Stop, a restore that fails, a Production-labelled or read-only connection, a SQL dump on PostgreSQL, the dialog in Thai and dark.
 
 After a full run the runner checks the two files: exactly two in the folder, mode 0600; the MySQL dump gunzips to a complete dump with the `orders` table; `pg_restore --list` finds the `orders` data in the archive; and no LaunchAgent was installed. Not covered here: Stop, a failure through the UI, a weekly schedule, "Show in Finder", the dialog in Thai and dark.
+
+The Claude Code link (stages `link-panel`, `link-consent`, `link-calls`, right after `agent-codex`). The stand-in for Claude Code is the build's own `puricat --mcp`, started by the debug-only command `e2e_link_client` in a folder `shop-site` of the test's data directory, with the socket of the test's data directory, and given a scripted MCP session.
+
+1. The link button in the AI panel opens the panel. The setup command must start with `claude mcp add puricat -- ` and end with the test's own socket (a development build names it). With the link off, a call must answer "PuriCat is not open…".
+2. The switch turns the link on ("On"). The "Structure and rows" choice of the Production-labelled connection must be disabled. `Demo PostgreSQL` (Staging) is shared with rows; the warning about rows must show.
+3. The first call from `shop-site` must be refused with "is asking the person", and the question must open with the folder's path and the focus on "Not now". "Allow this folder" closes it and the folder is listed as allowed.
+4. A session of six calls: `list_connections` names `Demo PostgreSQL` with "structure and rows" and neither a host nor the unshared `Demo MySQL`; `list_tables` in `shop` lists `orders`; `run_select` gives `SO-10001` and `SO-10002`; a `DELETE` is refused; `run_select` on `Demo MySQL` is refused (not shared); `propose_sql` is refused by the bridge.
+5. The panel lists the calls; the read opened shows exactly the text the client got. The activity log has a `read` and a `read_failed` for `Demo PostgreSQL` with the provider `link`.
+6. The switch turns the link off; a call must again answer "PuriCat is not open…". `Demo PostgreSQL` is set back to "Not shared".
+
+Not covered here: the real Claude Code (by hand, see the results), "Not now" and a declined folder, removing an allowed folder, "Clear", the link starting at launch when it was left on, two copies of PuriCat, the panel in Thai and dark.
 
 SQL Server (stages `sqlserver-dialog`, `sqlserver-browse`, `sqlserver-cell`, before the duplicate-and-delete stage; only with `MSSQL_SA_PASSWORD` set, see the runner's changes above). The app connects as the runner's login, which may only read `puricat_e2e`.
 
@@ -824,6 +855,22 @@ For the SQL console it covers MySQL only, with the text set programmatically. No
 - The end-to-end test starts no real AI CLI and sends nothing to an AI provider: `e2e/fixtures/bin` is put first on `PATH` for the app it launches, and the stand-ins only print canned lines and write what they were given into the runner's temporary work directory. In the database-tool stages the stand-in also starts the app's own executable as a relay and calls PuriCat's tools on `puricat_e2e`; what the tools return goes to the stand-in and into that work directory, nowhere else. `PURICAT_STAND_IN_DIR` is read by the stand-in scripts, not by PuriCat.
 - The unit tests of the agent chat use a shell script written to a fresh directory under the system temporary directory as the CLI, and remove it. Only the ignored `real_claude_cli_answers` starts the real Claude Code CLI: it sends one prompt ("Reply with exactly the word: pong") with the `haiku` alias on the account that CLI is signed in to, in a temporary working directory it removes. It sends no schema and touches no database.
 - Never point `PURICAT_TEST_*` at a server that holds real data. The tests need broad privileges and the guarantees above are only as good as the code.
+
+## Results — 2026-12-11 (Claude Code link, slice 1)
+
+macOS on Apple Silicon; local MySQL 9.3.0 and PostgreSQL 16.13; Claude Code 2.1.332 on the developer's own account. Design: [ADR 0033](docs/adr/0033-tools-for-your-own-claude-code.md).
+
+| Check | Result |
+|---|---|
+| Unit tests of `link` (11) | Pass: every row of "Live database tests: `live_link`" above that names the unit tests |
+| `live_link` (2 tests) with MySQL and PostgreSQL | Pass, no skip message: every row of its table. The query of a caller that hung up was seen on the server and was gone well within the 10 seconds allowed (both tests together took 0.25 s) |
+| `pnpm check` | Pass (Vitest 140, every Rust test of the workspace, `cargo fmt`, `clippy -D warnings`, `tsc`) |
+| The real Claude Code with the app closed | By hand, in a scratch folder, the server given only with `--mcp-config` and `--strict-mcp-config`: the server "connected", its six tools listed, `list_connections` answered "PuriCat is not open, or its Claude Code link is off…", and the model passed that on to the person. Cost $0.0085 |
+| The real Claude Code against a stand-in for the app | By hand, a small Python program on the socket recording what arrived: `client` "claude-code 2.1.332", `folder` the scratch folder Claude Code ran in. The model sent two calls in one message; they reached the socket 1.5 s apart, the time the stand-in took for the first: the bridge answers one call at a time |
+| `real_claude_code_reads_through_the_link` (opt-in) | Pass: Claude Code 2.1.332 (`haiku`), in a scratch project folder, through this build's `puricat --mcp`, the real socket and a real PostgreSQL session, asked which fruit has the most pieces without being told anything about the database: "rambutan, with 31 pieces". Its calls: `list_connections`, `list_databases`, `list_tables` six times, `describe_table`, `run_select`, all from `claude-code 2.1.332` in the project folder. The six `list_tables` were the model looking through the other databases on the local server (their table names, not rows) before it found the scratch one: sharing a connection shares every database its account can see. Cost $0.0025 |
+| End-to-end stages `link-panel`, `link-consent`, `link-calls` | **Not run yet**: the run waits for the Mac to be unlocked and left alone |
+
+Not verified: the real Claude Code through the window (the end-to-end stages use the build's own `--mcp` mode as the client, which is the same program Claude Code starts); `claude mcp add` itself (running it writes to the owner's Claude Code configuration, which this test does not touch); Codex; "Not now", removing a folder, "Clear"; the link coming back on at launch; two copies of PuriCat at once; the panel in Thai and in the dark theme; SQLite through the socket.
 
 ## Results — 2026-12-10 (SQL Server)
 

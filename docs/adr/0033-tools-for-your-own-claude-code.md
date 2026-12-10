@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed (2026-12-11). Nothing here is implemented. Asked for by the owner: a Claude Code session in an editor, working on a web site, should be able to look things up in the databases PuriCat connects to, and to show things in PuriCat's window, without the databases' credentials leaving the app. The AI panel of [ADR 0016](0016-agent-chat-without-tools.md) and [ADR 0017](0017-ai-database-tools.md) is not changed. Planned in three slices (decision 9); the first is reading.
+Accepted (2026-12-11). Slice 1 (reading) is built; slices 2 and 3 are not. Where slice 1 differs from what was proposed, the decision below says so ("As built"). Asked for by the owner: a Claude Code session in an editor, working on a web site, should be able to look things up in the databases PuriCat connects to, and to show things in PuriCat's window, without the databases' credentials leaving the app. The AI panel of [ADR 0016](0016-agent-chat-without-tools.md) and [ADR 0017](0017-ai-database-tools.md) is not changed. Planned in three slices (decision 9); the first is reading.
 
 ## Context
 
@@ -47,7 +47,7 @@ Constraints kept from ADR 0017: credentials and hosts stay inside PuriCat; readi
 - The list of tools does not change with what is shared. A tool that is not allowed for the connection it names is refused at call time, with the reason. A list that followed the sharing would need `notifications/tools/list_changed` and clients that honour it.
 - Like the relay, it holds no credentials and has no database code.
 
-How Claude Code 2.1.332 behaves when a stdio server exits at start, compared with one that answers with errors, will be checked when this is built; the design does not depend on it.
+As built, checked with Claude Code 2.1.332 in a scratch folder: with the app closed the server connects, its six tools are listed, and a call returns the error text, which the model passes on to the person. The bridge answers one request at a time: two calls the model sent together reached the app one after the other.
 
 ### 4. Registration is a command the person runs
 
@@ -57,7 +57,7 @@ PuriCat never edits a CLI's configuration (ADR 0017). The link panel shows a com
 claude mcp add puricat -- "/Applications/PuriCat.app/Contents/MacOS/puricat" --mcp
 ```
 
-Claude Code's default scope ("local") makes the server available in that folder only. `--scope user` works too, but the panel recommends a project: with user scope every session of the user would have the server, unattended ones included. Claude Code asks before each MCP tool call unless the person allows `mcp__puricat` in their own settings; PuriCat does not change that. Codex can be given the same command in its configuration; that is not verified.
+The socket is named after `--mcp` only when it is not where `--mcp` looks by itself, that is in a development build with its own data folder. Claude Code's default scope ("local") makes the server available in that folder only. `--scope user` works too, but the panel recommends a project: with user scope every session of the user would have the server, unattended ones included. Claude Code asks before each MCP tool call unless the person allows `mcp__puricat` in their own settings; PuriCat does not change that. Codex can be given the same command in its configuration; that is not verified.
 
 ### 5. The tools, by slice
 
@@ -73,12 +73,15 @@ Every tool names the connection by its name in PuriCat, and the database (and th
 | 3. Propose | `propose_sql`: ADR 0017's proposal, shown in PuriCat for review; returns an id | Structure |
 | 3. Propose | `proposal_status`: pending, rejected, ran (with the outcome) or failed | Structure |
 
+As built in slice 1: `list_connections` also gives the database the profile opens by default, if it names one, so an agent can go straight to its tables. `run_select` takes no schema: names are qualified in the SQL. SQL Server connections cannot be shared yet: ADR 0032 builds browsing only, and the reading tool has no SQL Server path.
+
 The "show" tools do not bring PuriCat's window forward by themselves; the answer says where the tab opened. Approving a proposal is ADR 0017's dialog and impact guard, unchanged. A proposal waits in PuriCat until the person decides or the app closes; it never runs because time passed.
 
 ### 6. Who is asking: shown and remembered, not a security boundary
 
 - With each call the bridge sends the client's `clientInfo` from `initialize` (for example `claude-code 2.1.332`) and its working directory, which for Claude Code is the project's folder.
 - The first call from a folder PuriCat has not seen asks the person, in PuriCat's window, whether to allow that folder. Until then the call is refused with a message saying that it is waiting for the person to allow the folder in PuriCat. Allowed folders are listed in the link panel and can be removed.
+- As built: "Not now" refuses the folder's calls, without asking again, until the person allows it in the panel or the app restarts. At most three folders wait for an answer at once. The folder and the client's name are cut to 500 and 100 characters before they are kept or shown. The question starts with the focus on "Not now", and Esc answers "Not now".
 - This is a label and a convenience, **not a boundary**: any process of the same user can connect to the socket and claim any folder and any client name. What holds is what the person shared (decision 1), and in slice 3 the approval in PuriCat's window.
 
 ### 7. Where it shows in PuriCat
@@ -88,6 +91,8 @@ A link panel in the AI panel, beside the chat: the switch, the connections and t
 ### 8. The activity log
 
 Every call goes into the existing activity log (ADR 0017): reads with the SQL and the row count, refusals, and in slice 3 proposals and their outcomes. The client's name and the folder take the place of the provider and the model. SQL is stored with password literals masked, as now.
+
+As built, this is narrower: as in the AI panel, only `run_select` goes into the activity log, as `read`, or as `read_failed` when it was refused or failed; the provider is `link` and the model is "client · folder". Catalogue calls and refusals of other tools are not logged there. They are in the panel's list of calls, which keeps the last 100 calls of this run of the app in memory, each with exactly what the client was given, and is gone when the app closes.
 
 ### 9. Slices and how each is tested
 
@@ -115,13 +120,15 @@ Every call goes into the existing activity log (ADR 0017): reads with the SQL an
 - A new local surface exists while the app runs with the link on: any process of the same user can call the tools on what is shared. Turning the link off removes it.
 - Rows read through `run_select` reach a session that can do whatever its user can, and a prompt injection in data can now steer an agent that has a shell. That is why rows are shared per connection, never from Production, and why the panel says so where rows are allowed.
 - The AI panel's own chat and its tools (ADR 0017) are unchanged.
-- New pieces: the `--mcp` mode, a setting for the link and one per connection, a store table for allowed folders, IPC commands for the panel. No new dependency is expected.
+- New pieces: the `--mcp` mode, a setting for the link and one per connection, IPC commands for the panel. As built, the allowed folders are a setting too (a JSON list, at most 50), not a store table, and the general settings command refuses keys that start with `link.`, so only the link's own commands, which check what they store, change them. No new dependency; tokio's `io-std` feature is turned on for the bridge's stdin and stdout.
+- As built, the app answers at most four calls at once; a request must arrive within 10 seconds of connecting and is at most 1 MiB; the bridge waits 90 seconds for an answer. A caller that goes away ends its call, and a running query is cancelled on the server; turning the link off does the same to every call.
 
 Limitations:
 
 - **Unix only**, as ADR 0017; macOS is the platform it will be tested on.
 - **Same-user processes are trusted** (decision 6), now for as long as the link is on, not for one turn.
 - **Codex is not verified.**
+- **"Credentials and hosts stay inside PuriCat" means what PuriCat stores.** At "Structure and rows", `run_select` reads whatever the connection's account may read, which can include the server's own identity (its host name, the current user, version details) and, where the account is allowed, the server's account tables with their password hashes.
 - **This widens the AI work before ADR 0017's verification gaps are closed**, which ROADMAP.md recommends against; it is done at the owner's request. The reading tool is ADR 0017's, so its gaps are this record's too.
 
 ## Licensing
