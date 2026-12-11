@@ -679,8 +679,8 @@ async fn dispatch<W: Window>(
         }
         script::single_read(connection.engine, sql).map_err(|why| {
             Error::Invalid(format!(
-                "{why}. show_query shows reading statements only (SELECT, WITH, EXPLAIN); \
-                 PuriCat takes no changes from here."
+                "{why}. show_query shows reading statements only; PuriCat takes no changes \
+                 from here."
             ))
         })?;
     }
