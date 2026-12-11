@@ -729,6 +729,190 @@ async fn stop_and_the_row_limit_leave_the_connection_usable() {
     s.drop().await;
 }
 
+/// Stopping, or cutting a result off at the limit, sends the server an attention. With
+/// `XACT_ABORT` on, an attention rolls back the open transaction: the limit then reads the
+/// rest instead, and a Stop that took the transaction with it says so.
+#[tokio::test]
+async fn cancelling_minds_the_open_transaction() {
+    let Some(s) = scratch().await else { return };
+    let mut c = s.console().await;
+    let big = "SELECT a.n FROM dbo.events a CROSS JOIN dbo.events b";
+
+    // Stop during a guarded batch: the guard's transaction is rolled back, nothing is left
+    // open, and the connection is usable.
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        flag.store(true, Ordering::Relaxed);
+    });
+    let outcome = c
+        .run(
+            "INSERT INTO dbo.events VALUES (5001, 'w')\nWAITFOR DELAY '00:00:20'",
+            &options(10, Some(100)),
+            &stop,
+        )
+        .await
+        .unwrap();
+    let stopped = &outcome.statements[0];
+    assert_eq!(stopped.kind, Kind::Dml);
+    assert_eq!(stopped.status, Status::Cancelled);
+    assert!(!outcome.in_transaction);
+    assert!(!outcome.connection_lost);
+    assert_eq!(
+        s.number("SELECT COUNT(*) FROM dbo.events WHERE n = 5001")
+            .await,
+        0
+    );
+    let outcome = run(&mut c, "SELECT @@TRANCOUNT").await;
+    assert_eq!(cells(&outcome, 0, 0), vec![vec![Some("0".to_string())]]);
+
+    // XACT_ABORT on, a transaction open: a long result is not cut off on the server.
+    run(&mut c, "SET XACT_ABORT ON").await;
+    run(&mut c, "BEGIN TRANSACTION").await;
+    run(&mut c, "INSERT INTO dbo.events VALUES (5002, 'kept')").await;
+    let outcome = run_with(&mut c, big, options(10, Some(100))).await;
+    ok(&outcome);
+    assert!(outcome.statements[0].results[0].capped);
+    assert!(outcome.in_transaction);
+    let outcome = run(
+        &mut c,
+        "SELECT @@TRANCOUNT, COUNT(*) FROM dbo.events WHERE n = 5002",
+    )
+    .await;
+    assert_eq!(
+        cells(&outcome, 0, 0),
+        vec![vec![Some("1".to_string()), Some("1".to_string())]]
+    );
+
+    // Stop then takes the transaction with it, and the outcome says so.
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        flag.store(true, Ordering::Relaxed);
+    });
+    let outcome = c
+        .run("WAITFOR DELAY '00:00:20'", &options(10, Some(100)), &stop)
+        .await
+        .unwrap();
+    let stopped = &outcome.statements[0];
+    assert_eq!(stopped.status, Status::Cancelled);
+    assert!(!outcome.in_transaction);
+    assert!(
+        stopped.message.as_deref().unwrap().contains("rolled back"),
+        "{:?}",
+        stopped.message
+    );
+    assert_eq!(
+        s.number("SELECT COUNT(*) FROM dbo.events WHERE n = 5002")
+            .await,
+        0
+    );
+    run(&mut c, "SET XACT_ABORT OFF").await;
+
+    drop(c);
+    s.drop().await;
+}
+
+/// Types the grid has the server render as text come to a query tab as they are stored, and
+/// must all come through the driver.
+#[tokio::test]
+async fn every_type_comes_through_the_driver() {
+    let Some(s) = scratch().await else { return };
+    let mut c = s.console().await;
+    let outcome = run(
+        &mut c,
+        "CREATE TABLE dbo.kinds (
+           id int PRIMARY KEY,
+           variant sql_variant NULL,
+           place geography NULL,
+           node hierarchyid NULL,
+           rv rowversion,
+           old_text text NULL,
+           old_ntext ntext NULL,
+           old_image image NULL,
+           long_n nvarchar(max) NULL,
+           long_b varbinary(max) NULL,
+           thai varchar(20) COLLATE Thai_CI_AS NULL,
+           fixed char(4) NULL
+         )",
+    )
+    .await;
+    ok(&outcome);
+    let outcome = run(
+        &mut c,
+        "INSERT INTO dbo.kinds (id, variant, place, node, old_text, old_ntext, old_image, long_n,
+           long_b, thai, fixed)
+         VALUES (1, SERVERPROPERTY('ProductVersion'), geography::Point(13.75, 100.5, 4326),
+           hierarchyid::Parse('/1/2/'), 'old', N'เก่า', 0x0102,
+           REPLICATE(CONVERT(nvarchar(max), N'ก'), 5000), CONVERT(varbinary(max), REPLICATE(CONVERT(varchar(max), 'z'), 9000)),
+           N'สวัสดี', 'ab'),
+           (2, CAST(12.5 AS decimal(5,2)), NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+    )
+    .await;
+    ok(&outcome);
+    let outcome = run(&mut c, "SELECT * FROM dbo.kinds ORDER BY id").await;
+    ok(&outcome);
+    let rows = cells(&outcome, 0, 0);
+    let result = &outcome.statements[0].results[0];
+    let whole = c.result(result.id).unwrap().rows[0].clone();
+    let first = &rows[0];
+    let version = first[1].clone().unwrap();
+    assert!(
+        version.chars().next().unwrap().is_ascii_digit(),
+        "{version}"
+    );
+    let theirs = run(
+        &mut c,
+        "SELECT CONVERT(varchar(max), CAST(place AS varbinary(max)), 1),
+           CONVERT(varchar(max), CAST(node AS varbinary(max)), 1), CONVERT(varchar(max), CAST(rv AS varbinary(8)), 1)
+         FROM dbo.kinds WHERE id = 1",
+    )
+    .await;
+    let theirs = &cells(&theirs, 0, 0)[0];
+    assert_eq!(first[2], theirs[0]);
+    assert_eq!(first[3], theirs[1]);
+    assert_eq!(first[4], theirs[2]);
+    assert_eq!(first[5].as_deref(), Some("old"));
+    assert_eq!(first[6].as_deref(), Some("เก่า"));
+    assert_eq!(first[7].as_deref(), Some("0x0102"));
+    // Long values are cut in the preview and whole in what the tab keeps for export.
+    assert!(result.truncated.contains(&[0, 8]) && result.truncated.contains(&[0, 9]));
+    assert_eq!(whole[8].as_ref().unwrap().chars().count(), 5000);
+    let bytes = whole[9].as_ref().unwrap();
+    assert!(bytes.starts_with("0x7A7A"), "{}", &bytes[..10]);
+    assert_eq!(bytes.len(), 2 + 9000 * 2);
+    assert_eq!(first[10].as_deref(), Some("สวัสดี"));
+    assert_eq!(first[11].as_deref(), Some("ab  "));
+    assert_eq!(rows[1][1].as_deref(), Some("12.50"));
+    let types: Vec<_> = outcome.statements[0].results[0]
+        .columns
+        .iter()
+        .map(|c| c.type_name.as_str())
+        .collect();
+    assert_eq!(
+        types,
+        [
+            "int",
+            "sql_variant",
+            "udt",
+            "udt",
+            "binary",
+            "text",
+            "ntext",
+            "image",
+            "nvarchar",
+            "varbinary",
+            "varchar",
+            "char"
+        ]
+    );
+
+    drop(c);
+    s.drop().await;
+}
+
 #[tokio::test]
 async fn what_reads_for_claude_stays_refused() {
     let Some(s) = scratch().await else { return };

@@ -109,6 +109,8 @@ impl Console {
         let total = statements.len();
         let mut outcomes = Vec::with_capacity(total);
         let mut resume = None;
+        // Transactions open before the last batch that was sent.
+        let mut open_before = 0;
 
         for statement in statements {
             if stop.load(Ordering::Relaxed) {
@@ -126,19 +128,18 @@ impl Console {
                 elapsed_ms: 0,
             };
 
-            // The guard needs a transaction of its own to undo, and must never touch one that
-            // belongs to the user: the server says whether there is one.
-            let mut guarded = false;
-            if statement.kind == Kind::Dml {
-                match session(self.tsql_conn()).await {
-                    Ok(now) => guarded = now.open == 0 && !now.implicit,
-                    Err(e) => {
-                        self.fail(&mut outcome, e);
-                        outcomes.push(outcome);
-                        break;
-                    }
+            // The server says whether a transaction is open: the guard must never touch one
+            // that belongs to the user, and cutting a result off must not end one.
+            let before = match session(self.tsql_conn()).await {
+                Ok(now) => now,
+                Err(e) => {
+                    self.fail(&mut outcome, e);
+                    outcomes.push(outcome);
+                    break;
                 }
-            }
+            };
+            open_before = before.open;
+            let guarded = statement.kind == Kind::Dml && before.open == 0 && !before.implicit;
             if guarded {
                 if let Err(e) = control(self.tsql_conn(), "BEGIN TRANSACTION").await {
                     self.fail(&mut outcome, e);
@@ -147,10 +148,12 @@ impl Console {
                 }
             }
 
-            // Only a batch of one query is cut off at the row limit: cancelling stops the
-            // whole batch, and the queries after the first would not run.
-            let cancel_at_cap =
-                statement.kind == Kind::Read && script::tsql::queries(&statement.text) <= 1;
+            // Cutting a result off at the row limit cancels the whole batch: only a batch of
+            // one query is cut, or the queries after it would not run, and only outside a
+            // transaction, which a cancel rolls back when XACT_ABORT is on.
+            let cancel_at_cap = statement.kind == Kind::Read
+                && before.open == 0
+                && script::tsql::queries(&statement.text) <= 1;
             let first_line = sql[..statement.start].matches('\n').count() + 1;
             let batch = run_batch(
                 self.tsql_conn(),
@@ -223,6 +226,17 @@ impl Console {
             match session(self.tsql_conn()).await {
                 Ok(now) => {
                     in_transaction = now.open > 0;
+                    let stopped = outcomes
+                        .last()
+                        .is_some_and(|last| last.status == Status::Cancelled);
+                    if stopped && open_before > 0 && now.open == 0 {
+                        if let Some(last) = outcomes.last_mut() {
+                            add_note(
+                                last,
+                                "Stopping it rolled back the open transaction (XACT_ABORT is on).",
+                            );
+                        }
+                    }
                     if now.state == -1 {
                         if let Some(last) = outcomes.last_mut() {
                             add_note(
@@ -503,9 +517,16 @@ fn cell(data: &tiberius::ColumnData<'_>) -> Option<String> {
 /// its first, `first_line` of the script. A message from inside a procedure or trigger names
 /// it, with the line in its own text.
 fn located(message: &tiberius::ServerMessage, first_line: usize) -> String {
-    let text = message.message();
-    let line = message.line() as usize;
-    match (message.procedure(), line) {
+    at_line(
+        message.message(),
+        message.procedure(),
+        message.line() as usize,
+        first_line,
+    )
+}
+
+fn at_line(text: &str, procedure: &str, line: usize, first_line: usize) -> String {
+    match (procedure, line) {
         (_, 0) => text.to_string(),
         ("", line) => format!("Line {}: {text}", first_line + line - 1),
         (procedure, line) => format!("{procedure}, line {line}: {text}"),
@@ -515,6 +536,15 @@ fn located(message: &tiberius::ServerMessage, first_line: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_message_names_the_line_of_the_script() {
+        // Line 2 of a batch that starts on line 4 of the script.
+        assert_eq!(at_line("Oops.", "", 2, 4), "Line 5: Oops.");
+        assert_eq!(at_line("Oops.", "", 1, 1), "Line 1: Oops.");
+        assert_eq!(at_line("Oops.", "p_move", 7, 4), "p_move, line 7: Oops.");
+        assert_eq!(at_line("Oops.", "", 0, 4), "Oops.");
+    }
 
     #[test]
     fn binaries_read_as_hex_with_their_prefix() {

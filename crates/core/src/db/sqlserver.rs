@@ -1025,6 +1025,98 @@ mod tests {
         );
     }
 
+    /// Each case was compared with the server's own `CONVERT` in `live_sqlserver_console.rs`.
+    #[test]
+    fn dates_times_and_decimals_read_as_the_server_writes_them() {
+        use tiberius::time::{Date, DateTime, DateTime2, DateTimeOffset, SmallDateTime, Time};
+        let since = |y, m, d, from: i32| {
+            (chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap()
+                - chrono::NaiveDate::from_ymd_opt(from, 1, 1).unwrap())
+            .num_days()
+        };
+        let text = |data: ColumnData<'static>| text_of(&data).unwrap();
+        let day = since(2026, 12, 10, 1900) as i32;
+        let evening = 76_500; // 21:15:00, in seconds
+
+        // datetime: 1/300 s, written in milliseconds as the server rounds them.
+        for (fragments, shown) in [(1, "003"), (2, "007"), (299, "997"), (37, "123")] {
+            assert_eq!(
+                text(ColumnData::DateTime(Some(DateTime::new(
+                    day,
+                    evening * 300 + fragments
+                )))),
+                format!("2026-12-10 21:15:00.{shown}")
+            );
+        }
+        assert_eq!(
+            text(ColumnData::DateTime(Some(DateTime::new(-1, 337)))),
+            "1899-12-31 00:00:01.123"
+        );
+        // smalldatetime: minutes.
+        assert_eq!(
+            text(ColumnData::SmallDateTime(Some(SmallDateTime::new(
+                day as u16,
+                21 * 60 + 15
+            )))),
+            "2026-12-10 21:15:00"
+        );
+        assert_eq!(text(ColumnData::Date(Some(Date::new(0)))), "0001-01-01");
+        // time(n) and datetime2(n): n fractional digits, none at 0.
+        assert_eq!(
+            text(ColumnData::Time(Some(Time::new(765_001_234_567, 7)))),
+            "21:15:00.1234567"
+        );
+        assert_eq!(
+            text(ColumnData::Time(Some(Time::new(76_509, 0)))),
+            "21:15:09"
+        );
+        assert_eq!(
+            text(ColumnData::Time(Some(Time::new(76_509_500, 3)))),
+            "21:15:09.500"
+        );
+        let on = |y, m, d| Date::new(since(y, m, d, 1) as u32);
+        assert_eq!(
+            text(ColumnData::DateTime2(Some(DateTime2::new(
+                on(9999, 12, 31),
+                Time::new(863_999_999_999, 7)
+            )))),
+            "9999-12-31 23:59:59.9999999"
+        );
+        // datetimeoffset: stored in UTC, written in the time of its offset.
+        let offset = |y, m, d, increments, scale, minutes| {
+            text(ColumnData::DateTimeOffset(Some(DateTimeOffset::new(
+                DateTime2::new(on(y, m, d), Time::new(increments, scale)),
+                minutes,
+            ))))
+        };
+        assert_eq!(
+            offset(2026, 12, 31, 594_001_234_567, 7, 420),
+            "2026-12-31 23:30:00.1234567 +07:00"
+        );
+        assert_eq!(
+            offset(2025, 12, 31, 72_000, 0, 420),
+            "2026-01-01 03:00:00 +07:00"
+        );
+        assert_eq!(
+            offset(2026, 6, 1, 63_000, 0, -330),
+            "2026-06-01 12:00:00 -05:30"
+        );
+
+        // Decimals and money with every stored digit.
+        for (value, scale, shown) in [
+            (12_345, 2, "123.45"),
+            (-5, 1, "-0.5"),
+            (0, 2, "0.00"),
+            (123, 0, "123"),
+            (1, 5, "0.00001"),
+            (-1, 4, "-0.0001"),
+            (9_223_372_036_854_775_807, 4, "922337203685477.5807"),
+            (-9_223_372_036_854_775_808, 4, "-922337203685477.5808"),
+        ] {
+            assert_eq!(decimal_text(value, scale), shown);
+        }
+    }
+
     #[test]
     fn a_row_is_found_by_its_key_in_the_keys_own_type() {
         let mut amount = column("amount", "decimal", ValueKind::Number);
