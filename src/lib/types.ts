@@ -934,6 +934,26 @@ export interface LinkStatus {
   callCount: number;
 }
 
+/**
+ * A tab the Claude Code link asks the window to open (`open_table`, `show_query`). The window
+ * answers with `ipc.linkShown`.
+ */
+export interface LinkShowRequest {
+  id: number;
+  kind: "table" | "query";
+  connectionId: string;
+  client: string;
+  folder: string;
+  table: TableRef | null;
+  objectKind: ObjectKind | null;
+  /** The new query tab's id, under which the backend keeps its result for export. */
+  tabId: string | null;
+  database: string | null;
+  sql: string | null;
+  /** The read-only run; `null` when the query was not run. */
+  outcome: RunOutcome | null;
+}
+
 /** One call of this run, with exactly what the client was given. */
 export interface LinkCall {
   id: number;

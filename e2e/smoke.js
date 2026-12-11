@@ -2557,6 +2557,56 @@
     if (!linkLog.includes("read Demo PostgreSQL") || !linkLog.includes("read_failed Demo PostgreSQL")) throw new Error(`the activity log has: ${linkLog}`);
     await stage("link-calls", { linkAnswers: linkAnswers.map((a) => `${a.error ? "refused" : "ok"}: ${a.text.slice(0, 70)}`), callsShown, linkLog });
 
+    // Showing (slice 2): a table, and a query with its rows, open in PuriCat's window. The
+    // client is told that they opened and how many rows came back, never a value.
+    await click(linkDialog().querySelector('button[aria-label="Close"]'), "close the link panel");
+    await waitFor(() => !linkDialog() || linkDialog().dataset.state === "closed", "the link panel closed");
+    const workspaceTabs = () => [...(document.querySelector('[role="tablist"]')?.querySelectorAll('[role="tab"]') ?? [])];
+    const ordersWhere = "orders — Demo PostgreSQL › puricat_e2e › shop";
+    const ordersWasOpen = workspaceTabs().some((t) => t.title === ordersWhere);
+    const linkTabsBefore = workspaceTabs().length;
+    const showSql = "SELECT order_no, status FROM shop.orders ORDER BY id";
+    const shown = await linkClient([
+      ["open_table", { ...pgTarget, schema: "shop", table: "orders" }],
+      ["show_query", { ...pgTarget, sql: "DELETE FROM shop.orders" }],
+      ["show_query", { connection: "Demo PostgreSQL", database: "postgres", sql: "SELECT 1" }],
+      ["show_query", { ...pgTarget, sql: showSql }],
+    ]);
+    if (shown[0].error || !shown[0].text.startsWith('Opened the table "orders" of schema shop of database puricat_e2e on "Demo PostgreSQL"')) throw new Error(`open_table: ${JSON.stringify(shown[0])}`);
+    if (!shown[1].error || !shown[1].text.includes("show_query shows reading statements only")) throw new Error(`show_query of a DELETE: ${JSON.stringify(shown[1])}`);
+    if (!shown[2].error || !shown[2].text.includes('Database "postgres" of "Demo PostgreSQL" is not shared')) throw new Error(`show_query elsewhere: ${JSON.stringify(shown[2])}`);
+    const shownCount = /ran it there, read-only: (\d+) rows?\./.exec(shown[3].text)?.[1];
+    if (shown[3].error || !shownCount || shown[3].text.includes("SO-1000")) throw new Error(`show_query: ${JSON.stringify(shown[3])}`);
+    // The refused calls opened nothing: the table (unless it was open already) and one query.
+    await waitFor(() => workspaceTabs().length === linkTabsBefore + (ordersWasOpen ? 1 : 2), "the tabs Claude Code opened");
+    if (!workspaceTabs().some((t) => t.title === ordersWhere)) throw new Error(`no tab for the table: ${workspaceTabs().map((t) => t.title)}`);
+    await waitFor(() => sqlTab()?.__editor?.getValue() === showSql, "the query in front", 30000);
+    await waitFor(() => gridCells().includes("SO-10001"), "its rows in the tab", 20000);
+    const shownNote = document.querySelector(`${panelSel} [data-sql-link-note]`);
+    if (shownNote?.dataset.sqlLinkNote !== "ran" || !shownNote.textContent.includes("“shop-site”")) throw new Error(`the note reads: ${shownNote?.outerHTML.slice(0, 300)}`);
+    const shownRows = all(`${panelSel} [role="grid"] [role="row"]`).length - 1;
+    // What the tab shows exports, though it was read on a connection of its own.
+    const shownTabId = JSON.parse((await invoke("get_settings")).workspace).activeId;
+    const shownExported = await invoke("export_result", { tab: shownTabId, result: 0, format: "csv", path: "__WORK__/link-show.csv" });
+    if (String(shownExported) !== shownCount) throw new Error(`exported ${shownExported} rows of ${shownCount}`);
+    const shownLog = (await invoke("agent_audit", { limit: 5 })).filter((e) => e.provider === "link").map((e) => `${e.event}: ${e.detail}`.slice(0, 90));
+    if (!shownLog.some((l) => l.startsWith("read: Opened the query")) || !shownLog.some((l) => l.startsWith("read_failed: "))) throw new Error(`the activity log has: ${shownLog}`);
+    await stage("link-show", { shown: shown.map((a) => `${a.error ? "refused" : "ok"}: ${a.text.slice(0, 110)}`), tabs: workspaceTabs().map((t) => t.title), shownRows, shownCount, shownExported, note: shownNote.textContent.trim(), shownLog });
+
+    // Shared for its structure only: the query opens, unrun, and says so.
+    const pgLinkId = (await invoke("list_connections")).find((c) => c.name === "Demo PostgreSQL").id;
+    await invoke("link_set_share", { connectionId: pgLinkId, level: "structure" });
+    const unrunSql = "SELECT count(*) FROM shop.orders";
+    const unrun = (await linkClient([["show_query", { ...pgTarget, sql: unrunSql }]]))[0];
+    if (unrun.error || !unrun.text.includes('did not run it: "Demo PostgreSQL" is shared for its structure only')) throw new Error(`show_query on structure: ${JSON.stringify(unrun)}`);
+    await waitFor(() => sqlTab()?.__editor?.getValue() === unrunSql, "the unrun query in front", 30000);
+    const unrunNote = await waitFor(() => document.querySelector(`${panelSel} [data-sql-link-note]`), "its note");
+    if (unrunNote.dataset.sqlLinkNote !== "not-run") throw new Error(`the note says ${unrunNote.dataset.sqlLinkNote}`);
+    if (document.querySelector(`${panelSel} [role="grid"]`)) throw new Error("an unrun query shows rows");
+    await stage("link-show-unrun", { unrun: unrun.text.slice(0, 160), note: unrunNote.textContent.trim() });
+    await click(await waitFor(() => document.querySelector("[data-link-open] button"), "the link button"), "open the link panel again");
+    await waitFor(() => linkDialog()?.querySelector("[data-link-command]"), "the link panel");
+
     // Off again: the socket is gone, and what was shared is put back.
     await click(linkSwitch(), "turn the link off");
     await waitFor(() => linkState().includes("Off"), "the link off");

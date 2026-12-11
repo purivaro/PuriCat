@@ -32,6 +32,7 @@ import { UpdateDialog } from "./features/updates/UpdateDialog";
 import i18n from "./i18n";
 import { browseOnly } from "./lib/connection";
 import { errorMessage, ipc } from "./lib/ipc";
+import type { LinkShowRequest } from "./lib/types";
 import { newQueryTarget } from "./lib/newQuery";
 import { useConnections } from "./stores/connections";
 import { useLink } from "./stores/link";
@@ -231,7 +232,24 @@ export default function App() {
     if (!inTauri) return;
     void useLink.getState().refresh();
     const changed = listen("link-changed", () => void useLink.getState().refresh());
-    return () => void changed.then((off) => off());
+    // open_table and show_query: the tab opens here, and the backend hears whether it did.
+    const shown = listen<LinkShowRequest>("link-show", ({ payload }) => {
+      let title: string | null = null;
+      let error: string | null = null;
+      try {
+        if (!useConnections.getState().connections.some((c) => c.id === payload.connectionId)) {
+          throw new Error("PuriCat does not have that connection any more");
+        }
+        title = useWorkspace.getState().showFromLink(payload);
+      } catch (e) {
+        error = e instanceof Error ? e.message : String(e);
+      }
+      void ipc.linkShown(payload.id, title, error);
+    });
+    return () => {
+      void changed.then((off) => off());
+      void shown.then((off) => off());
+    };
   }, []);
 
   // Global shortcuts.

@@ -79,6 +79,52 @@ fn cut(text: &str, max: usize) -> String {
     }
 }
 
+/// Run one reading statement for a caller that must not change anything: on a connection
+/// of its own, closed afterwards, through [`Console::read_only`](crate::db::console::Console::read_only)
+/// (the text must read as one reading statement; the server prepares it; a read-only
+/// transaction that is rolled back). Cancelled on the server when `stop` is set, after
+/// [`QUERY_TIMEOUT`], or when the caller goes away.
+pub async fn read_rows(
+    session: &Session,
+    database: &str,
+    sql: &str,
+    max_rows: u32,
+    stop: &AtomicBool,
+) -> Result<(ResultSet, bool)> {
+    // A connection of its own, closed afterwards: nothing it sets can outlive the call.
+    let mut console = session.open_reader(Some(database)).await?;
+    let canceller = console.canceller();
+    // If this call is dropped while the query runs (the turn ended), the query is still
+    // cancelled on the server instead of running on unseen.
+    let mut abandoned = CancelOnDrop(Some(canceller.clone()));
+    let cancel = AtomicBool::new(false);
+    let started = tokio::time::Instant::now();
+    let mut timed_out = false;
+    let query = console.read_only(sql, max_rows, &cancel);
+    tokio::pin!(query);
+    let result = loop {
+        tokio::select! {
+            result = &mut query => break result,
+            _ = tokio::time::sleep(Duration::from_millis(150)) => {
+                let stopped = stop.load(Ordering::Relaxed);
+                if !cancel.load(Ordering::Relaxed) && (stopped || started.elapsed() >= QUERY_TIMEOUT) {
+                    timed_out = !stopped;
+                    cancel.store(true, Ordering::Relaxed);
+                    let _ = canceller.cancel().await;
+                }
+            }
+        }
+    };
+    abandoned.0 = None;
+    match result {
+        Err(Error::Conflict(_)) if timed_out => Err(Error::Unsupported(format!(
+            "The query did not finish within {} seconds and was cancelled",
+            QUERY_TIMEOUT.as_secs()
+        ))),
+        other => other,
+    }
+}
+
 /// Rows as the model reads them: one line per row, cells separated by ` | `.
 pub fn render_rows(set: &ResultSet, capped: bool) -> String {
     let mut out = format!(
@@ -231,39 +277,9 @@ impl DbTools {
                 "{why}. This tool only reads; use propose_sql for anything else."
             ))
         })?;
-        // A connection of its own, closed afterwards: nothing it sets can outlive the call.
-        let mut console = self.session.open_reader(Some(&self.database)).await?;
-        let canceller = console.canceller();
-        // If this call is dropped while the query runs (the turn ended), the query is still
-        // cancelled on the server instead of running on unseen.
-        let mut abandoned = CancelOnDrop(Some(canceller.clone()));
-        let cancel = AtomicBool::new(false);
-        let started = tokio::time::Instant::now();
-        let mut timed_out = false;
-        let query = console.read_only(sql, max_rows, &cancel);
-        tokio::pin!(query);
-        let result = loop {
-            tokio::select! {
-                result = &mut query => break result,
-                _ = tokio::time::sleep(Duration::from_millis(150)) => {
-                    let stopped = self.stop.load(Ordering::Relaxed);
-                    if !cancel.load(Ordering::Relaxed) && (stopped || started.elapsed() >= QUERY_TIMEOUT) {
-                        timed_out = !stopped;
-                        cancel.store(true, Ordering::Relaxed);
-                        let _ = canceller.cancel().await;
-                    }
-                }
-            }
-        };
-        abandoned.0 = None;
-        match result {
-            Ok((set, capped)) => Ok(render_rows(&set, capped)),
-            Err(Error::Conflict(_)) if timed_out => Err(Error::Unsupported(format!(
-                "The query did not finish within {} seconds and was cancelled",
-                QUERY_TIMEOUT.as_secs()
-            ))),
-            Err(e) => Err(e),
-        }
+        let (set, capped) =
+            read_rows(&self.session, &self.database, sql, max_rows, &self.stop).await?;
+        Ok(render_rows(&set, capped))
     }
 
     fn propose_sql(&self, arguments: &Value) -> Result<String> {

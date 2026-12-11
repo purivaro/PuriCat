@@ -142,6 +142,7 @@ pub fn run() {
             link::link_forget_folder,
             link::link_calls,
             link::link_clear_calls,
+            link::link_shown,
             backups::backup_plan,
             backups::pick_backup_folder,
             backups::save_backup_job,
