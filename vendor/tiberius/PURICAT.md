@@ -42,8 +42,9 @@ now arrives exact.
    after it had finished: each time the connection was usable afterwards and an open
    transaction was still open.
 4. **`money` and `smallmoney` decode to an exact `Numeric` of scale 4** (`money::decode` in
-   `src/tds/codec/column_data/money.rs`; the tests there and in `var_len.rs` follow). The
-   published driver divided the stored integer by 10,000 into an `f64`, which cannot hold
-   every `money` value: above about 900 billion the last decimal places came out wrong. A
-   `money` column is therefore no longer read as `f64` through `FromSql`; PuriCat never
-   does.
+   `src/tds/codec/column_data/money.rs`). The published driver divided the stored integer by
+   10,000 into an `f64`, which cannot hold every `money` value: above about 900 billion the
+   last decimal places came out wrong. A `money` column is therefore no longer read as `f64`
+   through `FromSql`; PuriCat never does. The inline tests of `money.rs` and `var_len.rs`
+   were changed to match, but they are not built here (see above); what shows the change
+   works is PuriCat's own live test, which reads both ends of `money` and `smallmoney`.
