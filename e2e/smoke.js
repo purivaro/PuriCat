@@ -2465,6 +2465,11 @@
     };
     const linkSwitch = () => linkDialog().querySelector('[data-link-switch] button[role="switch"]');
     const linkState = () => linkDialog()?.querySelector("[data-link-state]")?.textContent ?? "";
+    // A Production-labelled connection for the panel: the one of the SQL stages is gone by now.
+    const linkProdTest = await create({ name: "Link Production", host: "127.0.0.1", user: "__MYSQL_USER__", environment: "Production" });
+    if (!linkProdTest.startsWith("Connected to MySQL")) throw new Error(`the Production connection did not test: ${linkProdTest}`);
+    await save();
+    await waitFor(() => treeRow("Link Production"), "the Production connection listed");
     await click(await waitFor(() => document.querySelector("[data-link-open] button"), "the link button"), "open the link panel");
     await waitFor(() => linkDialog()?.querySelector("[data-link-command]")?.textContent.includes("--mcp"), "the link panel");
     const linkCommand = linkDialog().querySelector("[data-link-command]").textContent.trim();
@@ -2477,8 +2482,15 @@
     await click(linkSwitch(), "turn the link on");
     await waitFor(() => linkState().includes("On"), "the link on");
     // Rows of a Production connection cannot be shared; Staging can.
-    const prodRows = linkLevel("Demo Production", "Structure and rows");
-    if (prodRows && !prodRows.disabled) throw new Error("rows of a Production connection can be shared");
+    const prodRows = await waitFor(() => linkLevel("Link Production", "Structure and rows"), "the Production connection in the panel");
+    if (!prodRows.disabled) throw new Error("rows of a Production connection can be shared");
+    // The backend refuses it as well, whatever the window shows.
+    const linkProdId = (await invoke("list_connections")).find((c) => c.name === "Link Production").id;
+    const prodRefusal = await invoke("link_set_share", { connectionId: linkProdId, level: "rows" }).then(
+      () => "accepted",
+      (e) => (typeof e === "string" ? e : JSON.stringify(e)),
+    );
+    if (!prodRefusal.includes("Rows of a Production connection are not shared")) throw new Error(`rows on Production: ${prodRefusal}`);
     await click(linkLevel("Demo PostgreSQL", "Structure and rows"), "share Demo PostgreSQL with rows");
     await waitFor(() => linkRow("Demo PostgreSQL")?.dataset.linkLevel === "rows" && linkDialog().querySelector("[data-link-rows-warning]"), "Demo PostgreSQL shared with rows");
     // Sharing a connection reaches none of its databases until one is ticked.
@@ -2490,7 +2502,7 @@
     const tickedDatabases = all('[data-link-databases="Demo PostgreSQL"] [data-link-database][data-checked="true"]').map((d) => d.dataset.linkDatabase);
     if (tickedDatabases.join() !== "puricat_e2e") throw new Error(`ticked: ${tickedDatabases}`);
     const linkLevels = all("[data-link-connection]").map((r) => `${r.dataset.linkConnection}=${r.dataset.linkLevel}`);
-    await stage("link-panel", { linkCommand: linkCommand.replace(/\/\S+\/data\//g, "…/data/"), offAnswer: offAnswer.text, prodRowsDisabled: prodRows?.disabled ?? null, linkLevels, tickedDatabases });
+    await stage("link-panel", { linkCommand: linkCommand.replace(/\/\S+\/data\//g, "…/data/"), offAnswer: offAnswer.text, prodRowsDisabled: prodRows.disabled, prodRefusal, linkLevels, tickedDatabases });
 
     // The first call from a folder asks the person, and is refused until they answer.
     const folderAsked = (await linkClient([["list_connections", {}]]))[0];
@@ -2554,6 +2566,10 @@
     await waitFor(() => linkRow("Demo PostgreSQL")?.dataset.linkLevel === "none" && !pgDatabases(), "Demo PostgreSQL not shared");
     await click(linkDialog().querySelector('button[aria-label="Close"]'), "close the link panel");
     await waitFor(() => !linkDialog() || linkDialog().dataset.state === "closed", "the link panel closed");
+    await rightClick(treeRow("Link Production"));
+    await click(await waitFor(() => menuItem("Delete…"), "delete the Production connection"), "delete");
+    await click(await waitFor(() => exact('[role="alertdialog"] button', "Delete connection"), "the delete confirmation"), "confirm delete");
+    await waitFor(() => !treeRow("Link Production"), "the Production connection gone");
 
     // ---- SQLite: a database file, from the connection form to a saved edit --------------
     await click(document.querySelector('button[aria-label="New connection"]'), "new connection");
