@@ -1018,6 +1018,70 @@ pub async fn compare_structure(
     Ok(puricat_core::db::compare::compare(&left?, &right?))
 }
 
+/// "Connection › database[ › schema]", for the script's header.
+async fn side_label(state: &AppState, id: &str, database: &str, schema: &Option<String>) -> String {
+    let name = state
+        .store
+        .get_connection(id)
+        .await
+        .map(|p| p.name)
+        .unwrap_or_default();
+    match schema {
+        Some(s) => format!("{name} › {database} › {s}"),
+        None => format!("{name} › {database}"),
+    }
+}
+
+/// Structure compare, second part: the script that would make one side (`target`, "a" or "b")
+/// like the other. Both sides are read again; nothing runs. The window opens the script in a
+/// query tab of the target.
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn structure_script(
+    state: State<'_, AppState>,
+    a_id: String,
+    a_database: String,
+    a_schema: Option<String>,
+    b_id: String,
+    b_database: String,
+    b_schema: Option<String>,
+    target: String,
+) -> Result<puricat_core::db::compare_script::Script> {
+    let a = state.session(&a_id).await?;
+    let b = state.session(&b_id).await?;
+    if a.engine() != b.engine() {
+        return Err(Error::Invalid(
+            "Compare two databases of the same kind: MySQL with MySQL, PostgreSQL with PostgreSQL"
+                .into(),
+        ));
+    }
+    let (left, right) = tokio::join!(
+        a.structure(&a_database, a_schema.as_deref()),
+        b.structure(&b_database, b_schema.as_deref())
+    );
+    let (left, right) = (left?, right?);
+    let a_label = side_label(&state, &a_id, &a_database, &a_schema).await;
+    let b_label = side_label(&state, &b_id, &b_database, &b_schema).await;
+    let side_a = puricat_core::db::compare_script::Side {
+        shape: &left,
+        database: &a_database,
+        schema: a_schema.as_deref(),
+        label: &a_label,
+    };
+    let side_b = puricat_core::db::compare_script::Side {
+        shape: &right,
+        database: &b_database,
+        schema: b_schema.as_deref(),
+        label: &b_label,
+    };
+    let (source, target) = match target.as_str() {
+        "a" => (side_b, side_a),
+        "b" => (side_a, side_b),
+        other => return Err(Error::Invalid(format!("No side “{other}”: say a or b"))),
+    };
+    puricat_core::db::compare_script::script(a.engine(), &source, &target)
+}
+
 /// Ask a running job to stop. It rolls back at the next statement boundary.
 #[tauri::command]
 pub fn cancel_job(state: State<'_, AppState>, job: String) {

@@ -29,6 +29,7 @@ import type {
   FileReadOptions,
   BatchOutcome,
   Comparison,
+  StructureScript,
   CopyBatch,
   CopyPreview,
   FileTable,
@@ -187,6 +188,9 @@ export const ipc = {
   /** Structure compare of database (or PostgreSQL schema) A with B, of the same engine. Reads only. */
   compareStructure: (aId: string, aDatabase: string, aSchema: string | null, bId: string, bDatabase: string, bSchema: string | null) =>
     invoke<Comparison>("compare_structure", { aId, aDatabase, aSchema, bId, bDatabase, bSchema }),
+  /** The script that would make side `target` like the other. Reads both sides again; runs nothing. */
+  structureScript: (aId: string, aDatabase: string, aSchema: string | null, bId: string, bDatabase: string, bSchema: string | null, target: "a" | "b") =>
+    invoke<StructureScript>("structure_script", { aId, aDatabase, aSchema, bId, bDatabase, bSchema, target }),
   /** The first `limit` rows of `from`, analysed against `to` as a paste. Writes nothing. */
   copyPreview: (sourceId: string, from: TableRef, columns: string[], targetId: string, to: TableRef, request: PasteRequest, limit: number) =>
     invoke<CopyPreview>("copy_preview", { sourceId, from, columns, targetId, to, request, limit }),

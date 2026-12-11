@@ -1,4 +1,4 @@
-import { CircleCheck, Copy, GitCompareArrows } from "lucide-react";
+import { CircleCheck, Copy, FileCode2, GitCompareArrows } from "lucide-react";
 import { Dialog } from "radix-ui";
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -11,6 +11,7 @@ import { errorMessage, ipc } from "../../lib/ipc";
 import type { Comparison, ConnectionView } from "../../lib/types";
 import { sessionOf, useConnections } from "../../stores/connections";
 import { useUi } from "../../stores/ui";
+import { useWorkspace } from "../../stores/workspace";
 import { describeColumn, describeIndex, describeKey, reportText, tally } from "./compareText";
 import { Failure, Header } from "./parts";
 
@@ -18,7 +19,8 @@ import { Failure, Header } from "./parts";
  * "Compare structure…": this database (on PostgreSQL, this schema) as A, another of the same
  * engine as B — on this connection or another, local and production say. Reads only. The
  * report: tables on one side only, and for the tables both have, the columns, indexes and
- * foreign keys that differ.
+ * foreign keys that differ. From the report, a script that would make one side like the other
+ * opens in a query tab of that side, unrun.
  */
 export function CompareDialog() {
   const side = useUi((s) => s.compareOf);
@@ -54,6 +56,7 @@ function Comparer({ connection, database, schema }: { connection: ConnectionView
   const [schemas, setSchemas] = useState<string[] | null>(null);
   const [result, setResult] = useState<{ of: string; comparison: Comparison } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [scripting, setScripting] = useState<"a" | "b" | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   const postgres = connection.engine === "postgres";
@@ -104,6 +107,28 @@ function Comparer({ connection, database, schema }: { connection: ConnectionView
       setError(errorMessage(e));
     } finally {
       setBusy(false);
+    }
+  };
+
+  /** Both sides are read again; the script opens in a new query tab of `target`, unrun. */
+  const script = async (target: "a" | "b") => {
+    setScripting(target);
+    setError(null);
+    try {
+      const made = await ipc.structureScript(connection.id, database, schema, otherId, otherDb, otherSchema, target);
+      const [id, db, label] = target === "a" ? [connection.id, database, aLabel] : [otherId, otherDb, bLabel];
+      useWorkspace.getState().openSql(id, db, made.sql);
+      useUi.getState().askCompare(null);
+      toast.success(
+        made.statements > 0
+          ? t("compare.scriptOpened", { count: made.statements, side: label })
+          : t("compare.scriptNothing", { count: made.notes, side: label }),
+        { id: "compare-script", duration: 6000 },
+      );
+    } catch (e) {
+      setError(errorMessage(e));
+    } finally {
+      setScripting(null);
     }
   };
 
@@ -285,11 +310,25 @@ function Comparer({ connection, database, schema }: { connection: ConnectionView
               </section>
             ))}
             <p className="text-xs leading-relaxed text-fg-subtle">{t("compare.how")}</p>
+            {!n.identical && <p className="text-xs leading-relaxed text-fg-subtle">{t("compare.scriptHow")}</p>}
           </>
         )}
       </div>
 
-      <div className="flex shrink-0 items-center gap-2 border-t border-border px-5 py-3">
+      <div className="flex shrink-0 flex-wrap items-center gap-2 border-t border-border px-5 py-3">
+        {(["b", "a"] as const).map((side) => (
+          <Button
+            key={side}
+            size="sm"
+            data-compare-script={side}
+            icon={<FileCode2 className="size-3.5" />}
+            loading={scripting === side}
+            disabled={!current || !!n?.identical || scripting !== null || busy}
+            onClick={() => void script(side)}
+          >
+            {t(side === "b" ? "compare.scriptB" : "compare.scriptA")}
+          </Button>
+        ))}
         <span className="flex-1" />
         <Button size="sm" data-compare-copy icon={<Copy className="size-3.5" />} disabled={!current} onClick={() => void copy()}>
           {t("compare.copy")}

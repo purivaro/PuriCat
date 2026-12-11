@@ -1077,7 +1077,14 @@
     },
     "how": "Tables and columns are matched by name. Indexes and foreign keys are matched by what they are, not by their name, so one renamed by a server is not a difference. MySQL's integer display widths (int(11)) are left out.",
     "copy": "Copy the report",
-    "copied": "Report copied"
+    "copied": "Report copied",
+    "scriptB": "Script to make B like A",
+    "scriptA": "Script to make A like B",
+    "scriptHow": "A script opens in a new query tab of that side, and nothing runs until you press Run there: read it first. It adds and changes; it drops no table or column. What it leaves is listed at its end.",
+    "scriptOpened_one": "Opened a script in a query tab of {{side}}: {{count}} statement to read before you run it.",
+    "scriptOpened_other": "Opened a script in a query tab of {{side}}: {{count}} statements to read before you run them.",
+    "scriptNothing_one": "Opened a script in a query tab of {{side}}: nothing to run, {{count}} note to read.",
+    "scriptNothing_other": "Opened a script in a query tab of {{side}}: nothing to run, {{count}} notes to read."
   },
   "copy": {
     "menu": "Copy rows to…",

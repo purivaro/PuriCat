@@ -646,6 +646,11 @@ export default function SqlTabView({ tab, active }: { tab: SqlTab; active: boole
             className={cn(selectClass, "font-mono")}
           >
             <option value="">{connection.database ?? t("sql.defaultDatabase")}</option>
+            {/* The tab's own database is always there, so the select shows where the tab runs even
+                when the list is not loaded yet or was read before that database was made. */}
+            {tab.database && tab.database !== connection.database && !(databases?.status === "ready" && databases.items.some((d) => d.name === tab.database)) && (
+              <option>{tab.database}</option>
+            )}
             {databases?.status === "ready" && databases.items.filter((d) => d.name !== connection.database).map((d) => <option key={d.name}>{d.name}</option>)}
           </select>
         )}

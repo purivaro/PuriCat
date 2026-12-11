@@ -43,6 +43,20 @@ pub struct ColumnShape {
     pub extra: String,
     pub comment: Option<String>,
     pub collation: Option<String>,
+    // Read for the script (`compare_script`), not compared and not sent to the window.
+    /// MySQL: the column's character set.
+    #[serde(skip)]
+    pub charset: Option<String>,
+    /// The default is an expression (MySQL `DEFAULT_GENERATED`; PostgreSQL always).
+    #[serde(skip)]
+    pub default_expression: bool,
+    /// A generated column: MySQL `VIRTUAL`/`STORED GENERATED`, PostgreSQL `GENERATED … STORED`
+    /// (whose expression is in `default`).
+    #[serde(skip)]
+    pub generated: bool,
+    /// PostgreSQL: the sequence the default takes numbers from (schema, name).
+    #[serde(skip)]
+    pub sequence: Option<(String, String)>,
 }
 
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
@@ -54,6 +68,19 @@ pub struct IndexShape {
     pub primary: bool,
     /// PostgreSQL: the WHERE of a partial index.
     pub predicate: Option<String>,
+    // Read for the script, not compared and not sent to the window.
+    /// MySQL: each column's prefix length (`SUB_PART`).
+    #[serde(skip)]
+    pub lengths: Vec<Option<u32>>,
+    /// MySQL: each column is in descending order.
+    #[serde(skip)]
+    pub descending: Vec<bool>,
+    /// MySQL: `INDEX_TYPE` (BTREE, FULLTEXT, SPATIAL, HASH).
+    #[serde(skip)]
+    pub method: String,
+    /// PostgreSQL: the server's whole `CREATE INDEX` (`pg_get_indexdef`).
+    #[serde(skip)]
+    pub definition: Option<String>,
 }
 
 #[derive(Serialize, Clone, Debug, Default, PartialEq)]
@@ -304,6 +331,7 @@ mod tests {
             unique,
             primary: name == "PRIMARY",
             predicate: None,
+            ..Default::default()
         }
     }
 

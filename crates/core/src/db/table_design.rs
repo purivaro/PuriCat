@@ -1036,6 +1036,23 @@ fn mysql_extra(def: &ColumnDefinition) -> Result<(bool, Option<String>)> {
     Ok((auto, on_update))
 }
 
+/// A MySQL column said again whole from what the server reported: the text after its name in
+/// `ADD COLUMN` or `MODIFY COLUMN`. An error says what cannot be said again.
+pub(crate) fn mysql_column(def: &ColumnDefinition) -> Result<String> {
+    mysql_modify(&types(Engine::Mysql)?, def, None, None, None, None)
+}
+
+/// `CURRENT_TIMESTAMP` or `CURRENT_TIMESTAMP(n)`, any case.
+fn is_now(text: &str) -> bool {
+    let upper = text.trim().to_ascii_uppercase();
+    upper == "CURRENT_TIMESTAMP"
+        || (upper.starts_with("CURRENT_TIMESTAMP(")
+            && upper.ends_with(')')
+            && upper[18..upper.len() - 1]
+                .bytes()
+                .all(|b| b.is_ascii_digit()))
+}
+
 /// MySQL's `MODIFY COLUMN` rewrites a column whole: what is not changed is said again from
 /// what the server reported, or the change is refused.
 fn mysql_modify(
@@ -1121,16 +1138,10 @@ fn mysql_modify(
         // Kept: as the server shows it.
         None => match &def.default {
             None => {}
-            Some(d) if def.default_expression => {
-                let upper = d.trim().to_ascii_uppercase();
-                let timestamp_now = upper == "CURRENT_TIMESTAMP"
-                    || (upper.starts_with("CURRENT_TIMESTAMP(")
-                        && upper.ends_with(')')
-                        && upper[18..upper.len() - 1]
-                            .bytes()
-                            .all(|b| b.is_ascii_digit()));
-                if timestamp_now {
-                    sql.push_str(&format!(" DEFAULT {upper}"));
+            // MySQL before 8 does not mark CURRENT_TIMESTAMP as an expression.
+            Some(d) if def.default_expression || (timestamp && is_now(d)) => {
+                if is_now(d) {
+                    sql.push_str(&format!(" DEFAULT {}", d.trim().to_ascii_uppercase()));
                 } else {
                     return Err(Error::Invalid(format!(
                         "The default of “{name}” is an expression the form does not repeat ({d}); change the column in a query tab"

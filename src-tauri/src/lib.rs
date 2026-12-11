@@ -102,6 +102,7 @@ pub fn run() {
             commands::copy_preview,
             commands::copy_rows,
             commands::compare_structure,
+            commands::structure_script,
             commands::cancel_job,
             commands::analyze_sql,
             commands::run_sql,
