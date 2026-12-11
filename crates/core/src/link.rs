@@ -428,11 +428,14 @@ pub fn status_text(proposal: &LinkProposal, rows: bool) -> String {
             );
         }
     }
-    let note = proposal
-        .note
-        .as_deref()
-        .map(|why| format!(" An approval ran nothing: {why}."))
-        .unwrap_or_default();
+    // Why an approval ran nothing can be the server's or the driver's own message.
+    let note = match proposal.note.as_deref() {
+        Some(why) if rows => format!(" An approval ran nothing: {why}."),
+        Some(_) => " An approval ran nothing; why is shown to the person in PuriCat, not here: \
+                    the rows of this connection are not shared."
+            .to_string(),
+        None => String::new(),
+    };
     match proposal.state {
         ProposalState::Pending => format!(
             "{head}: waiting for the person to review it in PuriCat. Nothing has run.{note}"
@@ -2364,8 +2367,15 @@ mod tests {
             Err("The connection is closed"),
         );
         assert_eq!(p.state, ProposalState::Pending);
-        assert!(status_text(&p, false)
+        assert!(status_text(&p, true)
             .ends_with("Nothing has run. An approval ran nothing: The connection is closed."));
+        // Without rows, not the message: it can be the server's own.
+        let structure = status_text(&p, false);
+        assert!(
+            structure.contains("An approval ran nothing; why is shown to the person in PuriCat")
+                && !structure.contains("closed"),
+            "{structure}"
+        );
 
         // Held back by the row limit.
         let held = run(

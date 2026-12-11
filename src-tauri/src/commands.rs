@@ -165,7 +165,11 @@ pub async fn duplicate_connection(
 }
 
 #[tauri::command]
-pub async fn delete_connection(state: State<'_, AppState>, id: String) -> Result<()> {
+pub async fn delete_connection(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<()> {
     state.remove_session(&id).await;
     let key = password_key(&id);
     // What was run on a connection, and the scripts saved for it, go with it. First, so that a failure here leaves the
@@ -177,7 +181,10 @@ pub async fn delete_connection(state: State<'_, AppState>, id: String) -> Result
     state.store.clear_backup_jobs(&id).await?;
     let _ = crate::backups::sync_agent(&state).await;
     state.with_secrets(move |s| s.delete(&key)).await?;
-    state.store.delete_connection(&id).await
+    state.store.delete_connection(&id).await?;
+    // A Claude Code proposal waiting on it can no longer be approved.
+    crate::link::withdraw_stale(&app, &state, None).await;
+    Ok(())
 }
 
 /// Connect with the values currently in the form, without saving anything.
