@@ -2575,8 +2575,9 @@
     if (shown[0].error || !shown[0].text.startsWith('Opened the table "orders" of schema shop of database puricat_e2e on "Demo PostgreSQL"')) throw new Error(`open_table: ${JSON.stringify(shown[0])}`);
     if (!shown[1].error || !shown[1].text.includes("show_query shows reading statements only")) throw new Error(`show_query of a DELETE: ${JSON.stringify(shown[1])}`);
     if (!shown[2].error || !shown[2].text.includes('Database "postgres" of "Demo PostgreSQL" is not shared')) throw new Error(`show_query elsewhere: ${JSON.stringify(shown[2])}`);
-    const shownCount = /ran it there, read-only: (\d+) rows?\./.exec(shown[3].text)?.[1];
-    if (shown[3].error || !shownCount || shown[3].text.includes("SO-1000")) throw new Error(`show_query: ${JSON.stringify(shown[3])}`);
+    // The fixture has 1,250 orders: the tab gets the first 1,000, and the client is told so.
+    const shownCount = /ran it there, read-only: (\d+) rows \(the first 1000; more exist\)\./.exec(shown[3].text)?.[1];
+    if (shown[3].error || shownCount !== "1000" || shown[3].text.includes("SO-1000")) throw new Error(`show_query: ${JSON.stringify(shown[3])}`);
     // The refused calls opened nothing: the table (unless it was open already) and one query.
     await waitFor(() => workspaceTabs().length === linkTabsBefore + (ordersWasOpen ? 1 : 2), "the tabs Claude Code opened");
     if (!workspaceTabs().some((t) => t.title === ordersWhere)) throw new Error(`no tab for the table: ${workspaceTabs().map((t) => t.title)}`);
