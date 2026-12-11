@@ -890,40 +890,23 @@ async fn real_claude_code_reads_through_the_link() {
             .to_string(),
         )
         .unwrap();
-        let tools = [
-            "list_connections",
-            "list_databases",
-            "list_schemas",
-            "list_tables",
-            "describe_table",
-            "run_select",
-        ]
-        .map(|t| format!("mcp__puricat__{t}"));
-        let output = tokio::process::Command::new("claude")
-            .current_dir(&project)
-            .args(["-p", "Which fruit has the most pieces, and how many? It is in a database shared with you through the puricat tools; I have told you nothing about the connections or tables, so look it up."])
-            .arg("--mcp-config")
-            .arg(&config)
-            .args(["--strict-mcp-config", "--tools", "", "--setting-sources", "", "--model", "haiku", "--output-format", "json"])
-            .arg("--allowedTools")
-            .args(&tools)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .await
-            .expect("the claude CLI");
-        let result: Value = serde_json::from_slice(&output.stdout)
-            .unwrap_or_else(|_| json!({ "result": String::from_utf8_lossy(&output.stdout) }));
-        let answer = result["result"].as_str().unwrap_or("").to_string();
+        let answer = claude(
+            &project,
+            &config,
+            "Which fruit has the most pieces, and how many? It is in a database shared with you through the puricat tools; I have told you nothing about the connections or tables, so look it up.",
+            &[
+                "list_connections",
+                "list_databases",
+                "list_schemas",
+                "list_tables",
+                "describe_table",
+                "run_select",
+            ],
+        )
+        .await;
         let seen = app.seen.lock().unwrap().clone();
         let replies = app.replies.lock().unwrap().clone();
-        eprintln!("answer: {answer}");
-        eprintln!("cost: {}", result["total_cost_usd"]);
-        for ((client, folder, tool), (_, refused, _)) in seen.iter().zip(&replies) {
-            eprintln!(
-                "call: {tool} from {client} in {folder}{}",
-                if *refused { " (refused)" } else { "" }
-            );
-        }
+        print_calls(&app);
         drop(listener);
         let _ = std::fs::remove_dir_all(&dir);
         session.close().await;
@@ -951,6 +934,184 @@ async fn real_claude_code_reads_through_the_link() {
                 && (Path::new(folder) == project || folder.ends_with("/site"))),
             "{seen:?}"
         );
+    })
+    .await;
+    admin
+        .execute(format!("DROP DATABASE \"{db}\" WITH (FORCE)").as_str())
+        .await
+        .unwrap();
+    outcome.unwrap();
+}
+
+/// Claude Code, started for one prompt in `project` with PuriCat's server from `config`
+/// only, allowed exactly `tools` of it and nothing else. Returns its answer.
+async fn claude(project: &Path, config: &Path, prompt: &str, tools: &[&str]) -> String {
+    let tools: Vec<String> = tools.iter().map(|t| format!("mcp__puricat__{t}")).collect();
+    let output = tokio::process::Command::new("claude")
+        .current_dir(project)
+        .args(["-p", prompt])
+        .arg("--mcp-config")
+        .arg(config)
+        .args([
+            "--strict-mcp-config",
+            "--tools",
+            "",
+            "--setting-sources",
+            "",
+            "--model",
+            "haiku",
+            "--output-format",
+            "json",
+        ])
+        .arg("--allowedTools")
+        .args(&tools)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .await
+        .expect("the claude CLI");
+    let result: Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| json!({ "result": String::from_utf8_lossy(&output.stdout) }));
+    let answer = result["result"].as_str().unwrap_or("").to_string();
+    eprintln!("answer: {answer}");
+    eprintln!("cost: {}", result["total_cost_usd"]);
+    answer
+}
+
+fn print_calls(app: &App) {
+    let seen = app.seen.lock().unwrap();
+    let replies = app.replies.lock().unwrap();
+    for ((client, folder, tool), (_, refused, text)) in seen.iter().zip(replies.iter()) {
+        eprintln!(
+            "call: {tool} from {client} in {folder}{}: {}",
+            if *refused { " (refused)" } else { "" },
+            text.lines().next().unwrap_or("")
+        );
+    }
+}
+
+/// The real Claude Code again, given the show tools and no `run_select`: it opens the table
+/// and a query in the window, and no value reaches it, so it cannot tell the answer.
+#[tokio::test]
+#[ignore = "uses the real Claude Code CLI and account; run with `cargo test --test live_link -- --ignored real_claude`"]
+async fn real_claude_code_shows_through_the_link() {
+    let Some((profile, password)) = target(Engine::Postgres, "PURICAT_TEST_POSTGRES") else {
+        eprintln!("skipped: PURICAT_TEST_POSTGRES is not set");
+        return;
+    };
+    let Ok(bridge) = std::env::var("PURICAT_TEST_BRIDGE") else {
+        eprintln!("skipped: PURICAT_TEST_BRIDGE (the puricat executable) is not set");
+        return;
+    };
+    let db = scratch_name();
+    let connect = |database: &str| {
+        let mut opts = sqlx::postgres::PgConnectOptions::new()
+            .host(&profile.host)
+            .port(profile.port)
+            .username(&profile.username)
+            .database(database);
+        if let Some(pw) = &password {
+            opts = opts.password(pw);
+        }
+        opts
+    };
+    let mut admin = sqlx::PgConnection::connect_with(&connect("postgres"))
+        .await
+        .unwrap();
+    admin
+        .execute(format!("CREATE DATABASE \"{db}\"").as_str())
+        .await
+        .unwrap();
+    let mut setup = sqlx::PgConnection::connect_with(&connect(&db))
+        .await
+        .unwrap();
+    setup
+        .execute(
+            "CREATE TABLE fruit_basket (id int PRIMARY KEY, fruit text NOT NULL, pieces int NOT NULL);
+             INSERT INTO fruit_basket VALUES (1, 'mango', 7), (2, 'durian', 2), (3, 'rambutan', 31);",
+        )
+        .await
+        .unwrap();
+    setup.close().await.unwrap();
+
+    let name = db.clone();
+    let outcome = tokio::spawn(async move {
+        let mut profile = profile.clone();
+        profile.database = Some(name.clone());
+        let session = Arc::new(Session::connect(&profile, password.as_deref()).await.unwrap());
+        let (dir, socket) = socket_path();
+        let app = App::new(
+            session.clone(),
+            Engine::Postgres,
+            Level::Rows,
+            Environment::Staging,
+            &[&name],
+        );
+        let listener = Listener::open(&socket, app.clone()).unwrap();
+        let project = dir.join("site");
+        std::fs::create_dir_all(&project).unwrap();
+        let config = dir.join("mcp.json");
+        std::fs::write(
+            &config,
+            json!({ "mcpServers": { "puricat": {
+                "command": bridge,
+                "args": ["--mcp", socket.to_string_lossy()],
+            } } })
+            .to_string(),
+        )
+        .unwrap();
+        let answer = claude(
+            &project,
+            &config,
+            "Please put two things in front of me in the PuriCat app, using the puricat tools: the fruit_basket table, and a query that lists its fruits from the most pieces to the fewest. I have told you nothing about the connections, so look them up. Just tell me what you opened.",
+            &[
+                "list_connections",
+                "list_databases",
+                "list_schemas",
+                "list_tables",
+                "describe_table",
+                "open_table",
+                "show_query",
+            ],
+        )
+        .await;
+        print_calls(&app);
+        let replies = app.replies.lock().unwrap().clone();
+        let shown: Vec<String> = app
+            .shown
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|show| match show {
+                Show::Table { table, .. } => format!("table {}", table.name),
+                Show::Query { sql, ran, .. } => format!(
+                    "query ({}): {sql}",
+                    match ran.as_ref().map(|r| r.result.as_ref()) {
+                        Some(Ok((set, _))) => format!("{} rows, first {:?}", set.rows.len(), set.rows.first()),
+                        Some(Err(why)) => format!("failed: {why}"),
+                        None => "not run".into(),
+                    }
+                ),
+            })
+            .collect();
+        eprintln!("shown: {shown:#?}");
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+        session.close().await;
+        assert!(shown.iter().any(|s| s == "table fruit_basket"), "{shown:?}");
+        // The query ran, and its first row is the answer the model never saw.
+        assert!(
+            shown
+                .iter()
+                .any(|s| s.starts_with("query (3 rows, first Some([") && s.contains("\"rambutan\"")),
+            "{shown:?}"
+        );
+        for fruit in ["mango", "durian", "rambutan"] {
+            assert!(
+                replies.iter().all(|(_, _, text)| !text.contains(fruit)),
+                "a value reached the model: {fruit}"
+            );
+        }
+        let _ = answer;
     })
     .await;
     admin
