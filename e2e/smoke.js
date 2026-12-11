@@ -2599,7 +2599,7 @@
       ["run_select", { ...pgTarget, sql: "SELECT order_no FROM shop.orders ORDER BY id LIMIT 2" }],
       ["run_select", { ...pgTarget, sql: "DELETE FROM shop.orders" }],
       ["run_select", { connection: "Demo MySQL", database: "puricat_e2e", sql: "SELECT 1" }],
-      ["propose_sql", { ...pgTarget, sql: "DROP TABLE shop.orders" }],
+      ["drop_everything", {}],
       ["list_databases", { connection: "Demo PostgreSQL" }],
       ["list_tables", { connection: "Demo PostgreSQL", database: "postgres" }],
     ]);
@@ -2667,6 +2667,141 @@
     if (!shownLog.some((l) => l.startsWith("read: Opened the query")) || !shownLog.some((l) => l.startsWith("read_failed: "))) throw new Error(`the activity log has: ${shownLog}`);
     await stage("link-show", { shown: shown.map((a) => `${a.error ? "refused" : "ok"}: ${a.text.slice(0, 110)}`), tabs: workspaceTabs().map((t) => t.title), shownRows, shownCount, shownExported, note: shownNote.textContent.trim(), shownLog });
 
+    // Proposing (slice 3): a change Claude Code proposes waits for the person, and runs only
+    // if they approve it here. The client learns what became of it by asking.
+    const proposalIdOf = (a) => /^Proposal (\S+) \(/.exec(a.text)?.[1];
+    const proposalRow = (id) => document.querySelector(`[data-link-proposal-id="${id}"]`);
+    const proposalCard = (id) => proposalRow(id)?.querySelector("[data-agent-proposal]");
+    const proposalButton = (id, label) => {
+      const b = exact(`[data-link-proposal-id="${id}"] button`, label);
+      return b && !b.disabled ? b : null;
+    };
+    const openReview = () => document.querySelector('[data-agent-review][data-state="open"]');
+    const reviewButton = (label) => exact('[data-agent-review][data-state="open"] button', label);
+    const linkWaiting = () => document.querySelector("[data-link-open] [data-link-waiting]")?.dataset.linkWaiting ?? "0";
+    const aiToggle = () => document.querySelector('button[aria-label="Toggle AI panel"]');
+    const linkAudit = async () => (await invoke("agent_audit", { limit: 30 })).filter((e) => e.provider === "link").map((e) => `${e.event} ${e.connectionName}`);
+    const notesSql = "CREATE TABLE shop.link_notes (id int PRIMARY KEY, note text);\nINSERT INTO shop.link_notes VALUES (1, 'from Claude Code');";
+    const [proposedNotes, notesBefore] = await linkClient([
+      ["propose_sql", { ...pgTarget, sql: notesSql, reason: "A table for notes about orders" }],
+      ["run_select", { ...pgTarget, sql: "SELECT note FROM shop.link_notes" }],
+    ]);
+    const notesId = proposalIdOf(proposedNotes);
+    if (proposedNotes.error || !notesId || !proposedNotes.text.includes('(2 statements) for database puricat_e2e on "Demo PostgreSQL" is waiting for the person in PuriCat. It has NOT run')) throw new Error(`propose_sql: ${JSON.stringify(proposedNotes)}`);
+    // Nothing ran: the table is not there.
+    if (!notesBefore.error || !notesBefore.text.includes("does not exist")) throw new Error(`before approval the table answers: ${JSON.stringify(notesBefore)}`);
+    // It is announced, never asked: a toast, a count on the link button, a dot on the AI
+    // toggle while the AI panel is closed. No question opens by itself, so no stray Enter runs it.
+    const arrived = await waitFor(() => withText("[data-sonner-toast]", "Claude Code in shop-site proposes a change"), "the proposal's toast");
+    const arrivedText = flat(arrived);
+    if (!arrivedText.includes("Demo PostgreSQL · puricat_e2e. Nothing runs until you approve it.")) throw new Error(`the toast reads: ${arrivedText}`);
+    await waitFor(() => linkWaiting() === "1", "the count on the link button");
+    if (document.querySelector('[role="alertdialog"]')) throw new Error("a proposal opened a question by itself");
+    await click(aiToggle(), "close the AI panel");
+    await waitFor(() => document.querySelector("[data-titlebar-link-waiting]"), "the dot on the AI toggle");
+    await click(arrived.querySelector("[data-button]"), "Review, in the toast");
+    await waitFor(() => linkDialog()?.dataset.state === "open" && proposalCard(notesId)?.dataset.state === "pending", "the proposal in the link panel");
+    // Its toast has done its job once the panel is open.
+    const liveToast = (text) => all("[data-sonner-toast]").find((t) => t.dataset.removed !== "true" && flat(t).includes(text));
+    await waitFor(() => !liveToast("Claude Code in shop-site proposes a change"), "the proposal's toast gone");
+    const proposalsTitle = flat(document.querySelector("[data-link-proposals]"));
+    if (!proposalsTitle.includes("1 proposal waits for your decision")) throw new Error(`the proposals section reads: ${proposalsTitle.slice(0, 200)}`);
+    const notesFrom = flat(proposalRow(notesId).firstElementChild);
+    if (!notesFrom.startsWith("From shop-site") || !notesFrom.includes("Demo PostgreSQL · puricat_e2e")) throw new Error(`the proposal says: ${notesFrom}`);
+    // Approving goes through the same review as the AI panel's, with where it came from.
+    await click(await waitFor(() => proposalButton(notesId, "Review and run…"), "Review and run…, enabled", 20000), "review the proposal");
+    const notesReview = await waitFor(openReview, "the review dialog");
+    const reviewTitle = flat(notesReview.querySelector("h2"));
+    if (reviewTitle !== "Run the change Claude Code proposed?") throw new Error(`the review is titled: ${reviewTitle}`);
+    const reviewSource = flat(notesReview.querySelector("[data-agent-review-source]"));
+    if (!reviewSource.startsWith("Proposed by claude-code") || !reviewSource.includes("/shop-site")) throw new Error(`the review names: ${reviewSource}`);
+    const reviewFocus = await waitFor(() => notesReview.contains(document.activeElement) && document.activeElement.textContent.trim(), "focus in the review");
+    if (reviewFocus !== "Cancel") throw new Error(`the review starts on "${reviewFocus}"`);
+    await stage("link-propose-review", {
+      proposed: proposedNotes.text.replace(notesId, "…"),
+      notesBefore: notesBefore.text.slice(0, 120),
+      toast: arrivedText,
+      proposalsTitle: proposalsTitle.slice(0, 60),
+      notesFrom: notesFrom.replace(/\d{1,2}:\d{2}:\d{2}.*$/, "…"),
+      reviewTitle,
+      reviewSource: reviewSource.replace(/\/\S+\/shop-site/, "…/shop-site"),
+      reviewFocus,
+    });
+    await click(reviewButton("Approve and run"), "approve and run");
+    await waitFor(() => proposalCard(notesId)?.dataset.state === "done", "the proposal run", 30000);
+    await waitFor(() => !document.querySelector("[data-titlebar-link-waiting]"), "the dot on the AI toggle gone");
+    const [notesStatus, notesAfter] = await linkClient([
+      ["proposal_status", { id: notesId }],
+      ["run_select", { ...pgTarget, sql: "SELECT note FROM shop.link_notes" }],
+    ]);
+    if (notesStatus.error || !notesStatus.text.includes("approved by the person and run") || !notesStatus.text.includes("2. INSERT INTO shop.link_notes VALUES (1, 'from Claude Code') — 1 row changed")) throw new Error(`proposal_status: ${JSON.stringify(notesStatus)}`);
+    if (notesAfter.error || !notesAfter.text.includes("note\nfrom Claude Code")) throw new Error(`after approval the table answers: ${JSON.stringify(notesAfter)}`);
+    const proposeLog = await linkAudit();
+    if (!["proposed", "approved", "executed"].every((e) => proposeLog.includes(`${e} Demo PostgreSQL`))) throw new Error(`the activity log has: ${proposeLog}`);
+    await stage("link-propose", { notesStatus: notesStatus.text.replace(notesId, "…"), notesAfter: notesAfter.text, proposeLog });
+
+    // Held back by the row limit, then run without it; and one turned down.
+    const heldSql = "UPDATE shop.orders SET status = status WHERE id <= 20";
+    const [proposedHeld, proposedDelete] = await linkClient([
+      ["propose_sql", { ...pgTarget, sql: heldSql }],
+      ["propose_sql", { ...pgTarget, sql: "DELETE FROM shop.orders", reason: "Start the orders over" }],
+    ]);
+    const heldId = proposalIdOf(proposedHeld);
+    const deleteId = proposalIdOf(proposedDelete);
+    if (!heldId || !deleteId) throw new Error(`the proposals: ${JSON.stringify([proposedHeld, proposedDelete])}`);
+    await waitFor(() => proposalCard(heldId)?.dataset.state === "pending" && proposalCard(deleteId)?.dataset.state === "pending", "two proposals waiting");
+    // Proposed while the panel is open: they appear there, without a toast.
+    if (liveToast("Claude Code in shop-site proposes a change")) throw new Error("a toast for a proposal the panel already shows");
+    // What waits comes before what was decided.
+    const proposalOrder = all("[data-link-proposal-id]").map((r) => r.dataset.linkProposalId);
+    if (proposalOrder.indexOf(notesId) < Math.max(proposalOrder.indexOf(heldId), proposalOrder.indexOf(deleteId))) throw new Error(`the proposals are in the order ${proposalOrder}`);
+    const deleteCard = flat(proposalCard(deleteId));
+    await click(proposalButton(deleteId, "Reject"), "reject the DELETE");
+    await waitFor(() => proposalCard(deleteId)?.dataset.state === "rejected", "the DELETE rejected");
+    await click(await waitFor(() => proposalButton(heldId, "Review and run…"), "Review and run… for the UPDATE"), "review the UPDATE");
+    await waitFor(openReview, "the review dialog");
+    await click(reviewButton("Approve and run"), "approve the UPDATE");
+    await waitFor(() => proposalCard(heldId)?.dataset.state === "blocked", "the UPDATE held back by the row limit", 30000);
+    const [heldStatus] = await linkClient([["proposal_status", { id: heldId }]]);
+    if (heldStatus.error || !heldStatus.text.includes("held back by the row limit: it would have changed 20 rows") || !heldStatus.text.includes("has not decided")) throw new Error(`proposal_status when held back: ${JSON.stringify(heldStatus)}`);
+    const heldCard = flat(proposalCard(heldId));
+    await click(await waitFor(() => proposalButton(heldId, "Run without the limit…"), "Run without the limit…"), "run without the limit");
+    const lift = await waitFor(openReview, "the review without the limit");
+    const liftTitle = flat(lift.querySelector("h2"));
+    await click(reviewButton("Run anyway"), "run anyway");
+    await waitFor(() => proposalCard(heldId)?.dataset.state === "done", "the UPDATE run", 30000);
+    const [liftedStatus, deleteStatus, ordersCount] = await linkClient([
+      ["proposal_status", { id: heldId }],
+      ["proposal_status", { id: deleteId }],
+      ["run_select", { ...pgTarget, sql: "SELECT count(*) AS n FROM shop.orders" }],
+    ]);
+    if (liftedStatus.error || !liftedStatus.text.includes("approved by the person and run") || !liftedStatus.text.includes("— 20 rows changed")) throw new Error(`proposal_status after the limit was lifted: ${JSON.stringify(liftedStatus)}`);
+    if (deleteStatus.error || !deleteStatus.text.includes("the person turned it down. Nothing ran.")) throw new Error(`proposal_status of the rejected one: ${JSON.stringify(deleteStatus)}`);
+    if (ordersCount.error || !ordersCount.text.includes("n\n1250")) throw new Error(`orders after the rejection: ${JSON.stringify(ordersCount)}`);
+    await stage("link-propose-decide", {
+      heldStatus: heldStatus.text.replace(heldId, "…"),
+      heldCard: heldCard.slice(0, 200),
+      liftTitle,
+      liftedStatus: liftedStatus.text.replace(heldId, "…"),
+      deleteCard: deleteCard.slice(0, 200),
+      deleteStatus: deleteStatus.text.replace(deleteId, "…"),
+      ordersCount: ordersCount.text,
+    });
+
+    // Leave the database as it was: the table goes the same way it came.
+    const [proposedDrop] = await linkClient([["propose_sql", { ...pgTarget, sql: "DROP TABLE shop.link_notes" }]]);
+    const dropId = proposalIdOf(proposedDrop);
+    await click(await waitFor(() => proposalButton(dropId, "Review and run…"), "Review and run… for the DROP"), "review the DROP");
+    const dropReview = flat(await waitFor(openReview, "the review of the DROP"));
+    await click(reviewButton("Approve and run"), "approve the DROP");
+    await waitFor(() => proposalCard(dropId)?.dataset.state === "done", "the DROP run", 30000);
+    await click(linkDialog().querySelector('button[aria-label="Close"]'), "close the link panel");
+    await waitFor(() => !linkDialog() || linkDialog().dataset.state === "closed", "the link panel closed");
+    await click(aiToggle(), "open the AI panel again");
+    await waitFor(() => document.querySelector("[data-link-open] button"), "the link button");
+    if (linkWaiting() !== "0") throw new Error(`the link button still counts ${linkWaiting()} waiting`);
+    log.push({ stage: "link-propose-cleanup", dropReview: dropReview.slice(0, 300) });
+
     // Shared for its structure only: the query opens, unrun, and says so.
     const pgLinkId = (await invoke("list_connections")).find((c) => c.name === "Demo PostgreSQL").id;
     await invoke("link_set_share", { connectionId: pgLinkId, level: "structure" });
@@ -2681,9 +2816,39 @@
     await click(await waitFor(() => document.querySelector("[data-link-open] button"), "the link button"), "open the link panel again");
     await waitFor(() => linkDialog()?.querySelector("[data-link-command]"), "the link panel");
 
+    // At the structure level, what became of a proposal is told without counts or the
+    // server's messages; a change can still be proposed.
+    const [unrowedStatus, proposedLate] = await linkClient([
+      ["proposal_status", { id: heldId }],
+      ["propose_sql", { ...pgTarget, sql: "DELETE FROM shop.orders WHERE id = 1" }],
+    ]);
+    if (
+      unrowedStatus.error ||
+      unrowedStatus.text.includes("rows changed") ||
+      !unrowedStatus.text.includes(`1. ${heldSql} — ran`) ||
+      !unrowedStatus.text.includes("Row counts and the server's messages are shown to the person in PuriCat, not here")
+    )
+      throw new Error(`proposal_status on structure: ${JSON.stringify(unrowedStatus)}`);
+    const lateId = proposalIdOf(proposedLate);
+    await waitFor(() => lateId && proposalCard(lateId)?.dataset.state === "pending", "the late proposal waiting");
+
     // Off again: the socket is gone, and what was shared is put back.
     await click(linkSwitch(), "turn the link off");
     await waitFor(() => linkState().includes("Off"), "the link off");
+    // A proposal still waiting is withdrawn with it, and can no longer be approved.
+    await waitFor(() => proposalCard(lateId)?.dataset.state === "withdrawn", "the waiting proposal withdrawn");
+    const withdrawnNote = flat(proposalCard(lateId).querySelector("[data-agent-proposal-withdrawn]"));
+    if (withdrawnNote !== "Withdrawn before it ran: the link was turned off. Nothing was run.") throw new Error(`the withdrawn proposal says: ${withdrawnNote}`);
+    if (exact(`[data-link-proposal-id="${lateId}"] button`, "Review and run…")) throw new Error("a withdrawn proposal can still be approved");
+    const withdrawnRun = await invoke("agent_proposal_run", { id: lateId, liftLimit: false }).then(
+      () => "ran",
+      (e) => (typeof e === "string" ? e : JSON.stringify(e)),
+    );
+    if (!withdrawnRun.includes("This proposal was withdrawn")) throw new Error(`approving a withdrawn proposal: ${withdrawnRun}`);
+    const withdrawnLog = await linkAudit();
+    if (!withdrawnLog.includes("withdrawn Demo PostgreSQL")) throw new Error(`the activity log has: ${withdrawnLog}`);
+    proposalCard(lateId).scrollIntoView({ block: "center" });
+    await stage("link-propose-withdrawn", { unrowedStatus: unrowedStatus.text.replace(heldId, "…"), proposedLate: proposedLate.text.replace(lateId, "…"), withdrawnNote, withdrawnRun, withdrawnLog: withdrawnLog.slice(0, 3) });
     const afterOff = (await linkClient([["list_connections", {}]]))[0];
     if (!afterOff.error || !afterOff.text.startsWith("PuriCat is not open")) throw new Error(`after the link was turned off: ${JSON.stringify(afterOff)}`);
     await click(linkLevel("Demo PostgreSQL", "Not shared"), "stop sharing Demo PostgreSQL");
