@@ -60,15 +60,17 @@ pub struct StatementDone {
     command: u16,
     error: bool,
     attention: bool,
+    in_procedure: bool,
 }
 
 impl StatementDone {
-    pub(crate) fn from_token(done: &TokenDone) -> Self {
+    pub(crate) fn from_token(done: &TokenDone, in_procedure: bool) -> Self {
         Self {
             rows: done.counted_rows(),
             command: done.cur_cmd(),
             error: done.has_error(),
             attention: done.is_attention(),
+            in_procedure,
         }
     }
 
@@ -92,6 +94,12 @@ impl StatementDone {
     /// The server acknowledges a cancel with this token.
     pub fn is_attention(&self) -> bool {
         self.attention
+    }
+
+    /// A statement of a stored procedure or trigger ended (`DONEINPROC`), or the procedure
+    /// itself did (`DONEPROC`), rather than a statement of the batch (`DONE`).
+    pub fn in_procedure(&self) -> bool {
+        self.in_procedure
     }
 }
 
@@ -227,10 +235,9 @@ impl Stream for BatchStream<'_> {
                         result_index: this.result_set_index.unwrap_or(0),
                     })
                 }
-                ReceivedToken::Done(done)
-                | ReceivedToken::DoneInProc(done)
-                | ReceivedToken::DoneProc(done) => {
-                    BatchItem::Done(StatementDone::from_token(&done))
+                ReceivedToken::Done(done) => BatchItem::Done(StatementDone::from_token(&done, false)),
+                ReceivedToken::DoneInProc(done) | ReceivedToken::DoneProc(done) => {
+                    BatchItem::Done(StatementDone::from_token(&done, true))
                 }
                 ReceivedToken::Info(info) => BatchItem::Message(ServerMessage::from_info(info)),
                 ReceivedToken::Error(error) => {

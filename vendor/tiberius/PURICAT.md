@@ -20,11 +20,11 @@ now arrives exact.
 1. **`Client::batch` and `BatchStream`** (`src/client.rs`, `src/tds/stream/batch.rs`, exported
    from `src/lib.rs` and `src/tds/stream.rs`). A SQL batch's whole response, token by token:
    rows and their metadata, the end of each statement (`StatementDone`: the count when the
-   server gave one, the server's code for the kind of statement, whether it failed), and the
-   server's messages and errors (`ServerMessage`), in the order they were sent. The
-   published `simple_query` keeps rows only: it skips everything before the first result
-   set, drops the counts, the `PRINT` output and the warnings, and reports only the first
-   error, at the end. A query tab needs all of it: how many rows a statement changed is what
+   server gave one, the server's code for the kind of statement, whether it failed, whether it
+   ran inside a procedure or trigger), and the server's messages and errors (`ServerMessage`),
+   in the order they were sent. The published `simple_query` keeps rows only: it skips
+   everything before the first result set, drops the counts, the `PRINT` output and the
+   warnings, and reports only the first error, at the end. A query tab needs all of it: how many rows a statement changed is what
    the row-impact guard measures.
 2. **Accessors on `TokenDone`** (`src/tds/codec/token/token_done.rs`): `counted_rows`
    (`None` without the `DONE_COUNT` bit, rather than 0), `cur_cmd` and `has_error`, for the
