@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. The SQL Server part of [0003](0003-database-drivers.md), which proposed `tiberius` and left it unverified. Verification is recorded in [TESTING.md](../../TESTING.md), "Results — 2026-12-10 (SQL Server)".
+Accepted. The SQL Server part of [0003](0003-database-drivers.md), which proposed `tiberius` and left it unverified. Verification is recorded in [TESTING.md](../../TESTING.md), "Results — 2026-12-10 (SQL Server)". The query tab that decision 8 left for later is [0034](0034-sql-server-query-tab.md).
 
 Verified on SQL Server 2022 Developer Edition (16.0.4335.5) on Linux, in a local container, from this Mac: live tests of the connect (directly and through an SSH tunnel), every TLS mode (a certificate signed by a test CA among them), both TLS providers the app can run with, the column types, paging, the count and its cancel, and the refusals. The stages through the window: the form, the tree and its menus, a table's rows, a long value in full. Tried by hand, read-only: SQL Server 2022 Standard Edition (16.0.4135.4) on Windows in the owner's network, with a web site's own account — a production database of 775 tables and 265 views, directly and through an SSH tunnel via a Windows SSH server (see TESTING.md). Not tried: any other release, Azure SQL, and Windows as the client.
 
