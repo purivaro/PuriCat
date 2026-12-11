@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted (2026-12-11). Slice 1 (reading) is built; slices 2 and 3 are not. Where slice 1 differs from what was proposed, the decision below says so ("As built"). Asked for by the owner: a Claude Code session in an editor, working on a web site, should be able to look things up in the databases PuriCat connects to, and to show things in PuriCat's window, without the databases' credentials leaving the app. The AI panel of [ADR 0016](0016-agent-chat-without-tools.md) and [ADR 0017](0017-ai-database-tools.md) is not changed. Planned in three slices (decision 9); the first is reading.
+Accepted (2026-12-11). Slices 1 (reading) and 2 (showing) are built; slice 3 (proposing) is not. Where a built slice differs from what was proposed, the decision below says so ("As built"). Asked for by the owner: a Claude Code session in an editor, working on a web site, should be able to look things up in the databases PuriCat connects to, and to show things in PuriCat's window, without the databases' credentials leaving the app. The AI panel of [ADR 0016](0016-agent-chat-without-tools.md) and [ADR 0017](0017-ai-database-tools.md) is not changed. Planned in three slices (decision 9); the first is reading.
 
 ## Context
 
@@ -77,6 +77,14 @@ Every tool names the connection by its name in PuriCat, and the database (and th
 
 As built in slice 1: `list_connections` also gives the databases ticked of each connection, so an agent can go straight to them. `run_select` takes no schema: names are qualified in the SQL. SQL Server connections cannot be shared yet: ADR 0032 builds browsing only, and the reading tool has no SQL Server path.
 
+As built in slice 2 (2026-12-11):
+
+- `open_table` takes the table from the catalogue of a ticked database: exactly the name, or else the one name that differs from it only in case. Its kind (table, view, materialized view) comes from there. A database that is not ticked gets decision 1's answer whether or not the table exists.
+- `show_query` takes only text that reads as one reading statement (the guard of `run_select`), at every level, and on MySQL the database filter of decision 1. Anything else is refused and opens nothing: text that changes data is slice 3's proposal, approved in PuriCat, and is not put one Run away from the person here. Refused text never runs, so it never gives even a row count.
+- On a connection shared with rows (never Production), `show_query` runs the query before the tab opens, through the reading tool's own path: a connection of its own (a SQLite file opened read-only), prepared by the server, in a read-only transaction that is rolled back, cancelled after 30 seconds, at most 1,000 rows. It does not use the query tab's Run, which has none of these. The client gets whether it ran, the row count and whether more rows existed, or the server's error; never a value. Shared for structure only, the text opens without running, and the answer says why.
+- The app answers the client only once the web view says the tab is open, within 10 seconds; otherwise the call is an error, and a result read for it is dropped. The web view refuses more than 10 open tabs opened by the link; a table already open is brought forward and not counted again.
+- A query tab opened by the link has a bar saying that Claude Code opened it, from which folder, and whether it ran. It does not take the keyboard when it opens, so keys the person was typing elsewhere do not land in it. Its result is kept by the backend for export until the tab runs a query of its own or closes (the last 20 such results).
+
 The "show" tools do not bring PuriCat's window forward by themselves; the answer says where the tab opened. Approving a proposal is ADR 0017's dialog and impact guard, unchanged. A proposal waits in PuriCat until the person decides or the app closes; it never runs because time passed.
 
 ### 6. Who is asking: shown and remembered, not a security boundary
@@ -94,12 +102,12 @@ A link panel in the AI panel, beside the chat: the switch, the connections and t
 
 Every call goes into the existing activity log (ADR 0017): reads with the SQL and the row count, refusals, and in slice 3 proposals and their outcomes. The client's name and the folder take the place of the provider and the model. SQL is stored with password literals masked, as now.
 
-As built, this is narrower: as in the AI panel, only `run_select` goes into the activity log, as `read`, or as `read_failed` when it was refused or failed; the provider is `link` and the model is "client · folder". Catalogue calls and refusals of other tools are not logged there. They are in the panel's list of calls, which keeps the last 100 calls of this run of the app in memory, each with exactly what the client was given, and is gone when the app closes.
+As built, this is narrower: as in the AI panel, only `run_select` goes into the activity log, as `read`, or as `read_failed` when it was refused or failed; the provider is `link` and the model is "client · folder". Since slice 2, a query `show_query` ran is logged the same way (its rows went to the window, but it read them), and a refused `show_query` as `read_failed`; one it only opened is not logged. Catalogue calls and refusals of other tools are not logged there. They are in the panel's list of calls, which keeps the last 100 calls of this run of the app in memory, each with exactly what the client was given, and is gone when the app closes.
 
 ### 9. Slices and how each is tested
 
 1. **Read:** the link, sharing per connection, folder consent, the reading tools, the panel and the log. Unit tests of the `--mcp` mode (the app closed, a refused tool, a tool not allowed for a connection); live tests through the socket on MySQL and PostgreSQL; an end-to-end stage with a stand-in client; and one run by hand of the real Claude Code in a scratch folder, given the server with `--mcp-config <file> --strict-mcp-config` and never through the owner's own configuration.
-2. **Show:** `open_table` and `show_query`, with end-to-end stages.
+2. **Show:** `open_table` and `show_query`, with end-to-end stages. As built: live tests of both tools on MySQL and PostgreSQL through a stand-in window, the 18 MySQL canary queries through `show_query` as well (none shown, none answered with a count), two end-to-end stages with the stand-in client, and one opt-in run of the real Claude Code given the show tools without `run_select`.
 3. **Propose:** `propose_sql` and `proposal_status`.
 
 ## Alternatives considered
@@ -122,7 +130,7 @@ As built, this is narrower: as in the AI panel, only `run_select` goes into the 
 - A new local surface exists while the app runs with the link on: any process of the same user can call the tools on what is shared. Turning the link off removes it.
 - Rows read through `run_select` reach a session that can do whatever its user can, and a prompt injection in data can now steer an agent that has a shell. That is why rows are shared per connection, never from Production, and why the panel says so where rows are allowed.
 - The AI panel's own chat and its tools (ADR 0017) are unchanged.
-- New pieces: the `--mcp` mode, a setting for the link and one per connection, IPC commands for the panel. As built, the allowed folders are a setting too (a JSON list, at most 50), not a store table, and the general settings command refuses keys that start with `link.`, so only the link's own commands, which check what they store, change them. No new dependency; tokio's `io-std` feature is turned on for the bridge's stdin and stdout.
+- New pieces: the `--mcp` mode, a setting for the link and one per connection, IPC commands for the panel. Slice 2 adds an event to the web view (`link-show`) and the command it answers with. As built, the allowed folders are a setting too (a JSON list, at most 50), not a store table, and the general settings command refuses keys that start with `link.`, so only the link's own commands, which check what they store, change them. No new dependency; tokio's `io-std` feature is turned on for the bridge's stdin and stdout.
 - As built, the app answers at most four calls at once; a request must arrive within 10 seconds of connecting and is at most 1 MiB; the bridge waits 90 seconds for an answer. A caller that goes away ends its call, and a running query is cancelled on the server; turning the link off does the same to every call.
 
 Limitations:
@@ -134,6 +142,8 @@ Limitations:
 - **MySQL's database scope is a filter on the query's text** (decision 1). A view or a stored function in a ticked database runs as it was defined and can read another database. The reading of `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES` is covered by unit tests only, not against a server with those modes.
 - **Whether a database of a given name exists can be learned on MySQL** by naming it in a query: a name that is not a database goes on to the server, which answers with its own error.
 - **PostgreSQL shows other databases' names and activity at "Structure and rows".** `pg_database` lists every database's name, and `pg_stat_activity` the query text of other sessions, other databases' included, as far as the account may see. `dblink` or `postgres_fdw`, if installed in a ticked database, can reach other databases.
+- **A query tab that `show_query` opened is an ordinary query tab afterwards.** When the person runs it again, the query tab's Run runs it, without a read-only transaction: the text reads as one reading statement, but a function it calls can write. The bar on the tab says that Claude Code wrote it.
+- **The row count is information about the rows.** `show_query` gives it only where rows are shared, which is where `run_select` gives the rows themselves.
 - **This widens the AI work before ADR 0017's verification gaps are closed**, which ROADMAP.md recommends against; it is done at the owner's request. The reading tool is ADR 0017's, so its gaps are this record's too.
 
 ## Licensing
