@@ -138,7 +138,8 @@ fn scan_all(
             b'@' | b'#' if sqlserver => {
                 i += 1;
                 while i < bytes.len()
-                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'@' | b'#' | b'$'))
+                    && (bytes[i].is_ascii_alphanumeric()
+                        || matches!(bytes[i], b'_' | b'@' | b'#' | b'$'))
                 {
                     i += 1;
                 }

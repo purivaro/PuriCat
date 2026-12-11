@@ -466,7 +466,7 @@ async fn what_this_version_does_not_do_is_refused_plainly() {
         Some(Error::Unsupported(m)) => assert!(m.contains("SQL Server"), "{what}: {m}"),
         other => panic!("{what}: {other:?}"),
     };
-    unsupported("console", session.open_console(Some(&db)).await.err());
+    unsupported("reader", session.open_reader(Some(&db)).await.err());
     unsupported("indexes", session.indexes(&orders).await.err());
     unsupported("foreign keys", session.foreign_keys(&orders).await.err());
     unsupported("unique keys", session.unique_keys(&orders).await.err());

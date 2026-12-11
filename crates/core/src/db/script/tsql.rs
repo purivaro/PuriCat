@@ -13,12 +13,59 @@ use crate::model::Engine;
 /// counting as a read; some are not reserved words, so a column of that name (unbracketed)
 /// costs a confirmation on Production, and nothing more.
 const STATEMENTS: &[&str] = &[
-    "ADD", "ALTER", "BACKUP", "BEGIN", "BREAK", "BULK", "CHECKPOINT", "CLOSE", "COMMIT",
-    "CONTINUE", "CREATE", "DBCC", "DEALLOCATE", "DECLARE", "DELETE", "DENY", "DISABLE", "DROP",
-    "ENABLE", "EXEC", "EXECUTE", "GET", "GOTO", "GRANT", "IF", "INSERT", "KILL", "MERGE", "MOVE",
-    "OPEN", "PRINT", "RAISERROR", "READTEXT", "RECEIVE", "RECONFIGURE", "RESTORE", "RETURN",
-    "REVERT", "REVOKE", "ROLLBACK", "SAVE", "SEND", "SET", "SETUSER", "SHUTDOWN", "THROW",
-    "TRUNCATE", "UPDATE", "UPDATETEXT", "USE", "WAITFOR", "WHILE", "WRITETEXT",
+    "ADD",
+    "ALTER",
+    "BACKUP",
+    "BEGIN",
+    "BREAK",
+    "BULK",
+    "CHECKPOINT",
+    "CLOSE",
+    "COMMIT",
+    "CONTINUE",
+    "CREATE",
+    "DBCC",
+    "DEALLOCATE",
+    "DECLARE",
+    "DELETE",
+    "DENY",
+    "DISABLE",
+    "DROP",
+    "ENABLE",
+    "EXEC",
+    "EXECUTE",
+    "GET",
+    "GOTO",
+    "GRANT",
+    "IF",
+    "INSERT",
+    "KILL",
+    "MERGE",
+    "MOVE",
+    "OPEN",
+    "PRINT",
+    "RAISERROR",
+    "READTEXT",
+    "RECEIVE",
+    "RECONFIGURE",
+    "RESTORE",
+    "RETURN",
+    "REVERT",
+    "REVOKE",
+    "ROLLBACK",
+    "SAVE",
+    "SEND",
+    "SET",
+    "SETUSER",
+    "SHUTDOWN",
+    "THROW",
+    "TRUNCATE",
+    "UPDATE",
+    "UPDATETEXT",
+    "USE",
+    "WAITFOR",
+    "WHILE",
+    "WRITETEXT",
 ];
 
 /// Words that write even inside a `SELECT`: `SELECT … INTO` makes a table, and the `OPEN…`
@@ -34,18 +81,62 @@ const DDL: &[&str] = &[
 /// Words of a batch that PuriCat must not wrap in a transaction of its own: a procedure may
 /// end that transaction itself, and these statements cannot run inside one or act outside it.
 const OUTSIDE: &[&str] = &[
-    "EXEC", "EXECUTE", "BACKUP", "RESTORE", "DBCC", "KILL", "RECONFIGURE", "SHUTDOWN",
-    "CHECKPOINT", "DATABASE", "FULLTEXT", "BULK",
+    "EXEC",
+    "EXECUTE",
+    "BACKUP",
+    "RESTORE",
+    "DBCC",
+    "KILL",
+    "RECONFIGURE",
+    "SHUTDOWN",
+    "CHECKPOINT",
+    "DATABASE",
+    "FULLTEXT",
+    "BULK",
 ];
 
 /// Words that start a statement and so end the one before them, for finding a `WHERE`
 /// (`SET` and `WITH` are handled where they are met).
 const STARTS: &[&str] = &[
-    "SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "CREATE", "ALTER", "DROP", "TRUNCATE",
-    "EXEC", "EXECUTE", "DECLARE", "IF", "WHILE", "BEGIN", "PRINT", "RAISERROR", "THROW",
-    "RETURN", "WAITFOR", "USE", "GRANT", "REVOKE", "DENY", "COMMIT", "ROLLBACK", "SAVE",
-    "BACKUP", "RESTORE", "DBCC", "KILL", "OPEN", "CLOSE", "FETCH", "DEALLOCATE", "GOTO",
-    "BREAK", "CONTINUE", "BULK",
+    "SELECT",
+    "INSERT",
+    "UPDATE",
+    "DELETE",
+    "MERGE",
+    "CREATE",
+    "ALTER",
+    "DROP",
+    "TRUNCATE",
+    "EXEC",
+    "EXECUTE",
+    "DECLARE",
+    "IF",
+    "WHILE",
+    "BEGIN",
+    "PRINT",
+    "RAISERROR",
+    "THROW",
+    "RETURN",
+    "WAITFOR",
+    "USE",
+    "GRANT",
+    "REVOKE",
+    "DENY",
+    "COMMIT",
+    "ROLLBACK",
+    "SAVE",
+    "BACKUP",
+    "RESTORE",
+    "DBCC",
+    "KILL",
+    "OPEN",
+    "CLOSE",
+    "FETCH",
+    "DEALLOCATE",
+    "GOTO",
+    "BREAK",
+    "CONTINUE",
+    "BULK",
 ];
 
 struct Word {
@@ -84,7 +175,10 @@ fn tokens(sql: &str) -> Vec<Token> {
 /// and a `--` comment? Returns the count's text when there is one.
 fn go_line(sql: &str, start: usize, end: usize) -> Option<Option<&str>> {
     let line_start = sql[..start].rfind('\n').map_or(0, |n| n + 1);
-    if !sql[line_start..start].chars().all(|c| c == ' ' || c == '\t') {
+    if !sql[line_start..start]
+        .chars()
+        .all(|c| c == ' ' || c == '\t')
+    {
         return None;
     }
     let rest = &sql[end..];
@@ -110,7 +204,9 @@ fn separators(sql: &str) -> Vec<(usize, usize, Option<String>)> {
             continue;
         }
         if let Some(count) = go_line(sql, word.start, word.end) {
-            let line_end = sql[word.end..].find('\n').map_or(sql.len(), |n| word.end + n);
+            let line_end = sql[word.end..]
+                .find('\n')
+                .map_or(sql.len(), |n| word.end + n);
             out.push((word.start, line_end, count.map(str::to_string)));
         }
     }
@@ -329,6 +425,41 @@ fn has_where(sql: &str, tokens: &[Token], i: usize) -> bool {
     false
 }
 
+/// How many queries a reading batch holds: its `SELECT`s outside parentheses, those joined
+/// by `UNION`, `EXCEPT` or `INTERSECT` counted once, or its statements between semicolons,
+/// whichever is more. A query tab cuts a single query off at its row limit; a batch of
+/// several is read to its end, so that the queries after a long one still run.
+pub fn queries(text: &str) -> usize {
+    let (mut selects, mut statements, mut words) = (0, 0, 0);
+    let mut previous = String::new();
+    for token in tokens(text) {
+        match token {
+            Token::Word(word) => {
+                words += 1;
+                if word.depth > 0 {
+                    continue;
+                }
+                let joined = matches!(previous.as_str(), "UNION" | "ALL" | "EXCEPT" | "INTERSECT");
+                if word.text == "SELECT" && !joined {
+                    selects += 1;
+                }
+                previous = word.text;
+            }
+            Token::End => {
+                if words > 0 {
+                    statements += 1;
+                }
+                words = 0;
+                previous.clear();
+            }
+        }
+    }
+    if words > 0 {
+        statements += 1;
+    }
+    selects.max(statements)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,7 +481,8 @@ mod tests {
 
     #[test]
     fn a_script_is_split_into_batches_on_go_lines_only() {
-        let sql = "SELECT 1; SELECT 2\nGO\n  go  -- the second\nSELECT 'GO'\n/*\nGO\n*/ SELECT 3\nGO";
+        let sql =
+            "SELECT 1; SELECT 2\nGO\n  go  -- the second\nSELECT 'GO'\n/*\nGO\n*/ SELECT 3\nGO";
         assert_eq!(
             texts(sql),
             ["SELECT 1; SELECT 2", "SELECT 'GO'\n/*\nGO\n*/ SELECT 3"]
@@ -365,14 +497,18 @@ mod tests {
         assert_eq!(texts("SELECT 1\r\nGO\r\nSELECT 2\r\n").len(), 2);
         // A batch of comments only is not a statement.
         assert_eq!(texts("-- nothing\nGO\nSELECT 1"), ["SELECT 1"]);
-        let second = &super::super::split(Engine::Sqlserver, "SELECT 1\nGO\n\n  -- why\n  SELECT 2")[1];
+        let second =
+            &super::super::split(Engine::Sqlserver, "SELECT 1\nGO\n\n  -- why\n  SELECT 2")[1];
         assert_eq!(second.start, 15);
         assert_eq!(second.body, 24);
     }
 
     #[test]
     fn a_go_with_a_count_is_found_with_its_line() {
-        assert_eq!(repeated_batch("SELECT 1\nGO\nINSERT t DEFAULT VALUES\nGO 5 -- five\n"), Some((4, "GO 5 -- five".into())));
+        assert_eq!(
+            repeated_batch("SELECT 1\nGO\nINSERT t DEFAULT VALUES\nGO 5 -- five\n"),
+            Some((4, "GO 5 -- five".into()))
+        );
         assert_eq!(repeated_batch("SELECT 1\nGO\n"), None);
         assert_eq!(repeated_batch("SELECT 'GO 5'"), None);
     }
@@ -416,13 +552,28 @@ mod tests {
     fn a_batch_is_classified_by_everything_in_it() {
         assert_eq!(kind("UPDATE t SET a = 1 WHERE id = 2"), Kind::Dml);
         assert_eq!(kind("INSERT t VALUES (1) SELECT @@IDENTITY"), Kind::Dml);
-        assert_eq!(kind("MERGE t USING s ON t.id = s.id WHEN MATCHED THEN DELETE;"), Kind::Dml);
-        assert_eq!(kind("DELETE FROM t OUTPUT deleted.* WHERE a = 1"), Kind::Dml);
+        assert_eq!(
+            kind("MERGE t USING s ON t.id = s.id WHEN MATCHED THEN DELETE;"),
+            Kind::Dml
+        );
+        assert_eq!(
+            kind("DELETE FROM t OUTPUT deleted.* WHERE a = 1"),
+            Kind::Dml
+        );
         assert_eq!(kind("USE shop; UPDATE t SET a = 1 WHERE b = 2"), Kind::Dml);
-        assert_eq!(kind("SET IDENTITY_INSERT t ON INSERT t (id) VALUES (1)"), Kind::Dml);
-        assert_eq!(kind("CREATE TABLE #t (a int) INSERT #t VALUES (1)"), Kind::Dml);
+        assert_eq!(
+            kind("SET IDENTITY_INSERT t ON INSERT t (id) VALUES (1)"),
+            Kind::Dml
+        );
+        assert_eq!(
+            kind("CREATE TABLE #t (a int) INSERT #t VALUES (1)"),
+            Kind::Dml
+        );
         // The user's own transaction, a procedure, or what cannot run in a transaction.
-        assert_eq!(kind("BEGIN TRAN UPDATE t SET a = 1 WHERE b = 2"), Kind::Other);
+        assert_eq!(
+            kind("BEGIN TRAN UPDATE t SET a = 1 WHERE b = 2"),
+            Kind::Other
+        );
         assert_eq!(kind("UPDATE t SET a = 1 WHERE b = 2 EXEC p"), Kind::Other);
         assert_eq!(kind("BULK INSERT t FROM 'x.csv'"), Kind::Other);
         assert_eq!(kind("refresh_totals 5"), Kind::Other);
@@ -436,7 +587,10 @@ mod tests {
         // A definition: its body does not run when it is made.
         let procedure = "CREATE OR ALTER PROCEDURE p AS BEGIN DELETE FROM t; DROP TABLE u END";
         assert_eq!(classify(procedure), (Kind::Ddl, None));
-        assert_eq!(classify("CREATE TRIGGER tr ON t AFTER INSERT, UPDATE AS UPDATE t SET a = 1"), (Kind::Ddl, None));
+        assert_eq!(
+            classify("CREATE TRIGGER tr ON t AFTER INSERT, UPDATE AS UPDATE t SET a = 1"),
+            (Kind::Ddl, None)
+        );
         assert_eq!(classify("alter view v as select 1 as a"), (Kind::Ddl, None));
     }
 
@@ -454,23 +608,35 @@ mod tests {
         assert!(danger("DELETE FROM t WHERE a = 1 DELETE FROM u").is_some());
         assert!(danger("UPDATE t SET a = 1; SELECT 1 WHERE 1 = 1").is_some());
         assert!(danger("UPDATE t SET a = 1 SET @x = 1 SELECT 1 WHERE 1 = 1").is_some());
-        assert!(danger("UPDATE t SET a = 1 WITH c AS (SELECT 1 AS b WHERE 1 = 1) SELECT * FROM c").is_some());
+        assert!(
+            danger("UPDATE t SET a = 1 WITH c AS (SELECT 1 AS b WHERE 1 = 1) SELECT * FROM c")
+                .is_some()
+        );
         assert!(danger("IF @x = 1 UPDATE t SET a = 1 ELSE DELETE FROM t WHERE b = 2").is_some());
         // Not a statement that changes rows.
         assert!(danger("MERGE t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = s.a WHEN NOT MATCHED BY SOURCE THEN DELETE;").is_none());
         assert!(danger("GRANT SELECT, UPDATE ON t TO someone").is_none());
         assert!(danger("UPDATE STATISTICS t").is_none());
-        assert!(danger("ALTER TABLE t ADD CONSTRAINT f FOREIGN KEY (a) REFERENCES u (a) ON DELETE CASCADE").is_none());
+        assert!(danger(
+            "ALTER TABLE t ADD CONSTRAINT f FOREIGN KEY (a) REFERENCES u (a) ON DELETE CASCADE"
+        )
+        .is_none());
     }
 
     #[test]
     fn drops_and_truncates_are_flagged() {
-        assert_eq!(danger("DROP TABLE t"), Some("Drops an object, with everything in it"));
+        assert_eq!(
+            danger("DROP TABLE t"),
+            Some("Drops an object, with everything in it")
+        );
         assert_eq!(
             danger("IF OBJECT_ID('t') IS NOT NULL DROP TABLE t"),
             Some("Drops an object, with everything in it")
         );
-        assert_eq!(danger("TRUNCATE TABLE t"), Some("Removes every row of the table"));
+        assert_eq!(
+            danger("TRUNCATE TABLE t"),
+            Some("Removes every row of the table")
+        );
         assert_eq!(
             danger("ALTER TABLE t DROP COLUMN c"),
             Some("Drops part of an object (a column, constraint or index)")
@@ -489,7 +655,10 @@ mod tests {
         assert_eq!(kind("SELECT [update], [a]]b] FROM t"), Kind::Read);
         assert_eq!(kind("SELECT @delete, @@ROWCOUNT FROM #update"), Kind::Read);
         assert_eq!(kind("SELECT \"delete\" FROM t"), Kind::Read);
-        assert_eq!(kind("SELECT N'it''s' FROM t /* nested /* DELETE */ still */"), Kind::Read);
+        assert_eq!(
+            kind("SELECT N'it''s' FROM t /* nested /* DELETE */ still */"),
+            Kind::Read
+        );
         // A backslash escapes nothing in T-SQL.
         assert_eq!(kind("SELECT 'a\\' DELETE FROM t"), Kind::Dml);
     }
@@ -501,8 +670,29 @@ mod tests {
             super::super::ParamValue::Text("ภาษาไทย 'x'".into()),
         )]);
         assert_eq!(
-            super::super::bind(Engine::Sqlserver, "SELECT * FROM t WHERE n = :name AND s = SCHEMA::x", &values).unwrap(),
+            super::super::bind(
+                Engine::Sqlserver,
+                "SELECT * FROM t WHERE n = :name AND s = SCHEMA::x",
+                &values
+            )
+            .unwrap(),
             "SELECT * FROM t WHERE n = N'ภาษาไทย ''x''' AND s = SCHEMA::x"
         );
+    }
+    #[test]
+    fn counts_the_queries_of_a_reading_batch() {
+        assert_eq!(queries("SELECT * FROM t"), 1);
+        assert_eq!(queries("SELECT a FROM t UNION ALL SELECT a FROM u"), 1);
+        assert_eq!(queries("SELECT a FROM t EXCEPT SELECT a FROM u;"), 1);
+        assert_eq!(
+            queries("WITH x AS (SELECT 1 AS a), y AS (SELECT 2 AS a) SELECT * FROM x"),
+            1
+        );
+        assert_eq!(queries("SELECT (SELECT MAX(a) FROM u) FROM t"), 1);
+        assert_eq!(queries("SELECT 1 SELECT 2"), 2);
+        assert_eq!(queries("SELECT 1; SELECT 2"), 2);
+        assert_eq!(queries("(SELECT 1) UNION (SELECT 2)"), 1);
+        assert_eq!(queries("(SELECT 1); (SELECT 2)"), 2);
+        assert_eq!(queries("SELECT ';' -- SELECT\n"), 1);
     }
 }
