@@ -1794,12 +1794,20 @@ pub async fn agent_send(
 
 /// The user approved a proposal: PuriCat runs it, on a connection of its own, with the
 /// console's impact guard. `lift_limit` runs what the guard held back, without the limit.
+/// A proposal from the Claude Code link runs only while what it needs is still shared.
 #[tauri::command]
 pub async fn agent_proposal_run(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     id: String,
     lift_limit: bool,
 ) -> Result<RunOutcome> {
+    if crate::link::withdraw_stale(&app, &state, Some(&id)).await {
+        return Err(Error::Invalid(
+            "This proposal was withdrawn: what it needs is no longer shared with Claude Code"
+                .into(),
+        ));
+    }
     let proposal = {
         let mut proposals = state.proposals.lock().unwrap();
         let proposal = proposals.get_mut(&id).ok_or_else(|| {
@@ -1813,7 +1821,17 @@ pub async fn agent_proposal_run(
         proposal.running = true;
         proposal.clone()
     };
+    let from_link = crate::link::proposal_starts(&app, &state, &id);
     let result = run_proposal(&state, &id, &proposal, lift_limit).await;
+    if let Some(before) = from_link {
+        let failed = result.as_ref().err().map(|e| e.to_string());
+        let report = match (&result, &failed) {
+            (Ok(outcome), _) => Ok(outcome),
+            (Err(_), Some(why)) => Err(why.as_str()),
+            (Err(_), None) => Err(""),
+        };
+        crate::link::proposal_ran(&app, &state, &id, before, lift_limit, report);
+    }
     let mut proposals = state.proposals.lock().unwrap();
     match &result {
         // Held back by the guard: it stays, so the user can run the rest without the limit.
@@ -1927,7 +1945,11 @@ async fn run_proposal(
 
 /// The user turned a proposal down (or cleared the conversation it belonged to).
 #[tauri::command]
-pub async fn agent_proposal_reject(state: State<'_, AppState>, id: String) -> Result<()> {
+pub async fn agent_proposal_reject(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<()> {
     let proposal = {
         let mut proposals = state.proposals.lock().unwrap();
         if proposals.get(&id).is_some_and(|p| p.running) {
@@ -1935,6 +1957,7 @@ pub async fn agent_proposal_reject(state: State<'_, AppState>, id: String) -> Re
         }
         proposals.remove(&id)
     };
+    crate::link::proposal_rejected(&app, &state, &id);
     if let Some(proposal) = proposal {
         audit(
             &state,

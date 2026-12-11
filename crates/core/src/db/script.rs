@@ -582,6 +582,23 @@ pub fn is_temporary_ddl(engine: Engine, statement: &str) -> bool {
     second
 }
 
+/// The first `count` words of a statement, upper-cased, read the way the server reads it:
+/// comments and strings are not words.
+pub fn leading_words(engine: Engine, statement: &str, count: usize) -> Vec<String> {
+    let mut words = Vec::new();
+    scan(
+        engine,
+        statement,
+        |w, _, _| {
+            if words.len() < count {
+                words.push(w.to_ascii_uppercase());
+            }
+        },
+        |_| {},
+    );
+    words
+}
+
 /// Does a transaction-control statement leave the session inside a transaction?
 /// `None` when the statement does not change that (SAVEPOINT, ROLLBACK TO, ...).
 ///

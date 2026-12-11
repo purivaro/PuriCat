@@ -223,6 +223,7 @@ function SentContext({ context }: { context: string | null | undefined }) {
  * its card.
  */
 function AnswerBody({ turn, target }: { turn: ChatTurn; target: ChatTarget | null }) {
+  const decide = useAgent((s) => s.decide);
   const marks: ({ at: number; step: ToolStep } | { at: number; proposal: ChatProposal })[] = [
     ...(turn.steps ?? []).filter((s) => s.name !== "propose_sql" || s.status === "error").map((step) => ({ at: step.at, step })),
     ...(turn.proposals ?? []).map((proposal) => ({ at: proposal.at, proposal })),
@@ -247,7 +248,7 @@ function AnswerBody({ turn, target }: { turn: ChatTurn; target: ChatTarget | nul
     if ("step" in mark) group.push(mark.step);
     else {
       flush();
-      parts.push(<ProposalCard key={mark.proposal.id} proposal={mark.proposal} target={target} />);
+      parts.push(<ProposalCard key={mark.proposal.id} proposal={mark.proposal} target={target} decide={decide} />);
     }
   }
   flush();

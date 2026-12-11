@@ -943,6 +943,39 @@ export interface LinkStatus {
   asking: LinkAsking[];
   declined: string[];
   callCount: number;
+  /** Proposals of this run, most recent first. */
+  proposals: LinkProposal[];
+}
+
+/** Where a proposal from the Claude Code link is (ADR 0033, slice 3). */
+export type LinkProposalState = "pending" | "running" | "heldBack" | "ran" | "failed" | "rejected" | "withdrawn";
+
+/** SQL a Claude Code session proposed through the link, kept by the backend until the person decides. */
+export interface LinkProposal {
+  id: string;
+  at: number;
+  /** Who proposed it, as the client said: a label, not a proof. */
+  client: string;
+  folder: string;
+  connectionId: string;
+  connection: string;
+  database: string;
+  sql: string;
+  reason: string | null;
+  statements: SqlStatement[];
+  state: LinkProposalState;
+  /** What running it did, the statements before a held-back one included. */
+  outcome: RunOutcome | null;
+  /** Why an approval ran nothing, or why it was withdrawn. */
+  note: string | null;
+}
+
+/** Sent when a proposal arrives through the link. */
+export interface LinkProposed {
+  id: string;
+  connection: string;
+  database: string;
+  folder: string;
 }
 
 /**

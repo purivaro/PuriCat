@@ -31,7 +31,7 @@ import { ViewDialog } from "./features/schema/ViewDialog";
 import { UpdateDialog } from "./features/updates/UpdateDialog";
 import i18n from "./i18n";
 import { errorMessage, ipc } from "./lib/ipc";
-import type { LinkShowRequest } from "./lib/types";
+import type { LinkProposed, LinkShowRequest } from "./lib/types";
 import { newQueryTarget } from "./lib/newQuery";
 import { useConnections } from "./stores/connections";
 import { useLink } from "./stores/link";
@@ -245,9 +245,20 @@ export default function App() {
       }
       void ipc.linkShown(payload.id, title, error);
     });
+    // A proposal: the person hears of it wherever they are, and decides in the link panel.
+    const proposed = listen<LinkProposed>("link-proposed", ({ payload }) => {
+      const folder = payload.folder.split("/").filter(Boolean).pop() ?? payload.folder;
+      toast(i18n.t("link.proposalArrived", { folder }), {
+        id: `link-proposal-${payload.id}`,
+        description: i18n.t("link.proposalArrivedWhere", { connection: payload.connection, database: payload.database }),
+        duration: 20_000,
+        action: { label: i18n.t("link.proposalReview"), onClick: () => useLink.getState().setOpen(true) },
+      });
+    });
     return () => {
       void changed.then((off) => off());
       void shown.then((off) => off());
+      void proposed.then((off) => off());
     };
   }, []);
 

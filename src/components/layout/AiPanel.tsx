@@ -8,7 +8,7 @@ import { cn } from "../../lib/cn";
 import { ipc } from "../../lib/ipc";
 import type { AiProvider, CliStatus } from "../../lib/types";
 import { useAgent } from "../../stores/agent";
-import { useLink } from "../../stores/link";
+import { useLink, waitingProposals } from "../../stores/link";
 import { IconButton, Segmented, Spinner } from "../ui/primitives";
 
 const SIGN_IN_COMMAND: Record<AiProvider, string> = { claude: "claude auth login", codex: "codex login" };
@@ -43,6 +43,7 @@ export function AiPanel() {
   const [checking, setChecking] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
   const linkOn = useLink((s) => !!s.status?.running);
+  const waiting = useLink((s) => waitingProposals(s.status));
 
   const check = useCallback(() => {
     setChecking(true);
@@ -71,10 +72,23 @@ export function AiPanel() {
           <History className="size-4" />
         </IconButton>
         <span data-link-open className="relative">
-          <IconButton label={t("link.title")} active={linkOn} onClick={() => useLink.getState().setOpen(true)}>
+          <IconButton
+            label={waiting > 0 ? t("link.titleWaiting", { count: waiting }) : t("link.title")}
+            active={linkOn}
+            onClick={() => useLink.getState().setOpen(true)}
+          >
             <Cable className="size-4" />
           </IconButton>
-          {linkOn && <span className="pointer-events-none absolute top-1 right-1 size-1.5 rounded-full bg-ok ring-2 ring-surface" />}
+          {waiting > 0 ? (
+            <span
+              data-link-waiting={waiting}
+              className="pointer-events-none absolute -top-0.5 -right-0.5 flex h-3.5 min-w-3.5 items-center justify-center rounded-full bg-warn px-1 text-[9px] leading-none font-bold text-white ring-2 ring-surface"
+            >
+              {waiting}
+            </span>
+          ) : (
+            linkOn && <span className="pointer-events-none absolute top-1 right-1 size-1.5 rounded-full bg-ok ring-2 ring-surface" />
+          )}
         </span>
         <IconButton label={t("ai.recheck")} disabled={checking} onClick={check}>
           <RefreshCw className={cn("size-3.5", checking && "animate-spin")} />
