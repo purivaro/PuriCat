@@ -1,5 +1,8 @@
 [workspace]
 members = ["crates/core", "src-tauri"]
+# A copy of a dependency with PuriCat's changes (vendor/tiberius/PURICAT.md): built as a
+# dependency, not linted, formatted or tested as part of this workspace.
+exclude = ["vendor"]
 resolver = "2"
 
 [workspace.package]
@@ -24,3 +27,7 @@ debug = false
 codegen-units = 1
 lto = "thin"
 strip = true
+
+[patch.crates-io]
+# The SQL Server driver, copied so that PuriCat can carry changes (vendor/tiberius/PURICAT.md).
+tiberius = { path = "vendor/tiberius" }
