@@ -25,15 +25,25 @@ export function fullPlace(c: ConnectionProfile): string {
   return `${ssh}${c.username}@${c.host}:${c.port}`;
 }
 
-/** The database a new query tab starts on. `null`: none is selected (MySQL without a default). */
+/**
+ * The database a new query tab starts on. `null`: none is selected, and the server's default
+ * applies (MySQL without a default, the login's own database on SQL Server).
+ */
 export function homeDatabase(c: ConnectionProfile, hasSchemas: boolean): string | null {
   if (c.engine === "sqlite") return SQLITE_MAIN;
+  if (c.engine === "sqlserver") return c.database ?? null;
   return c.database ?? (hasSchemas ? "postgres" : null);
 }
 
+/** The schema a query tab completes names from: PostgreSQL's `public`, SQL Server's `dbo`. */
+export function homeSchema(engine: Engine): string | null {
+  return engine === "postgres" ? "public" : engine === "sqlserver" ? "dbo" : null;
+}
+
 /**
- * SQL Server connects, browses and reads rows so far (ADR 0032): no query tabs, edits,
- * changes to structure, accounts, sessions, backups, find, compare, copying or AI tools yet.
+ * SQL Server connects, browses, reads rows and runs query tabs so far (ADR 0032, ADR 0034):
+ * no edits, changes to structure, accounts, sessions, backups, find, compare, copying or AI
+ * tools yet.
  */
 export function browseOnly(engine: Engine): boolean {
   return engine === "sqlserver";

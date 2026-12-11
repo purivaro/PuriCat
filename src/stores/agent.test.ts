@@ -115,6 +115,7 @@ describe("agent chat store", () => {
       kind: "dml" as const,
       status,
       results: [],
+      notices: [],
       rowsAffected,
       message,
       elapsedMs: 1,

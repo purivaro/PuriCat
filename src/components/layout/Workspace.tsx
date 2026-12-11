@@ -7,7 +7,6 @@ import { toast } from "sonner";
 import { TableTabView } from "../../features/table/TableTab";
 import { WelcomeTab } from "../../features/welcome/WelcomeTab";
 import { cn } from "../../lib/cn";
-import { browseOnly } from "../../lib/connection";
 import { errorMessage, ipc } from "../../lib/ipc";
 import { newQueryTarget } from "../../lib/newQuery";
 import { useConnections } from "../../stores/connections";
@@ -135,9 +134,7 @@ function NewQueryButton() {
   const tabs = useWorkspace((s) => s.tabs);
   const activeId = useWorkspace((s) => s.activeId);
   const sessions = useConnections((s) => s.sessions);
-  const open = useConnections((s) => s.connections).filter((c) => sessions[c.id]?.status === "connected");
-  // SQL Server has no query tab yet.
-  const connected = open.filter((c) => !browseOnly(c.engine));
+  const connected = useConnections((s) => s.connections).filter((c) => sessions[c.id]?.status === "connected");
   const target = newQueryTarget(
     tabs,
     activeId,
@@ -148,7 +145,7 @@ function NewQueryButton() {
   if (target || connected.length === 0) {
     return (
       <QueryButton
-        onClick={() => (target ? openSql(target.connectionId, target.database) : toast.info(t(open.length > 0 ? "sql.browseOnly" : "sql.needConnection")))}
+        onClick={() => (target ? openSql(target.connectionId, target.database) : toast.info(t("sql.needConnection")))}
       />
     );
   }

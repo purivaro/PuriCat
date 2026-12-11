@@ -56,5 +56,8 @@ describe("the database a query tab starts on", () => {
     expect(homeDatabase({ ...base, database: "shop" }, false)).toBe("shop");
     expect(homeDatabase({ ...base, engine: "postgres" }, true)).toBe("postgres");
     expect(homeDatabase(file, false)).toBe("main");
+    // SQL Server has schemas, but no database called postgres: the login's own applies.
+    expect(homeDatabase({ ...base, engine: "sqlserver" }, true)).toBeNull();
+    expect(homeDatabase({ ...base, engine: "sqlserver", database: "shop" }, true)).toBe("shop");
   });
 });

@@ -428,7 +428,7 @@ function Databases({ connection, query }: { connection: ConnectionView; query: s
   const schemas = useConnections((s) => s.schemas);
   const { toggle, loadDatabases, loadSchemas, loadObjects } = useConnections.getState();
   const hasSchemas = session.status === "connected" && session.info.capabilities.schemas;
-  // SQL Server is browsed and read only in this version.
+  // SQL Server is browsed, read and queried only in this version.
   const browse = browseOnly(connection.engine);
   const manageable = connection.engine !== "sqlite" && !browse;
 
@@ -479,16 +479,12 @@ function Databases({ connection, query }: { connection: ConnectionView; query: s
               }}
               menu={
                 <>
-                  {!browse && (
-                    <>
-                      <ContextMenu.Item className={menuItemClass} onSelect={() => useWorkspace.getState().openSql(connection.id, db.name)}>
-                        <TerminalSquare className="size-3.5" /> {t("sql.newQuery")}
-                      </ContextMenu.Item>
-                      <ContextMenu.Item className={menuItemClass} onSelect={() => openSqlFile(connection.id, db.name)}>
-                        <FileCode2 className="size-3.5" /> {t("explorer.openSqlFile")}
-                      </ContextMenu.Item>
-                    </>
-                  )}
+                  <ContextMenu.Item className={menuItemClass} onSelect={() => useWorkspace.getState().openSql(connection.id, db.name)}>
+                    <TerminalSquare className="size-3.5" /> {t("sql.newQuery")}
+                  </ContextMenu.Item>
+                  <ContextMenu.Item className={menuItemClass} onSelect={() => openSqlFile(connection.id, db.name)}>
+                    <FileCode2 className="size-3.5" /> {t("explorer.openSqlFile")}
+                  </ContextMenu.Item>
                   {!db.system && !browse && (
                     <ContextMenu.Item className={menuItemClass} onSelect={() => useUi.getState().askFind({ connection, database: db.name, schema: null })}>
                       <TextSearch className="size-3.5" /> {t("find.menu")}
@@ -538,7 +534,7 @@ function Databases({ connection, query }: { connection: ConnectionView; query: s
                       )}
                     </>
                   )}
-                  {!browse && <ContextMenu.Separator className={menuSeparatorClass} />}
+                  <ContextMenu.Separator className={menuSeparatorClass} />
                   <ContextMenu.Item
                     className={menuItemClass}
                     onSelect={() => void clipboard.write(db.name).then(() => toast.success(t("common.copied")))}
@@ -586,7 +582,7 @@ function ConnectionNode({ connection, query }: { connection: ConnectionView; que
   const { openConnectionDialog, askDelete } = useUi.getState();
   const connected = session.status === "connected";
   const open = expandedFlag && session.status !== "idle";
-  // SQL Server is browsed and read only in this version.
+  // SQL Server is browsed, read and queried only in this version.
   const tools = connected && !browseOnly(connection.engine);
 
   const openNode = async () => {
@@ -635,7 +631,7 @@ function ConnectionNode({ connection, query }: { connection: ConnectionView; que
                 <Plug className="size-3.5" /> {t("explorer.connect")}
               </ContextMenu.Item>
             )}
-            {tools && (
+            {connected && (
               <ContextMenu.Item className={menuItemClass} onSelect={() => useWorkspace.getState().openSql(connection.id, null)}>
                 <TerminalSquare className="size-3.5" /> {t("sql.newQuery")}
                 <span className="ml-auto pl-4 text-xs text-fg-subtle">⌘T</span>
@@ -647,7 +643,7 @@ function ConnectionNode({ connection, query }: { connection: ConnectionView; que
                 <DatabaseZap className="size-3.5" /> {t("schema.newDatabase")}
               </ContextMenu.Item>
             )}
-            {tools && (
+            {connected && (
               <ContextMenu.Item className={menuItemClass} onSelect={() => openSqlFile(connection.id, null)}>
                 <FileCode2 className="size-3.5" /> {t("explorer.openSqlFile")}
               </ContextMenu.Item>

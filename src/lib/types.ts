@@ -393,6 +393,8 @@ export interface StatementOutcome {
   results: ResultPreview[];
   rowsAffected: number | null;
   message: string | null;
+  /** What the server printed or warned while it ran (SQL Server's `PRINT`), in order. */
+  notices: string[];
   elapsedMs: number;
 }
 
