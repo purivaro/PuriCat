@@ -283,6 +283,8 @@ export const ipc = {
   /** `level` null: not shared. */
   linkSetShare: (connectionId: string, level: LinkLevel | null) =>
     invoke<LinkStatus>("link_set_share", { connectionId, level: level ?? "none" }),
+  /** The databases of a connection that can be reached, by exact name. */
+  linkSetDatabases: (connectionId: string, databases: string[]) => invoke<LinkStatus>("link_set_databases", { connectionId, databases }),
   linkAllowFolder: (folder: string) => invoke<LinkStatus>("link_allow_folder", { folder }),
   linkDeclineFolder: (folder: string) => invoke<LinkStatus>("link_decline_folder", { folder }),
   linkForgetFolder: (folder: string) => invoke<LinkStatus>("link_forget_folder", { folder }),

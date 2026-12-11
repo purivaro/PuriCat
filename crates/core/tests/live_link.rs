@@ -40,7 +40,31 @@ struct App {
     engine: Engine,
     level: Mutex<Level>,
     environment: Mutex<Environment>,
+    /// The databases ticked.
+    databases: Vec<String>,
     seen: Mutex<Vec<(String, String, String)>>,
+    /// Each answer: the tool, whether it was refused, and its text.
+    replies: Mutex<Vec<(String, bool, String)>>,
+}
+
+impl App {
+    fn new(
+        session: Arc<Session>,
+        engine: Engine,
+        level: Level,
+        environment: Environment,
+        databases: &[&str],
+    ) -> Arc<App> {
+        Arc::new(App {
+            session,
+            engine,
+            level: Mutex::new(level),
+            environment: Mutex::new(environment),
+            databases: databases.iter().map(|d| d.to_string()).collect(),
+            seen: Mutex::new(Vec::new()),
+            replies: Mutex::new(Vec::new()),
+        })
+    }
 }
 
 impl Handler for App {
@@ -55,18 +79,23 @@ impl Handler for App {
             name: "Shop DB".into(),
             engine: self.engine,
             environment: *self.environment.lock().unwrap(),
-            database: None,
+            databases: self.databases.clone(),
             level: *self.level.lock().unwrap(),
             session: Some(self.session.clone()),
         }];
-        link::run_tool(
+        let output = link::run_tool(
             &shared,
             &request.tool,
             &request.arguments,
             Arc::new(AtomicBool::new(false)),
         )
-        .await
-        .into()
+        .await;
+        self.replies.lock().unwrap().push((
+            request.tool.clone(),
+            output.is_error,
+            output.text.clone(),
+        ));
+        output.into()
     }
 }
 
@@ -139,13 +168,13 @@ async fn scenario<F, Fut>(
     Fut: std::future::Future<Output = i64>,
 {
     let (dir, socket) = socket_path();
-    let app = Arc::new(App {
-        session: session_,
+    let app = App::new(
+        session_,
         engine,
-        level: Mutex::new(Level::Rows),
-        environment: Mutex::new(Environment::Development),
-        seen: Mutex::new(Vec::new()),
-    });
+        Level::Rows,
+        Environment::Development,
+        &[database],
+    );
     let listener = Listener::open(&socket, app.clone()).unwrap();
     let connection = json!("Shop DB");
     let mut on_table = json!({ "connection": connection, "database": database, "table": "items" });
@@ -180,6 +209,15 @@ async fn scenario<F, Fut>(
                 "propose_sql",
                 json!({ "connection": connection, "sql": "DROP TABLE items" }),
             ),
+            // A database that was not ticked, whether or not it exists.
+            (
+                "list_tables",
+                json!({ "connection": connection, "database": "postgres" }),
+            ),
+            (
+                "run_select",
+                json!({ "connection": connection, "database": "mysql", "sql": "SELECT 1" }),
+            ),
         ],
     )
     .await;
@@ -191,7 +229,12 @@ async fn scenario<F, Fut>(
     ok(0, "\"Shop DB\": ");
     ok(0, "structure and rows, open in PuriCat");
     assert!(!results[0].1.contains("127.0.0.1"), "{}", results[0].1);
-    ok(1, database);
+    // Only the ticked database is named, out of all the server has.
+    assert_eq!(
+        results[1],
+        (false, format!("Shared databases: {database}")),
+        "the list of databases"
+    );
     ok(2, "items (table)");
     ok(3, "name ");
     ok(3, "Primary key: id");
@@ -200,6 +243,16 @@ async fn scenario<F, Fut>(
     ok(6, "n\n2\n");
     // The bridge does not offer it, so it never reaches the app.
     assert_eq!(results[7], (true, "Unknown tool".to_string()));
+    for (i, name) in [(8, "postgres"), (9, "mysql")] {
+        assert!(
+            results[i].0
+                && results[i]
+                    .1
+                    .contains(&format!("Database \"{name}\" of \"Shop DB\" is not shared")),
+            "call {i}: {:?}",
+            results[i]
+        );
+    }
     assert!(app
         .seen
         .lock()
@@ -275,6 +328,107 @@ async fn scenario<F, Fut>(
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A MySQL account reaches every database it may read. A second database, not ticked, holds
+/// a value that must never come back through the link, however a query names it. Every
+/// refusal must be the link's own, made before the server was asked.
+async fn mysql_canary(held: Arc<Session>, shared: &str, other: &str, secret: &str) {
+    let (dir, socket) = socket_path();
+    let app = App::new(
+        held,
+        Engine::Mysql,
+        Level::Rows,
+        Environment::Development,
+        &[shared],
+    );
+    let listener = Listener::open(&socket, app.clone()).unwrap();
+    let upper = other.to_uppercase();
+    let queries = [
+        format!("SELECT v FROM `{other}`.secret"),
+        format!("SELECT v FROM {other}.secret"),
+        format!("SELECT v FROM {other} . secret"),
+        format!("SELECT v FROM {other}/* c */.secret"),
+        format!("SELECT v FROM {other} -- c\n.secret"),
+        format!("SELECT v FROM {upper}.secret"),
+        format!("SELECT v FROM \"{other}\".secret"),
+        format!("SELECT (SELECT v FROM {other}.secret) AS x"),
+        format!("SELECT name FROM items WHERE name IN (SELECT v FROM {other}.secret)"),
+        format!("SELECT name FROM items UNION SELECT v FROM {other}.secret"),
+        format!("WITH s AS (SELECT v FROM {other}.secret) SELECT v FROM s"),
+        format!("TABLE {other}.secret"),
+        format!("SELECT table_name FROM information_schema.tables WHERE table_schema = '{other}'"),
+        format!("SHOW TABLES FROM `{other}`"),
+        "SHOW DATABASES".to_string(),
+        "SHOW PROCESSLIST".to_string(),
+        format!("SELECT v FROM {other}.secret WHERE v <> 'a\\\\'"),
+    ];
+    let on = |database: &str, extra: Value| {
+        let mut arguments = json!({ "connection": "Shop DB", "database": database });
+        arguments
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        arguments
+    };
+    let mut calls: Vec<(&str, Value)> = queries
+        .iter()
+        .map(|sql| ("run_select", on(shared, json!({ "sql": sql }))))
+        .collect();
+    calls.push(("list_tables", on(other, json!({}))));
+    calls.push(("describe_table", on(other, json!({ "table": "secret" }))));
+    calls.push(("list_databases", json!({ "connection": "Shop DB" })));
+    // The shared database's own table, unqualified and qualified, is still read.
+    calls.push((
+        "run_select",
+        on(
+            shared,
+            json!({ "sql": "SELECT name FROM items ORDER BY id" }),
+        ),
+    ));
+    calls.push((
+        "run_select",
+        on(
+            shared,
+            json!({ "sql": format!("SELECT i.name FROM `{shared}`.items i ORDER BY i.id") }),
+        ),
+    ));
+    let results = session(&socket, &calls).await;
+    let n = queries.len();
+    let ours = [
+        "which is not shared",
+        "MySQL accepts SELECT, WITH, TABLE, VALUES and EXPLAIN",
+        "A backslash is not accepted",
+        "is not shared",
+    ];
+    for (i, (refused, text)) in results.iter().enumerate().take(n + 2) {
+        assert!(
+            *refused && ours.iter().any(|part| text.contains(part)),
+            "call {i} ({:?}) was not refused by the link: {text}",
+            calls[i].1
+        );
+    }
+    assert_eq!(
+        results[n + 2],
+        (false, format!("Shared databases: {shared}"))
+    );
+    for i in [n + 3, n + 4] {
+        assert!(
+            !results[i].0 && results[i].1.contains("name\nกาแฟ\nTea\n"),
+            "call {i}: {:?}",
+            results[i]
+        );
+    }
+    assert!(
+        app.replies
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|(_, _, text)| !text.contains(secret)),
+        "the value in the database that was not shared came back"
+    );
+    drop(listener);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[tokio::test]
 async fn mysql_link() {
     let Some((profile, password)) = target(Engine::Mysql, "PURICAT_TEST_MYSQL") else {
@@ -305,7 +459,26 @@ async fn mysql_link() {
         .await
         .unwrap();
 
+    // The database that is not shared, with a value that must never come back.
+    let other = scratch_name();
+    let secret = format!("canary-{}", uuid::Uuid::new_v4().simple());
+    admin
+        .execute(format!("CREATE DATABASE `{other}` CHARACTER SET utf8mb4").as_str())
+        .await
+        .unwrap();
+    admin
+        .execute(
+            format!(
+                "CREATE TABLE `{other}`.secret (v VARCHAR(64) NOT NULL);
+                 INSERT INTO `{other}`.secret VALUES ('{secret}');"
+            )
+            .as_str(),
+        )
+        .await
+        .unwrap();
+
     let name = db.clone();
+    let hidden = other.clone();
     let watch = opts.clone();
     let outcome = tokio::spawn(async move {
         let session = Arc::new(Session::connect(&profile, password.as_deref()).await.unwrap());
@@ -332,13 +505,16 @@ async fn mysql_link() {
             running,
         )
         .await;
+        mysql_canary(session.clone(), &name, &hidden, &secret).await;
         session.close().await;
     })
     .await;
-    admin
-        .execute(format!("DROP DATABASE `{db}`").as_str())
-        .await
-        .unwrap();
+    for database in [&db, &other] {
+        admin
+            .execute(format!("DROP DATABASE `{database}`").as_str())
+            .await
+            .unwrap();
+    }
     outcome.unwrap();
 }
 
@@ -400,13 +576,13 @@ async fn postgres_link() {
         };
         // list_schemas on PostgreSQL, through the bridge.
         let (dir, socket) = socket_path();
-        let app = Arc::new(App {
-            session: session.clone(),
-            engine: Engine::Postgres,
-            level: Mutex::new(Level::Structure),
-            environment: Mutex::new(Environment::Development),
-            seen: Mutex::new(Vec::new()),
-        });
+        let app = App::new(
+            session.clone(),
+            Engine::Postgres,
+            Level::Structure,
+            Environment::Development,
+            &[&name],
+        );
         let listener = Listener::open(&socket, app).unwrap();
         let results = session_schemas(&socket, &name).await;
         assert!(!results.0 && results.1.contains("shop"), "{results:?}");
@@ -497,13 +673,14 @@ async fn real_claude_code_reads_through_the_link() {
         profile.database = Some(name.clone());
         let session = Arc::new(Session::connect(&profile, password.as_deref()).await.unwrap());
         let (dir, socket) = socket_path();
-        let app = Arc::new(App {
-            session: session.clone(),
-            engine: Engine::Postgres,
-            level: Mutex::new(Level::Rows),
-            environment: Mutex::new(Environment::Staging),
-            seen: Mutex::new(Vec::new()),
-        });
+        // Only the scratch database is ticked: the others on the server must stay unseen.
+        let app = App::new(
+            session.clone(),
+            Engine::Postgres,
+            Level::Rows,
+            Environment::Staging,
+            &[&name],
+        );
         let listener = Listener::open(&socket, app.clone()).unwrap();
         // The project folder the session works in, as Claude Code would be started in it.
         let project = dir.join("site");

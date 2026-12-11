@@ -2481,19 +2481,27 @@
     if (prodRows && !prodRows.disabled) throw new Error("rows of a Production connection can be shared");
     await click(linkLevel("Demo PostgreSQL", "Structure and rows"), "share Demo PostgreSQL with rows");
     await waitFor(() => linkRow("Demo PostgreSQL")?.dataset.linkLevel === "rows" && linkDialog().querySelector("[data-link-rows-warning]"), "Demo PostgreSQL shared with rows");
+    // Sharing a connection reaches none of its databases until one is ticked.
+    const pgDatabases = () => linkRow("Demo PostgreSQL")?.querySelector('[data-link-databases="Demo PostgreSQL"]');
+    await waitFor(() => pgDatabases()?.querySelector("[data-link-no-database]"), "no database ticked yet");
+    const e2eDatabase = await waitFor(() => pgDatabases().querySelector('[data-link-database="puricat_e2e"] input'), "the puricat_e2e database in the list");
+    await click(e2eDatabase, "tick puricat_e2e");
+    await waitFor(() => pgDatabases().querySelector('[data-link-database="puricat_e2e"]')?.dataset.checked === "true" && !pgDatabases().querySelector("[data-link-no-database]"), "puricat_e2e ticked");
+    const tickedDatabases = all('[data-link-databases="Demo PostgreSQL"] [data-link-database][data-checked="true"]').map((d) => d.dataset.linkDatabase);
+    if (tickedDatabases.join() !== "puricat_e2e") throw new Error(`ticked: ${tickedDatabases}`);
     const linkLevels = all("[data-link-connection]").map((r) => `${r.dataset.linkConnection}=${r.dataset.linkLevel}`);
-    await stage("link-panel", { linkCommand: linkCommand.replace(/\/\S+\/data\//g, "…/data/"), offAnswer: offAnswer.text, prodRowsDisabled: prodRows?.disabled ?? null, linkLevels });
+    await stage("link-panel", { linkCommand: linkCommand.replace(/\/\S+\/data\//g, "…/data/"), offAnswer: offAnswer.text, prodRowsDisabled: prodRows?.disabled ?? null, linkLevels, tickedDatabases });
 
     // The first call from a folder asks the person, and is refused until they answer.
-    const asked = (await linkClient([["list_connections", {}]]))[0];
-    if (!asked.error || !asked.text.includes("is asking the person")) throw new Error(`a new folder was not asked about: ${JSON.stringify(asked)}`);
+    const folderAsked = (await linkClient([["list_connections", {}]]))[0];
+    if (!folderAsked.error || !folderAsked.text.includes("is asking the person")) throw new Error(`a new folder was not asked about: ${JSON.stringify(folderAsked)}`);
     const consent = await waitFor(() => document.querySelector('[data-link-consent][data-state="open"]'), "the folder question");
     const consentFolder = consent.querySelector("[data-link-consent-folder]").textContent.trim();
     if (!consentFolder.endsWith("/shop-site")) throw new Error(`the question names ${consentFolder}`);
     // Any program can ask: a stray Enter must not allow.
     const consentFocus = await waitFor(() => consent.contains(document.activeElement) && document.activeElement.textContent.trim(), "focus in the folder question");
     if (consentFocus !== "Not now") throw new Error(`the folder question starts on "${consentFocus}"`);
-    await stage("link-consent", { asked: asked.text.replace(/\(\/\S+\)/, "(…)"), consentFolder: consentFolder.split("/").pop(), consentFocus });
+    await stage("link-consent", { asked: folderAsked.text.replace(/\(\/\S+\)/, "(…)"), consentFolder: consentFolder.split("/").pop(), consentFocus });
     await click(consent.querySelector("[data-link-allow]"), "allow the folder");
     await waitFor(() => !document.querySelector('[data-link-consent][data-state="open"]'), "the question answered");
     await waitFor(() => linkDialog().querySelector('[data-link-folder-state="allowed"]'), "the folder allowed");
@@ -2507,6 +2515,8 @@
       ["run_select", { ...pgTarget, sql: "DELETE FROM shop.orders" }],
       ["run_select", { connection: "Demo MySQL", database: "puricat_e2e", sql: "SELECT 1" }],
       ["propose_sql", { ...pgTarget, sql: "DROP TABLE shop.orders" }],
+      ["list_databases", { connection: "Demo PostgreSQL" }],
+      ["list_tables", { connection: "Demo PostgreSQL", database: "postgres" }],
     ]);
     const expectAnswer = (i, error, part) => {
       const a = linkAnswers[i];
@@ -2519,8 +2529,12 @@
     expectAnswer(3, true, "");
     expectAnswer(4, true, 'No shared connection is named "Demo MySQL"');
     expectAnswer(5, true, "Unknown tool");
+    expectAnswer(0, false, "databases shared: puricat_e2e");
+    // Only the ticked database is named, whatever else the server holds.
+    if (linkAnswers[6].error || linkAnswers[6].text !== "Shared databases: puricat_e2e") throw new Error(`list_databases: ${JSON.stringify(linkAnswers[6])}`);
+    expectAnswer(7, true, 'Database "postgres" of "Demo PostgreSQL" is not shared');
     // Each call is in the panel with exactly what it was given; reads are in the activity log.
-    await waitFor(() => all("[data-link-call]").length >= 6, "the calls in the panel", 20000);
+    await waitFor(() => all("[data-link-call]").length >= 7, "the calls in the panel", 20000);
     const callsShown = all("[data-link-call]").map((c) => `${c.dataset.linkCall}:${c.dataset.linkCallOk}`);
     const readCall = all("[data-link-call]").find((c) => c.dataset.linkCall === "run_select" && c.dataset.linkCallOk === "true");
     await click(readCall.querySelector("summary"), "what Claude Code was given");
@@ -2537,7 +2551,7 @@
     const afterOff = (await linkClient([["list_connections", {}]]))[0];
     if (!afterOff.error || !afterOff.text.startsWith("PuriCat is not open")) throw new Error(`after the link was turned off: ${JSON.stringify(afterOff)}`);
     await click(linkLevel("Demo PostgreSQL", "Not shared"), "stop sharing Demo PostgreSQL");
-    await waitFor(() => linkRow("Demo PostgreSQL")?.dataset.linkLevel === "none", "Demo PostgreSQL not shared");
+    await waitFor(() => linkRow("Demo PostgreSQL")?.dataset.linkLevel === "none" && !pgDatabases(), "Demo PostgreSQL not shared");
     await click(linkDialog().querySelector('button[aria-label="Close"]'), "close the link panel");
     await waitFor(() => !linkDialog() || linkDialog().dataset.state === "closed", "the link panel closed");
 

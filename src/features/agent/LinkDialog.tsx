@@ -1,11 +1,11 @@
-import { Cable, Check, Copy, FolderCheck, ShieldAlert, Trash2, X } from "lucide-react";
+import { Cable, Check, Copy, Database, FolderCheck, ShieldAlert, Trash2, X } from "lucide-react";
 import { Dialog } from "radix-ui";
 import { type ReactNode, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
 import { EngineTag, EnvBadge } from "../../components/Brand";
-import { Button, IconButton, Segmented, Switch } from "../../components/ui/primitives";
+import { Button, IconButton, Input, Segmented, Switch } from "../../components/ui/primitives";
 import { clipboard } from "../../lib/clipboard";
 import { cn } from "../../lib/cn";
 import { ipc } from "../../lib/ipc";
@@ -36,6 +36,97 @@ function apply(change: () => Promise<LinkStatus>) {
     .getState()
     .apply(change)
     .then((failed) => failed && toast.error(failed));
+}
+
+/** A filter box appears above this many databases. */
+const FILTER_FROM = 10;
+
+/**
+ * The databases of a shared connection that can be reached: none until ticked. The names
+ * come from the server while the connection is open; the ticked ones are always shown.
+ */
+function DatabaseChoice({ connection }: { connection: LinkConnection }) {
+  const { t } = useTranslation();
+  const [names, setNames] = useState<string[] | null>(null);
+  const [failed, setFailed] = useState<string | null>(null);
+  const [query, setQuery] = useState("");
+  useEffect(() => {
+    if (!connection.open) {
+      setNames(null);
+      return;
+    }
+    let stale = false;
+    ipc
+      .listDatabases(connection.id)
+      .then((list) => {
+        if (stale) return;
+        setNames(list.filter((d) => !d.system).map((d) => d.name));
+        setFailed(null);
+      })
+      .catch((e) => !stale && setFailed(String(e)));
+    return () => {
+      stale = true;
+    };
+  }, [connection.id, connection.open]);
+
+  const ticked = connection.databases;
+  const all = [...(names ?? []), ...ticked.filter((name) => !names?.includes(name))];
+  const needle = query.trim().toLowerCase();
+  const shown = needle ? all.filter((name) => name.toLowerCase().includes(needle)) : all;
+  const toggle = (name: string, on: boolean) =>
+    apply(() => ipc.linkSetDatabases(connection.id, on ? [...ticked, name] : ticked.filter((d) => d !== name)));
+
+  return (
+    <div data-link-databases={connection.name} className="flex basis-full flex-col gap-1.5 rounded-lg bg-sunken/60 px-3 py-2">
+      <div className="flex items-center gap-2 text-xs">
+        <Database className="size-3.5 shrink-0 text-fg-subtle" />
+        <span className="font-medium">{t("link.databases")}</span>
+        <span className="text-fg-subtle">{t("link.databasesCount", { count: ticked.length })}</span>
+        {all.length > FILTER_FROM && (
+          <Input
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            placeholder={t("link.filterDatabases")}
+            aria-label={t("link.filterDatabases")}
+            className="ml-auto h-6 w-44 text-xs"
+          />
+        )}
+      </div>
+      {shown.length > 0 && (
+        <ul className="flex max-h-32 flex-wrap gap-1.5 overflow-y-auto">
+          {shown.map((name) => {
+            const on = ticked.includes(name);
+            return (
+              <li key={name}>
+                <label
+                  data-link-database={name}
+                  data-checked={on}
+                  className={cn(
+                    "flex h-6 cursor-pointer items-center gap-1.5 rounded-md border px-2 font-mono text-[11.5px]",
+                    on ? "border-accent/50 bg-accent-soft text-accent-text" : "border-border bg-raised text-fg-muted hover:text-fg",
+                  )}
+                >
+                  <input type="checkbox" checked={on} onChange={(e) => toggle(name, e.target.checked)} className="size-3 accent-(--accent)" />
+                  {name}
+                </label>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {needle && shown.length === 0 && <p className="text-xs text-fg-subtle">{t("link.noDatabaseMatch", { query: query.trim() })}</p>}
+      {failed && <p className="text-xs text-danger">{t("link.databasesFailed", { reason: failed })}</p>}
+      {!connection.open && <p className="text-xs text-fg-subtle">{t("link.openToChoose")}</p>}
+      {ticked.length === 0 ? (
+        <p data-link-no-database className="text-xs text-warn">
+          {t("link.noDatabase")}
+        </p>
+      ) : (
+        connection.engine === "mysql" &&
+        connection.level === "rows" && <p className="text-xs leading-relaxed text-fg-subtle">{t("link.mysqlFilter")}</p>
+      )}
+    </div>
+  );
 }
 
 function ConnectionRow({ connection }: { connection: LinkConnection }) {
@@ -76,6 +167,7 @@ function ConnectionRow({ connection }: { connection: LinkConnection }) {
           ]}
         />
       )}
+      {connection.level !== null && (connection.engine === "mysql" || connection.engine === "postgres") && <DatabaseChoice connection={connection} />}
     </li>
   );
 }

@@ -21,6 +21,8 @@ use crate::state::AppState;
 pub const CHANGED_EVENT: &str = "link-changed";
 const ENABLED_KEY: &str = "link.enabled";
 const SHARE_PREFIX: &str = "link.share.";
+/// The databases ticked for a connection: a JSON list of exact names.
+const DATABASES_PREFIX: &str = "link.dbs.";
 const FOLDERS_KEY: &str = "link.folders";
 /// Calls kept in memory for the panel; the activity log keeps the reads.
 const MAX_CALLS: usize = 100;
@@ -28,6 +30,10 @@ const MAX_CALLS: usize = 100;
 /// it cannot flood the window with questions.
 const MAX_ASKING: usize = 3;
 const MAX_FOLDERS: usize = 50;
+/// Databases ticked for one connection, and the longest name kept (MySQL allows 64
+/// characters, PostgreSQL 63 bytes).
+const MAX_DATABASES: usize = 200;
+const MAX_DATABASE_CHARS: usize = 128;
 
 /// A folder whose first call is waiting for the person.
 #[derive(Serialize, Clone)]
@@ -76,6 +82,8 @@ pub struct SharedRow {
     pub environment: Environment,
     /// `None`: not shared.
     pub level: Option<Level>,
+    /// The databases ticked; none can be reached until one is. Not used for SQLite.
+    pub databases: Vec<String>,
     pub open: bool,
 }
 
@@ -155,6 +163,14 @@ async fn save_folders(state: &AppState, folders: &[String]) -> Result<()> {
 
 /// The connections the person shares, as they are now: the label is read from the profile
 /// at every call, so a connection relabelled Production loses its rows at once.
+/// The databases ticked for a connection. Anything unreadable counts as none.
+fn ticked(settings: &std::collections::HashMap<String, String>, id: &str) -> Vec<String> {
+    settings
+        .get(&format!("{DATABASES_PREFIX}{id}"))
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default()
+}
+
 async fn shared(state: &AppState) -> Vec<Shared> {
     let settings = state.store.settings().await.unwrap_or_default();
     let profiles = state.store.list_connections().await.unwrap_or_default();
@@ -168,11 +184,11 @@ async fn shared(state: &AppState) -> Vec<Shared> {
         };
         let session = state.session(&profile.id).await.ok();
         shared.push(Shared {
+            databases: ticked(&settings, &profile.id),
             id: profile.id,
             name: profile.name,
             engine: profile.engine,
             environment: profile.environment,
-            database: profile.database,
             level,
             session,
         });
@@ -195,6 +211,7 @@ pub async fn status(state: &AppState) -> LinkStatus {
             .map(|level| link::cap(level, profile.environment));
         let open = state.session(&profile.id).await.is_ok();
         connections.push(SharedRow {
+            databases: ticked(&settings, &profile.id),
             id: profile.id,
             name: profile.name,
             engine: profile.engine,
@@ -419,7 +436,14 @@ pub async fn link_set_share(
     let profile = state.store.get_connection(&connection_id).await?;
     let key = format!("{SHARE_PREFIX}{}", profile.id);
     match Level::parse(&level) {
-        None => state.store.set_setting(&key, "").await?,
+        // Not shared forgets the databases too: sharing again starts with none ticked.
+        None => {
+            state.store.set_setting(&key, "").await?;
+            state
+                .store
+                .set_setting(&format!("{DATABASES_PREFIX}{}", profile.id), "")
+                .await?;
+        }
         Some(_) if profile.engine == Engine::Sqlserver => {
             return Err(Error::Unsupported(
                 "SQL Server connections cannot be shared yet".into(),
@@ -432,6 +456,53 @@ pub async fn link_set_share(
         }
         Some(level) => state.store.set_setting(&key, level.as_str()).await?,
     }
+    changed(&app);
+    Ok(status(&state).await)
+}
+
+/// The databases of a connection that can be reached through the link, by exact name.
+#[tauri::command]
+pub async fn link_set_databases(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    connection_id: String,
+    databases: Vec<String>,
+) -> Result<LinkStatus> {
+    let profile = state.store.get_connection(&connection_id).await?;
+    match profile.engine {
+        Engine::Sqlite => {
+            return Err(Error::Invalid(
+                "A SQLite file is one database: it is shared with its connection".into(),
+            ))
+        }
+        Engine::Sqlserver => {
+            return Err(Error::Unsupported(
+                "SQL Server connections cannot be shared yet".into(),
+            ))
+        }
+        Engine::Mysql | Engine::Postgres => {}
+    }
+    let mut names: Vec<String> = Vec::new();
+    for name in databases {
+        if name.is_empty() || name.chars().count() > MAX_DATABASE_CHARS {
+            return Err(Error::Invalid(format!(
+                "A database name must have 1 to {MAX_DATABASE_CHARS} characters"
+            )));
+        }
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    if names.len() > MAX_DATABASES {
+        return Err(Error::Invalid(format!(
+            "At most {MAX_DATABASES} databases of one connection can be shared"
+        )));
+    }
+    let text = serde_json::to_string(&names).map_err(|e| Error::Invalid(e.to_string()))?;
+    state
+        .store
+        .set_setting(&format!("{DATABASES_PREFIX}{}", profile.id), &text)
+        .await?;
     changed(&app);
     Ok(status(&state).await)
 }

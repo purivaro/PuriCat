@@ -908,6 +908,8 @@ export interface LinkConnection {
   environment: Environment;
   /** `null`: not shared. Production is never more than `structure`. */
   level: LinkLevel | null;
+  /** The databases ticked: none can be reached until one is. Not used for SQLite. */
+  databases: string[];
   open: boolean;
 }
 

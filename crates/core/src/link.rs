@@ -85,8 +85,9 @@ pub struct Shared {
     pub name: String,
     pub engine: Engine,
     pub environment: Environment,
-    /// The database the profile opens by default, if it names one.
-    pub database: Option<String>,
+    /// The databases the person ticked, by exact name; none are reachable until one is.
+    /// A SQLite file is one database and goes with its connection.
+    pub databases: Vec<String>,
     /// What the person chose; [`cap`] is applied on top at every call.
     pub level: Level,
     /// The session PuriCat holds, if the connection is open.
@@ -187,7 +188,9 @@ pub fn tools() -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "list_databases",
-            description: "List the databases of a shared connection.".into(),
+            description: "List the databases the person shares of a connection. The others \
+                          cannot be reached from here."
+                .into(),
             input_schema: json!({
                 "type": "object",
                 "properties": { "connection": connection },
@@ -233,11 +236,12 @@ pub fn tools() -> Vec<ToolSpec> {
         ToolSpec {
             name: "run_select",
             description: format!(
-                "Run ONE read-only statement (SELECT, WITH, SHOW, EXPLAIN) on a database of a \
+                "Run ONE read-only statement (SELECT, WITH, EXPLAIN) on a shared database of a \
                  connection shared with rows, and get its rows. It runs in a read-only \
                  transaction; anything that writes is refused. Returns at most max_rows rows \
                  (default 50, at most {MAX_ROWS}); select only the columns you need. Qualify \
-                 names with the schema on PostgreSQL."
+                 names with the schema on PostgreSQL. On MySQL, SHOW is refused, and so is a \
+                 name qualified with a database that is not shared."
             ),
             input_schema: json!({
                 "type": "object",
@@ -278,9 +282,6 @@ fn render_connections(shared: &[Shared]) -> String {
             engine_name(connection.engine),
             environment_name(connection.environment),
         ));
-        if let Some(database) = &connection.database {
-            out.push_str(&format!(", default database {database}"));
-        }
         if connection.engine == Engine::Sqlserver {
             out.push_str(", not usable from here yet (SQL Server)");
         } else if connection.session.is_some() {
@@ -288,9 +289,183 @@ fn render_connections(shared: &[Shared]) -> String {
         } else {
             out.push_str(", not open: ask the person to open it in PuriCat");
         }
+        if !matches!(connection.engine, Engine::Sqlite | Engine::Sqlserver) {
+            if connection.databases.is_empty() {
+                out.push_str(
+                    "; no database shared yet: the person ticks the ones to share in PuriCat",
+                );
+            } else {
+                out.push_str(&format!(
+                    "; databases shared: {}",
+                    connection.databases.join(", ")
+                ));
+            }
+        }
         out.push('\n');
     }
     out
+}
+
+/// A database a call names must be one the person ticked, by its exact name. One that does
+/// not exist gets the same answer, so the answer tells nothing about the server.
+fn check_database(connection: &Shared, database: &str) -> Result<()> {
+    if connection.engine == Engine::Sqlite || connection.databases.iter().any(|d| d == database) {
+        return Ok(());
+    }
+    Err(Error::Invalid(format!(
+        "Database \"{database}\" of \"{}\" is not shared. list_databases lists the shared ones; \
+         the person can share more in PuriCat.",
+        connection.name
+    )))
+}
+
+/// The four databases every MySQL server has; never reachable unless ticked by name.
+const MYSQL_SYSTEM_DATABASES: [&str; 4] =
+    ["information_schema", "mysql", "performance_schema", "sys"];
+
+/// A piece of a MySQL statement, as [`mysql_tokens`] reads it.
+#[derive(Debug, PartialEq)]
+enum MyToken {
+    Word(String),
+    /// A name in backticks, or in double quotes, which is a name under `ANSI_QUOTES`.
+    Quoted(String),
+    Dot,
+    Other,
+}
+
+/// A MySQL statement read the way the server reads it, without its comments: bare words (a
+/// digit or a non-ASCII letter can start one), quoted names, dots, and the rest. Strings are
+/// one token each. Backslashes are refused before this is called, so none is read here.
+fn mysql_tokens(sql: &str) -> Vec<MyToken> {
+    let bytes = sql.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    // A quoted name or string; a doubled quote stands for itself.
+    let quoted = |i: &mut usize, quote: u8| -> String {
+        let mut text = Vec::new();
+        *i += 1;
+        while *i < bytes.len() {
+            if bytes[*i] == quote {
+                if bytes.get(*i + 1) == Some(&quote) {
+                    text.push(quote);
+                    *i += 2;
+                    continue;
+                }
+                break;
+            }
+            text.push(bytes[*i]);
+            *i += 1;
+        }
+        *i += 1;
+        String::from_utf8_lossy(&text).into_owned()
+    };
+    let in_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'$' || b >= 0x80;
+    while i < bytes.len() {
+        let c = bytes[i];
+        match c {
+            b'`' | b'"' => tokens.push(MyToken::Quoted(quoted(&mut i, c))),
+            b'\'' => {
+                quoted(&mut i, c);
+                tokens.push(MyToken::Other);
+            }
+            // As in `script`: a `--` comment needs a space or a control character after it.
+            b'-' if bytes.get(i + 1) == Some(&b'-')
+                && bytes
+                    .get(i + 2)
+                    .is_none_or(|b| b.is_ascii_whitespace() || b.is_ascii_control()) =>
+            {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'#' => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                while i < bytes.len() && !(bytes[i] == b'*' && bytes.get(i + 1) == Some(&b'/')) {
+                    i += 1;
+                }
+                i += 2;
+            }
+            b'.' => {
+                tokens.push(MyToken::Dot);
+                i += 1;
+            }
+            _ if in_word(c) => {
+                let start = i;
+                while i < bytes.len() && in_word(bytes[i]) {
+                    i += 1;
+                }
+                tokens.push(MyToken::Word(sql[start..i].to_string()));
+            }
+            _ if c.is_ascii_whitespace() => i += 1,
+            _ => {
+                tokens.push(MyToken::Other);
+                i += 1;
+            }
+        }
+    }
+    tokens
+}
+
+/// Whether a statement for `run_select` on MySQL stays in the shared databases, judged from
+/// its text. A MySQL connection reaches every database its account may read, and a query
+/// names another one by qualifying a name with it, so a name before a dot that is a database
+/// the person did not share is refused. `server` is the server's list of databases, read at
+/// the time of the call. This is a filter on the text: the server is not asked to confine it.
+fn mysql_scope(sql: &str, shared: &[String], server: &[String]) -> std::result::Result<(), String> {
+    // With NO_BACKSLASH_ESCAPES the server would end a string where this reading does not.
+    if sql.contains('\\') {
+        return Err("A backslash is not accepted in a query through the link on MySQL".into());
+    }
+    // The server runs what is inside these comments; this reading skips it.
+    if sql.contains("/*!") || sql.contains("/*M!") {
+        return Err("Version comments (/*! ... */) are not accepted here".into());
+    }
+    let tokens = mysql_tokens(sql);
+    let word = |token: &MyToken, expected: &str| matches!(token, MyToken::Word(w) if w.eq_ignore_ascii_case(expected));
+    // SHOW names a database without a dot; SHOW PROCESSLIST and EXPLAIN FOR CONNECTION show
+    // the SQL of other sessions.
+    let first = tokens
+        .iter()
+        .find(|t| matches!(t, MyToken::Word(_) | MyToken::Quoted(_)));
+    let allowed = [
+        "SELECT", "WITH", "TABLE", "VALUES", "EXPLAIN", "DESCRIBE", "DESC",
+    ];
+    if !first.is_some_and(|t| allowed.iter().any(|a| word(t, a))) {
+        return Err(
+            "Through the link, MySQL accepts SELECT, WITH, TABLE, VALUES and EXPLAIN \
+                    only; list_tables and describe_table read the catalogue"
+                .into(),
+        );
+    }
+    if tokens
+        .windows(2)
+        .any(|pair| word(&pair[0], "FOR") && word(&pair[1], "CONNECTION"))
+    {
+        return Err("EXPLAIN FOR CONNECTION is not accepted here".into());
+    }
+    let not_shared: Vec<String> = server
+        .iter()
+        .map(String::as_str)
+        .chain(MYSQL_SYSTEM_DATABASES)
+        .filter(|name| !shared.iter().any(|s| s == name))
+        .map(str::to_lowercase)
+        .collect();
+    for pair in tokens.windows(2) {
+        if let [MyToken::Word(name) | MyToken::Quoted(name), MyToken::Dot] = pair {
+            if not_shared.contains(&name.to_lowercase()) {
+                return Err(format!(
+                    "The query names database \"{name}\", which is not shared. Only the shared \
+                     databases can be read; list_databases lists them."
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The connection a call names. A name two shared connections have is refused rather than
@@ -323,24 +498,27 @@ pub fn resolve<'a>(shared: &'a [Shared], arguments: &Value) -> Result<&'a Shared
     }
 }
 
-async fn list_databases(session: &Session) -> Result<String> {
+/// The shared databases that the server has. The others are not named.
+async fn list_databases(connection: &Shared, session: &Session) -> Result<String> {
     let databases = session.list_databases().await?;
-    let (system, own): (Vec<_>, Vec<_>) = databases.iter().partition(|d| d.system);
-    let names = |list: &[&crate::db::Namespace]| {
-        list.iter()
-            .map(|d| d.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let mut out = if own.is_empty() {
-        "No databases besides the system ones.".to_string()
-    } else {
-        format!("Databases: {}", names(&own))
-    };
-    if !system.is_empty() {
-        out.push_str(&format!("\nSystem databases: {}", names(&system)));
+    if connection.engine == Engine::Sqlite {
+        let names: Vec<&str> = databases.iter().map(|d| d.name.as_str()).collect();
+        return Ok(format!("Databases: {}", names.join(", ")));
     }
-    Ok(out)
+    let shared: Vec<&str> = databases
+        .iter()
+        .map(|d| d.name.as_str())
+        .filter(|name| connection.databases.iter().any(|s| s == name))
+        .collect();
+    Ok(if shared.is_empty() {
+        format!(
+            "No database of \"{}\" is shared yet. The person ticks the ones to share in PuriCat \
+             (AI panel → Claude Code link).",
+            connection.name
+        )
+    } else {
+        format!("Shared databases: {}", shared.join(", "))
+    })
 }
 
 async fn dispatch(
@@ -388,13 +566,31 @@ async fn dispatch(
     })?;
     if tool == "list_databases" {
         return Ok(ToolOutput {
-            text: list_databases(&session).await?,
+            text: list_databases(connection, &session).await?,
             is_error: false,
         });
     }
     let database = text_arg(arguments, "database").ok_or_else(|| {
         Error::Invalid("Give the database's name in \"database\"; list_databases lists them".into())
     })?;
+    check_database(connection, database)?;
+    if tool == "run_select" && connection.engine == Engine::Mysql {
+        let sql = text_arg(arguments, "sql").unwrap_or_default();
+        // Read now: a database created since the person ticked theirs is not shared either.
+        let server: Vec<String> = session
+            .list_databases()
+            .await
+            .map_err(|e| {
+                Error::Unsupported(format!(
+                    "The query could not be checked, because the list of databases could not \
+                     be read: {e}"
+                ))
+            })?
+            .into_iter()
+            .map(|d| d.name)
+            .collect();
+        mysql_scope(sql, &connection.databases, &server).map_err(Error::Invalid)?;
+    }
     if tool == "list_schemas" && !session.capabilities().schemas {
         return Err(Error::Invalid(format!(
             "{} has no schemas: the tables are directly in the database. Use list_tables.",
@@ -701,7 +897,7 @@ mod tests {
             name: name.into(),
             engine,
             environment,
-            database: None,
+            databases: Vec::new(),
             level,
             session: None,
         }
@@ -793,7 +989,6 @@ mod tests {
             Environment::Development,
             Level::Rows,
         );
-        open.database = Some("main".into());
         open.session = Some(session.clone());
         let list = [
             open,
@@ -811,14 +1006,114 @@ mod tests {
             ),
         ];
         let text = call(&list, "list_connections", json!({})).await.text;
-        assert!(text.contains("\"Shop\": SQLite, Development, structure and rows, default database main, open in PuriCat"), "{text}");
-        assert!(text.contains("\"Live\": PostgreSQL, Production, structure only (rows of a Production connection are not shared), not open"), "{text}");
+        assert!(
+            text.contains("\"Shop\": SQLite, Development, structure and rows, open in PuriCat\n"),
+            "{text}"
+        );
+        assert!(text.contains("\"Live\": PostgreSQL, Production, structure only (rows of a Production connection are not shared), not open: ask the person to open it in PuriCat; no database shared yet"), "{text}");
         assert!(
             text.contains("\"Old\": SQL Server, Staging, structure only, not usable from here yet"),
             "{text}"
         );
         session.close().await;
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn only_ticked_databases_are_reachable() {
+        let mut mysql = shared("Shop", Engine::Mysql, Environment::Development, Level::Rows);
+        mysql.databases = vec!["shop".into()];
+        assert!(check_database(&mysql, "shop").is_ok());
+        // A near miss, another database and one that does not exist get the same answer.
+        for name in ["Shop", "payroll", "nothing_like_it"] {
+            let why = check_database(&mysql, name).unwrap_err().to_string();
+            assert!(
+                why.contains(&format!("Database \"{name}\" of \"Shop\" is not shared")),
+                "{why}"
+            );
+        }
+        let nothing = shared("New", Engine::Postgres, Environment::Staging, Level::Rows);
+        assert!(check_database(&nothing, "postgres").is_err());
+        // A SQLite file is one database and goes with its connection.
+        let file = shared(
+            "File",
+            Engine::Sqlite,
+            Environment::Development,
+            Level::Rows,
+        );
+        assert!(check_database(&file, "main").is_ok());
+    }
+
+    #[test]
+    fn mysql_queries_stay_in_the_shared_databases() {
+        let shared = vec!["shop".to_string()];
+        let server: Vec<String> = ["shop", "payroll", "My Db", "2024db", "ฐานลับ"]
+            .map(String::from)
+            .to_vec();
+        let ok = |sql: &str| assert_eq!(mysql_scope(sql, &shared, &server), Ok(()), "{sql}");
+        let refused = |sql: &str, part: &str| {
+            let why = mysql_scope(sql, &shared, &server).expect_err(sql);
+            assert!(why.contains(part), "{sql}: {why}");
+        };
+        ok("SELECT id, total FROM orders o WHERE o.total > 5");
+        ok("SELECT * FROM shop.orders");
+        ok("select * from `shop`.`orders`");
+        ok("WITH t AS (SELECT 1 AS x) SELECT t.x FROM t");
+        ok("(SELECT 1) UNION (SELECT 2)");
+        ok("EXPLAIN SELECT * FROM orders");
+        ok("DESCRIBE orders");
+        ok("TABLE orders");
+        ok("SELECT 1.5, o.id FROM orders o");
+        // Strings and comments are not names.
+        ok("SELECT 'payroll.salaries', \"note\" FROM orders -- payroll.x\n");
+        ok("SELECT 1 /* payroll.salaries */ FROM orders");
+
+        let other = "which is not shared";
+        for sql in [
+            "SELECT * FROM payroll.salaries",
+            "SELECT * FROM PAYROLL.salaries",
+            "SELECT * FROM `payroll`.salaries",
+            "SELECT * FROM \"payroll\".\"salaries\"",
+            "SELECT * FROM payroll . salaries",
+            "SELECT * FROM payroll/* c */.salaries",
+            "SELECT * FROM payroll -- c\n.salaries",
+            "SELECT * FROM payroll # c\n.salaries",
+            "SELECT (SELECT max(pay) FROM payroll.salaries) FROM orders",
+            "SELECT * FROM orders WHERE id IN (SELECT id FROM payroll.s)",
+            "SELECT * FROM orders JOIN payroll.s USING (id)",
+            "WITH x AS (SELECT * FROM payroll.s) SELECT * FROM x",
+            "SELECT payroll.f(1)",
+            "TABLE payroll.salaries",
+            "EXPLAIN SELECT * FROM payroll.s",
+            "DESCRIBE payroll.s",
+            "SELECT * FROM `My Db`.t",
+            "SELECT * FROM `my db`.t",
+            "SELECT * FROM 2024db.t",
+            "SELECT * FROM ฐานลับ.t",
+            "SELECT table_name FROM information_schema.tables",
+            "SELECT * FROM mysql.user",
+            "SELECT * FROM performance_schema.threads",
+            "SELECT * FROM sys.processlist",
+        ] {
+            refused(sql, other);
+        }
+        let statements = "accepts SELECT, WITH, TABLE, VALUES and EXPLAIN";
+        refused("SHOW DATABASES", statements);
+        refused("SHOW TABLES FROM payroll", statements);
+        refused("/* SELECT */ SHOW PROCESSLIST", statements);
+        refused("-- SELECT\nSHOW DATABASES", statements);
+        refused("`SELECT` 1", statements);
+        refused("EXPLAIN FOR CONNECTION 7", "FOR CONNECTION");
+        refused("EXPLAIN FOR /* x */ CONNECTION 7", "FOR CONNECTION");
+        // Under NO_BACKSLASH_ESCAPES the string would end at the backslash.
+        refused(
+            "SELECT * FROM orders WHERE note = 'a\\' OR (SELECT 1 FROM payroll.s) OR '",
+            "backslash",
+        );
+        refused(
+            "SELECT 1 /*! , (SELECT 1 FROM payroll.s) */",
+            "Version comments",
+        );
     }
 
     #[tokio::test]

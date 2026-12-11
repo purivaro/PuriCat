@@ -136,6 +136,7 @@ pub fn run() {
             link::link_status,
             link::link_set_enabled,
             link::link_set_share,
+            link::link_set_databases,
             link::link_allow_folder,
             link::link_decline_folder,
             link::link_forget_folder,
