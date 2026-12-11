@@ -1819,10 +1819,56 @@
     if (productColumns.length !== 2 || !productColumns[0].startsWith("title") || !productColumns[0].includes("varchar(200)") || !productColumns[1].startsWith("extra")) {
       throw new Error(`the products columns compared as ${JSON.stringify(productColumns)}`);
     }
+    // The script that makes B like A opens cmpUnrun in a query tab of B. Run there, B compares
+    // alike but for what the script leaves as notes: B's own column, and the view.
+    await click(compareDialog().querySelector('[data-compare-script="b"]'), "script to make B like A");
+    await waitFor(() => !compareDialog(), "the compare closed for the script", 20000);
+    const cmpToast = (await waitFor(() => withText("[data-sonner-toast]", "Opened a script in a query tab of"), "the script's toast")).textContent.replace(/\s+/g, " ").trim();
+    await waitFor(() => sqlTab()?.__editor?.getValue().startsWith("-- PuriCat structure compare"), "the script in a query tab", 20000);
+    const cmpTab = frontTab().title;
+    const cmpText = sqlTab().__editor.getValue();
+    const cmpDatabase = document.querySelector(`${panelSel} select[aria-label="Database"]`)?.value;
+    const cmpCount = Number(/: (\d+) statements? to read/.exec(cmpToast)?.[1] ?? 0);
+    const cmpUnrun = !document.querySelector(`${panelSel} [data-sql-messages] li`);
+    for (const piece of [
+      "-- Target: Demo MySQL › puricat_e2e_cmp\n-- Source: Demo MySQL › puricat_e2e\n",
+      "CREATE TABLE `puricat_e2e_cmp`.`orders` (",
+      "MODIFY COLUMN `title` varchar(160)",
+      "REFERENCES `puricat_e2e_cmp`.`customers` (`id`)",
+      "-- ALTER TABLE `puricat_e2e_cmp`.`products` DROP COLUMN `extra`;",
+      "-- View order_totals: only the source has it.",
+    ]) {
+      if (!cmpText.includes(piece)) throw new Error(`the script has no ${JSON.stringify(piece)}:\n${cmpText}`);
+    }
+    if (cmpDatabase !== "puricat_e2e_cmp" || !cmpUnrun || cmpCount < 3) throw new Error(`the script tab: ${JSON.stringify({ cmpTab, cmpDatabase, cmpUnrun, cmpToast })}`);
+    await stage("compare-script", { cmpToast, cmpTab, cmpDatabase, cmpCount, scriptLines: cmpText.split("\n").length });
+    await click(sqlButton("Run"), "run the script");
+    await sleep(600);
+    await showMessages();
+    await waitFor(() => sqlStatus() === Array(cmpCount).fill("ok").join(","), "the script ran", 30000);
+    const cmpRan = messages().map((m) => `${m.status}: ${m.text.slice(0, 60)}`);
+    await dbMenu("Demo MySQL", "puricat_e2e", "Compare structure…");
+    await setChoice(
+      await waitFor(() => compareDialog()?.querySelector('[data-compare-database] option[value="puricat_e2e_cmp"]') && compareDialog().querySelector("[data-compare-database]"), "the databases to compare with again", 20000),
+      "puricat_e2e_cmp",
+    );
+    await click(compareDialog().querySelector("[data-compare-run]"), "compare again");
+    await waitFor(() => compareDialog().querySelector("[data-compare-summary]"), "the comparison after the script", 20000);
+    const cmpOnlyA = compareDialog().querySelector('[data-compare-only="a"]')?.textContent.replace(/\s+/g, " ").trim() ?? "";
+    const cmpOnlyB = compareDialog().querySelector('[data-compare-only="b"]')?.textContent.replace(/\s+/g, " ").trim() ?? "";
+    const cmpDiffers = all("[data-compare-table]").map((s) => s.dataset.compareTable);
+    const cmpColumns = all('[data-compare-table="products"] [data-compare-column]').map((r) => r.textContent.replace(/\s+/g, " ").trim());
+    await stage("compare-script-ran", { cmpRan, cmpOnlyA, cmpOnlyB, cmpDiffers, cmpColumns });
+    if (cmpDiffers.join() !== "products" || cmpColumns.length !== 1 || !cmpColumns[0].startsWith("extra")) {
+      throw new Error(`after the script: ${JSON.stringify({ cmpDiffers, cmpColumns })}`);
+    }
+    if (/\b(orders|audit_log)\b/.test(cmpOnlyA) || !cmpOnlyA.includes("order_totals") || cmpOnlyB) throw new Error(`after the script, only in A: ${cmpOnlyA}; only in B: ${cmpOnlyB}`);
     await click(exact("[data-compare] button", "Close"), "close the compare");
     await waitFor(() => !compareDialog(), "the compare closed");
+    await click(frontTab().querySelector("button"), "close the script's tab");
+    await waitFor(() => !all('[role="tab"]').some((t) => t.title === cmpTab), "the script's tab closed");
     await sqlOn(mysqlConnId, "DROP DATABASE puricat_e2e_cmp", "e2e-cmp-drop");
-    log.push({ stage: "compare-done", compareCounts, differs });
+    log.push({ stage: "compare-done", compareCounts, differs, cmpCount, cmpDiffers });
 
     await click(all('[role="tab"]').find((t) => t.title === mysqlQueryTitle), "back to the MySQL query tab");
     await waitFor(() => frontTab()?.title === mysqlQueryTitle && sqlTab()?.__editor, "the MySQL query tab in front");

@@ -4,6 +4,7 @@
 //! into another. `Session` is a plain enum so adding an engine is a compile-time checklist.
 
 pub mod compare;
+pub mod compare_script;
 pub mod console;
 pub mod copy;
 pub mod ddl;
@@ -723,7 +724,7 @@ impl Session {
                     s.query_text(
                         "SELECT c.TABLE_NAME, c.COLUMN_NAME, CONVERT(c.COLUMN_TYPE USING utf8mb4), c.IS_NULLABLE, \
                            CONVERT(c.COLUMN_DEFAULT USING utf8mb4), CONVERT(c.EXTRA USING utf8mb4), \
-                           CONVERT(c.COLUMN_COMMENT USING utf8mb4), c.COLLATION_NAME \
+                           CONVERT(c.COLUMN_COMMENT USING utf8mb4), c.COLLATION_NAME, c.CHARACTER_SET_NAME \
                          FROM information_schema.COLUMNS c JOIN information_schema.TABLES t \
                            ON t.TABLE_SCHEMA = c.TABLE_SCHEMA AND t.TABLE_NAME = c.TABLE_NAME \
                          WHERE c.TABLE_SCHEMA = ? AND t.TABLE_TYPE = 'BASE TABLE' ORDER BY c.TABLE_NAME, c.ORDINAL_POSITION",
@@ -733,7 +734,9 @@ impl Session {
                     s.query_text(
                         "SELECT TABLE_NAME, INDEX_NAME, CAST(MIN(NON_UNIQUE) AS CHAR), \
                            GROUP_CONCAT(COALESCE(COLUMN_NAME, '(expression)') ORDER BY SEQ_IN_INDEX SEPARATOR '\n'), \
-                           CASE WHEN INDEX_NAME = 'PRIMARY' THEN '1' ELSE '0' END, NULL \
+                           CASE WHEN INDEX_NAME = 'PRIMARY' THEN '1' ELSE '0' END, NULL, \
+                           GROUP_CONCAT(COALESCE(CAST(SUB_PART AS CHAR), '') ORDER BY SEQ_IN_INDEX SEPARATOR '\n'), \
+                           GROUP_CONCAT(COALESCE(COLLATION, '') ORDER BY SEQ_IN_INDEX SEPARATOR '\n'), MIN(INDEX_TYPE) \
                          FROM information_schema.STATISTICS WHERE TABLE_SCHEMA = ? \
                          GROUP BY TABLE_NAME, INDEX_NAME ORDER BY TABLE_NAME, INDEX_NAME = 'PRIMARY' DESC, INDEX_NAME",
                         &db(),
@@ -771,7 +774,12 @@ impl Session {
                            CASE WHEN a.attnotnull THEN 'NO' ELSE 'YES' END, pg_get_expr(d.adbin, d.adrelid), \
                            CASE a.attidentity WHEN 'a' THEN 'identity always' WHEN 'd' THEN 'identity by default' \
                              ELSE CASE WHEN a.attgenerated = 's' THEN 'generated' ELSE '' END END, \
-                           col_description(a.attrelid, a.attnum), NULL \
+                           col_description(a.attrelid, a.attnum), NULL, NULL, \
+                           (SELECT sn.nspname::text FROM pg_depend dep JOIN pg_class sq ON sq.oid = dep.refobjid AND sq.relkind = 'S' \
+                              JOIN pg_namespace sn ON sn.oid = sq.relnamespace \
+                            WHERE dep.classid = 'pg_attrdef'::regclass AND dep.objid = d.oid ORDER BY 1 LIMIT 1), \
+                           (SELECT sq.relname::text FROM pg_depend dep JOIN pg_class sq ON sq.oid = dep.refobjid AND sq.relkind = 'S' \
+                            WHERE dep.classid = 'pg_attrdef'::regclass AND dep.objid = d.oid ORDER BY 1 LIMIT 1) \
                          FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid JOIN pg_namespace n ON n.oid = c.relnamespace \
                            LEFT JOIN pg_attrdef d ON d.adrelid = a.attrelid AND d.adnum = a.attnum \
                          WHERE n.nspname = $1 AND c.relkind IN ('r', 'p') AND NOT c.relispartition AND a.attnum > 0 AND NOT a.attisdropped \
@@ -784,7 +792,8 @@ impl Session {
                         "SELECT t.relname::text, i.relname::text, CASE WHEN ix.indisunique THEN '0' ELSE '1' END, \
                            array_to_string(ARRAY(SELECT pg_get_indexdef(ix.indexrelid, k + 1, true) \
                              FROM generate_subscripts(ix.indkey, 1) k WHERE k < ix.indnkeyatts ORDER BY k), E'\n'), \
-                           CASE WHEN ix.indisprimary THEN '1' ELSE '0' END, pg_get_expr(ix.indpred, ix.indrelid) \
+                           CASE WHEN ix.indisprimary THEN '1' ELSE '0' END, pg_get_expr(ix.indpred, ix.indrelid), \
+                           NULL, NULL, NULL, pg_get_indexdef(ix.indexrelid) \
                          FROM pg_index ix JOIN pg_class i ON i.oid = ix.indexrelid \
                            JOIN pg_class t ON t.oid = ix.indrelid JOIN pg_namespace n ON n.oid = t.relnamespace \
                          WHERE n.nspname = $1 AND t.relkind IN ('r', 'p') AND NOT t.relispartition \
@@ -833,6 +842,7 @@ impl Session {
                 other => other.to_ascii_uppercase(),
             }
         };
+        let postgres = matches!(self, Session::Postgres(_));
         let mut shape = compare::Shape::default();
         for r in &objects {
             let Some(name) = at(r, 0) else { continue };
@@ -856,14 +866,36 @@ impl Session {
                 continue;
             };
             if let Some(t) = table(&mut shape.tables, &t) {
+                let extra = at(r, 5).unwrap_or_default();
+                let lower = extra.to_ascii_lowercase();
+                let sequence = at(r, 9).zip(at(r, 10));
+                let mut default = at(r, 4);
+                // A sequence of this schema is named without it: two schemas' own sequences
+                // of the same name are alike.
+                if let (Some((s, n)), Some(d)) = (&sequence, &default) {
+                    if Some(s.as_str()) == schema
+                        && d.starts_with("nextval('")
+                        && d.ends_with("'::regclass)")
+                    {
+                        default = Some(format!("nextval('{}'::regclass)", n.replace('\'', "''")));
+                    }
+                }
                 t.columns.push(compare::ColumnShape {
                     name,
                     column_type: at(r, 2).unwrap_or_default(),
                     nullable: at(r, 3).as_deref() == Some("YES"),
-                    default: at(r, 4),
-                    extra: at(r, 5).unwrap_or_default(),
+                    default,
                     comment: at(r, 6).filter(|c| !c.is_empty()),
                     collation: at(r, 7),
+                    charset: at(r, 8),
+                    default_expression: postgres || lower.contains("default_generated"),
+                    generated: if postgres {
+                        lower == "generated"
+                    } else {
+                        lower.contains("virtual generated") || lower.contains("stored generated")
+                    },
+                    sequence,
+                    extra,
                 });
             }
         }
@@ -878,6 +910,10 @@ impl Session {
                     unique: at(r, 2).as_deref() == Some("0"),
                     primary: at(r, 4).as_deref() == Some("1"),
                     predicate: at(r, 5),
+                    lengths: list(r, 6).iter().map(|l| l.parse().ok()).collect(),
+                    descending: list(r, 7).iter().map(|c| c == "D").collect(),
+                    method: at(r, 8).unwrap_or_default(),
+                    definition: at(r, 9),
                 });
             }
         }

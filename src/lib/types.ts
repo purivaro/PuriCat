@@ -326,6 +326,15 @@ export interface KeyShape {
 }
 
 /** What differs between side A and side B. */
+/** The script that would make one side of a compare like the other (`structure_script`). */
+export interface StructureScript {
+  sql: string;
+  /** The statements that would run. */
+  statements: number;
+  /** The differences left as comments. */
+  notes: number;
+}
+
 export interface Comparison {
   onlyA: string[];
   onlyB: string[];
