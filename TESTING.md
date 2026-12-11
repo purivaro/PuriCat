@@ -570,6 +570,26 @@ The unit tests of `link` (14, no server: a SQLite file for the reading part) cov
 
 Not covered by `live_link`: the app's side (`src-tauri/src/link.rs`: the folder question, what is shared read from the settings, the activity log, the panel, the web view opening a tab and answering, the result kept for export) — the end-to-end stages below take that path; SQLite through the socket; several calls at once; a request that is too long or too slow; a window that does not answer within 10 seconds; a query that `show_query` stops at 1,000 rows.
 
+### Live database tests: `live_compare` (4 tests)
+
+Added with structure compare ([ADR 0030](docs/adr/0030-structure-compare.md)). Each test makes its scratch databases (MySQL: two databases, A and B; PostgreSQL: one database with two schemas, `a` and `b`) through a separate admin connection and drops them at the end. `mysql_compare_two_databases` and `postgres_compare_two_schemas` check the report (see "Results — 2026-11-21 (structure compare)"); the two script tests, added with the second slice, make B like A:
+
+| Checked | MySQL | PostgreSQL |
+|---|---|---|
+| A holds what a new table can hold: an auto-increment or `serial` key, a column with its own character set and collation, an `ENUM` with a quote, an unsigned decimal with a default, a `TIMESTAMP` with `CURRENT_TIMESTAMP` and `ON UPDATE`, a prefix and a descending index, a full-text index (MySQL); an identity column, a generated column, an expression index with a condition, a comment with a quote and a backslash (PostgreSQL) | Yes (`posts`) | Yes (`posts`) |
+| B has rows, and differs in `orders`: a column's type, NULL and default, a column B alone has, an index A has and B lacks, an index of the same name that is unique only in A, a foreign key of the same name with another action, a foreign key B alone has | Yes | Yes |
+| The script from the compare: the number of statements (MySQL 6) and its four notes — B's own table, column and foreign key, each with its drop commented out, and A's view | Yes | Yes |
+| The script run through the console (`open_console` and `run`, as a query tab runs it): every statement ok, none skipped | Yes | Yes |
+| Compared again: nothing only in A but its view, B's own table still there; `orders` differs only by B's own column and foreign key | Yes | Yes |
+| B's rows kept: 2 orders, the sum of B's own column 15 | Yes | Yes |
+| The new table works: a row inserted takes number 1 from its own sequence and its generated column computes; the comment reads back with its quote and backslash | — | Yes |
+| `serial` read from `pg_depend`: A's `posts.id` default shown as `nextval('posts_id_seq'::regclass)`, without the schema | — | Yes |
+| The script made again from A and the changed B: nothing to run, the same four notes | Yes | Yes |
+
+With the drop of a same-name foreign key taken out of the script (a one-line mutation), both script tests failed (PostgreSQL: `constraint "fk_c" for relation "orders" already exists`); restored.
+
+Not covered by `live_compare`: the IPC command `structure_script` (it reads both sides and calls the same function); a target on another server or another version; MariaDB; a script that fails midway; a Production target (the console's confirmation is the web view's); a table with many rows, where an `ALTER TABLE` takes long.
+
 ### Live database tests: `live_sqlserver` (4 tests) and `live_sqlserver_ring` (1 test)
 
 Added with SQL Server ([ADR 0032](docs/adr/0032-sql-server.md)). Each test makes a database `puricat_it_<random>` through an admin connection of the driver (`tiberius`, as `PURICAT_TEST_SQLSERVER`'s account) and drops it afterwards. The fixture holds a schema `sales`, an alias type `dbo.Phone`, a table `sales.orders` with a column of nearly every type (`datetime2(3)`, `datetime`, `smalldatetime`, `money`, `float`, `real`, `decimal`, `bigint` beyond 2^53, `bit`, `uniqueidentifier`, `varbinary`, `date`, `time`, `datetimeoffset`, the alias type, `geography`, `nvarchar(max)` of 1,500 Thai characters, a computed column, `rowversion`), a view, a table of 250 rows without a key, a table whose key is a `datetime` and a `varchar`, and a table of messages with emoji (one whose preview the server cuts inside an emoji, one that holds half of one alone, one whole).
@@ -654,6 +674,13 @@ SQL Server (stages `sqlserver-dialog`, `sqlserver-browse`, `sqlserver-cell`, bef
 2. The tree: the database, the schema `sales`, the table `orders` and, after "Views" is opened, the view `big_orders`. Each level's menu, the connection's included, offers only what works — the table "Open data" and "Copy name", the schema "Refresh", the database "Copy name" and "Refresh" — and none of the entries that would be refused (new query, definition, back up, users, sessions, find, and the like).
 3. `sales.orders` opens with `สมชาย ใจดี`, `1250.00` and `2026-12-01 09:30:00` in the first row, read-only, and without the filter button.
 4. A double-click on the long note of the second row opens it whole: 1,802 characters, read-only.
+
+Structure compare (stages `compare`, `compare-script`, `compare-script-ran`, after copy rows). The runner makes `puricat_e2e_cmp` on MySQL from the demo database through `run_sql`: `customers` the same, `products` with a longer title and a column more, the rest missing.
+
+1. "Compare structure…" on `puricat_e2e` with `puricat_e2e_cmp` as B: 1 alike, `products` differs, `orders` and the view `order_totals` among what only A has, and in `products` the title's two types and the extra column side by side.
+2. "Script to make B like A": the dialog closes and a toast says a script was opened in a query tab of `puricat_e2e_cmp`, with at least 3 statements to read. The tab in front is in `puricat_e2e_cmp` and has not run. Its text names the target and the source, and holds `CREATE TABLE` of `puricat_e2e_cmp`.`orders`, `MODIFY COLUMN` of the title back to `varchar(160)`, a foreign key to `puricat_e2e_cmp`.`customers`, the drop of the extra column commented out, and the view in a note.
+3. Run: every statement ok.
+4. The compare again: only `products` differs, by the column B alone has; only A has nothing but the view; only B has nothing. The dialog and the tab are closed and `puricat_e2e_cmp` dropped.
 
 ### Updater test: `e2e/update.sh`
 
@@ -863,6 +890,20 @@ For the SQL console it covers MySQL only, with the text set programmatically. No
 - The end-to-end test starts no real AI CLI and sends nothing to an AI provider: `e2e/fixtures/bin` is put first on `PATH` for the app it launches, and the stand-ins only print canned lines and write what they were given into the runner's temporary work directory. In the database-tool stages the stand-in also starts the app's own executable as a relay and calls PuriCat's tools on `puricat_e2e`; what the tools return goes to the stand-in and into that work directory, nowhere else. `PURICAT_STAND_IN_DIR` is read by the stand-in scripts, not by PuriCat.
 - The unit tests of the agent chat use a shell script written to a fresh directory under the system temporary directory as the CLI, and remove it. Only the ignored `real_claude_cli_answers` starts the real Claude Code CLI: it sends one prompt ("Reply with exactly the word: pong") with the `haiku` alias on the account that CLI is signed in to, in a temporary working directory it removes. It sends no schema and touches no database.
 - Never point `PURICAT_TEST_*` at a server that holds real data. The tests need broad privileges and the guarantees above are only as good as the code.
+
+## Results — 2026-12-11 (structure compare, part 2: the script)
+
+macOS on Apple Silicon; local MySQL 9.3.0 and PostgreSQL 16.13. Design: [ADR 0030](docs/adr/0030-structure-compare.md), decisions 5–10.
+
+| Check | Result |
+|---|---|
+| Unit tests of `compare_script` (11) | Pass, without a server: the MySQL and the PostgreSQL script for one pair of shapes, as exact statements and in order; no table or column dropped; alike sides give nothing to run; a table named with a line break and `DROP TABLE` stays in its comment; what cannot be written becomes a note (MySQL and PostgreSQL); index parts and kinds; an index of the same name replaced and a primary key added only where there is none; `CURRENT_TIMESTAMP` written without MySQL 8's marker. With the comment check taken out (a mutation), two of them failed; restored |
+| `live_compare` (4 tests) with MySQL and PostgreSQL | Pass on the first run, no skip message: each script run through the console, B compared again and its rows kept, and the script made again with nothing to run (see "Live database tests: `live_compare`"). With the drop of a same-name foreign key taken out, both script tests failed; restored |
+| The two scripts read by hand | Printed and read: the order of the sections, every name qualified with B, the notes and their reasons |
+| `pnpm check` | Pass (`tsc`, `node --check`, Vitest 144, every Rust test of the workspace — core unit 203, plus 2 ignored — `cargo fmt`, `clippy -D warnings`) |
+| End-to-end stages `compare-script`, `compare-script-ran` (MySQL) | Not run yet on this tree: a full run waits for the Mac to be idle |
+
+Not verified: PostgreSQL through the window; servers of different versions; MariaDB; the dialog's buttons in Thai and in the dark theme; running the script on a Production connection; a script that fails midway; a large table.
 
 ## Results — 2026-12-11 (Claude Code link, slice 2: showing)
 
