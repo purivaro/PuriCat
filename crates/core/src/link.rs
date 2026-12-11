@@ -401,7 +401,10 @@ fn mysql_tokens(sql: &str) -> Vec<MyToken> {
                 }
                 tokens.push(MyToken::Word(sql[start..i].to_string()));
             }
-            _ if c.is_ascii_whitespace() => i += 1,
+            // Every control byte separates, as a space does: a superset of what the server
+            // skips (it counts a vertical tab as a space, which `is_ascii_whitespace` does
+            // not), so a name and its dot are never kept apart by one.
+            _ if c <= b' ' || c == 0x7f => i += 1,
             _ => {
                 tokens.push(MyToken::Other);
                 i += 1;
@@ -457,7 +460,7 @@ fn mysql_scope(sql: &str, shared: &[String], server: &[String]) -> std::result::
         .collect();
     for pair in tokens.windows(2) {
         if let [MyToken::Word(name) | MyToken::Quoted(name), MyToken::Dot] = pair {
-            if not_shared.contains(&name.to_lowercase()) {
+            if not_shared.contains(&name.trim().to_lowercase()) {
                 return Err(format!(
                     "The query names database \"{name}\", which is not shared. Only the shared \
                      databases can be read; list_databases lists them."
@@ -1078,6 +1081,10 @@ mod tests {
             "SELECT * FROM payroll/* c */.salaries",
             "SELECT * FROM payroll -- c\n.salaries",
             "SELECT * FROM payroll # c\n.salaries",
+            // MySQL counts a vertical tab as a space; Rust's `is_ascii_whitespace` does not.
+            "SELECT * FROM payroll\u{0B}.salaries",
+            "SELECT * FROM payroll.\u{0B}salaries",
+            "SELECT * FROM ` payroll `.salaries",
             "SELECT (SELECT max(pay) FROM payroll.salaries) FROM orders",
             "SELECT * FROM orders WHERE id IN (SELECT id FROM payroll.s)",
             "SELECT * FROM orders JOIN payroll.s USING (id)",
@@ -1105,6 +1112,7 @@ mod tests {
         refused("`SELECT` 1", statements);
         refused("EXPLAIN FOR CONNECTION 7", "FOR CONNECTION");
         refused("EXPLAIN FOR /* x */ CONNECTION 7", "FOR CONNECTION");
+        refused("EXPLAIN FOR\u{0B}CONNECTION 7", "FOR CONNECTION");
         // Under NO_BACKSLASH_ESCAPES the string would end at the backslash.
         refused(
             "SELECT * FROM orders WHERE note = 'a\\' OR (SELECT 1 FROM payroll.s) OR '",

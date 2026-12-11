@@ -73,8 +73,7 @@ function DatabaseChoice({ connection }: { connection: LinkConnection }) {
   const all = [...(names ?? []), ...ticked.filter((name) => !names?.includes(name))];
   const needle = query.trim().toLowerCase();
   const shown = needle ? all.filter((name) => name.toLowerCase().includes(needle)) : all;
-  const toggle = (name: string, on: boolean) =>
-    apply(() => ipc.linkSetDatabases(connection.id, on ? [...ticked, name] : ticked.filter((d) => d !== name)));
+  const toggle = (name: string, on: boolean) => apply(() => ipc.linkTickDatabase(connection.id, name, on));
 
   return (
     <div data-link-databases={connection.name} className="flex basis-full flex-col gap-1.5 rounded-lg bg-sunken/60 px-3 py-2">

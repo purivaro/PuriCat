@@ -348,6 +348,8 @@ async fn mysql_canary(held: Arc<Session>, shared: &str, other: &str, secret: &st
         format!("SELECT v FROM {other} . secret"),
         format!("SELECT v FROM {other}/* c */.secret"),
         format!("SELECT v FROM {other} -- c\n.secret"),
+        // A vertical tab, which the server reads as a space.
+        format!("SELECT v FROM {other}\u{0B}.secret"),
         format!("SELECT v FROM {upper}.secret"),
         format!("SELECT v FROM \"{other}\".secret"),
         format!("SELECT (SELECT v FROM {other}.secret) AS x"),

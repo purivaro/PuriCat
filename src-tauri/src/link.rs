@@ -460,13 +460,15 @@ pub async fn link_set_share(
     Ok(status(&state).await)
 }
 
-/// The databases of a connection that can be reached through the link, by exact name.
+/// Tick or untick one database of a connection, by its exact name. One name at a time, so
+/// two quick clicks in the panel cannot undo each other.
 #[tauri::command]
-pub async fn link_set_databases(
+pub async fn link_tick_database(
     app: AppHandle,
     state: State<'_, AppState>,
     connection_id: String,
-    databases: Vec<String>,
+    database: String,
+    ticked: bool,
 ) -> Result<LinkStatus> {
     let profile = state.store.get_connection(&connection_id).await?;
     match profile.engine {
@@ -482,16 +484,16 @@ pub async fn link_set_databases(
         }
         Engine::Mysql | Engine::Postgres => {}
     }
-    let mut names: Vec<String> = Vec::new();
-    for name in databases {
-        if name.is_empty() || name.chars().count() > MAX_DATABASE_CHARS {
-            return Err(Error::Invalid(format!(
-                "A database name must have 1 to {MAX_DATABASE_CHARS} characters"
-            )));
-        }
-        if !names.contains(&name) {
-            names.push(name);
-        }
+    if database.is_empty() || database.chars().count() > MAX_DATABASE_CHARS {
+        return Err(Error::Invalid(format!(
+            "A database name must have 1 to {MAX_DATABASE_CHARS} characters"
+        )));
+    }
+    let settings = state.store.settings().await?;
+    let mut names = self::ticked(&settings, &profile.id);
+    names.retain(|name| *name != database);
+    if ticked {
+        names.push(database);
     }
     if names.len() > MAX_DATABASES {
         return Err(Error::Invalid(format!(
