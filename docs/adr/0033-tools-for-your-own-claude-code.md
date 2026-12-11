@@ -30,6 +30,8 @@ Constraints kept from ADR 0017: credentials and hosts stay inside PuriCat; readi
 - A switch in PuriCat, "Let Claude Code on this Mac use PuriCat", off by default, opens the link. Turning it off closes the socket and ends every client's access at once.
 - Each connection has its own setting: **Not shared** (default), **Structure**, or **Structure and rows**, with the meanings of ADR 0017.
 - A Production-labelled connection can be shared at **Structure** at most in this version.
+- As built (added before the merge, at the owner's request): **within a shared connection, only the databases the person ticks can be reached.** None is ticked when a connection is shared, and "Not shared" forgets the ticks. A tool that names a database that is not ticked is refused, with the same answer whether or not the database exists, and `list_databases` names only the ticked ones. A SQLite file is one database and goes with its connection. On PostgreSQL a session is bound to one database, so the database a call names is the check.
+- On MySQL one account reaches every database it may read, and a query names another database by putting it before a dot. `run_select` there reads the query first: a name before a dot that is a database not ticked, or one of MySQL's four system databases, is refused. Names are read as the server reads them: bare (a digit or a non-ASCII letter can start one), in backticks, in double quotes (names under `ANSI_QUOTES`), with spaces or comments around the dot. Through the link a MySQL query may not contain a backslash (under `NO_BACKSLASH_ESCAPES` the server ends a string where the reading would not) or a version comment, and SHOW (which names a database without a dot) and `EXPLAIN FOR CONNECTION` (another session's SQL) are refused. **This is a filter on the query's text, not a boundary the server holds.**
 - A tool acts on a shared connection only while it is open in PuriCat. A tool never opens a connection, starts an SSH tunnel or reads the Keychain because an agent asked: the answer says to open the connection in PuriCat first.
 
 ### 2. A fixed place for the socket, for this user only
@@ -73,7 +75,7 @@ Every tool names the connection by its name in PuriCat, and the database (and th
 | 3. Propose | `propose_sql`: ADR 0017's proposal, shown in PuriCat for review; returns an id | Structure |
 | 3. Propose | `proposal_status`: pending, rejected, ran (with the outcome) or failed | Structure |
 
-As built in slice 1: `list_connections` also gives the database the profile opens by default, if it names one, so an agent can go straight to its tables. `run_select` takes no schema: names are qualified in the SQL. SQL Server connections cannot be shared yet: ADR 0032 builds browsing only, and the reading tool has no SQL Server path.
+As built in slice 1: `list_connections` also gives the databases ticked of each connection, so an agent can go straight to them. `run_select` takes no schema: names are qualified in the SQL. SQL Server connections cannot be shared yet: ADR 0032 builds browsing only, and the reading tool has no SQL Server path.
 
 The "show" tools do not bring PuriCat's window forward by themselves; the answer says where the tab opened. Approving a proposal is ADR 0017's dialog and impact guard, unchanged. A proposal waits in PuriCat until the person decides or the app closes; it never runs because time passed.
 
@@ -129,6 +131,9 @@ Limitations:
 - **Same-user processes are trusted** (decision 6), now for as long as the link is on, not for one turn.
 - **Codex is not verified.**
 - **"Credentials and hosts stay inside PuriCat" means what PuriCat stores.** At "Structure and rows", `run_select` reads whatever the connection's account may read, which can include the server's own identity (its host name, the current user, version details) and, where the account is allowed, the server's account tables with their password hashes.
+- **MySQL's database scope is a filter on the query's text** (decision 1). A view or a stored function in a ticked database runs as it was defined and can read another database. The reading of `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES` is covered by unit tests only, not against a server with those modes.
+- **Whether a database of a given name exists can be learned on MySQL** by naming it in a query: a name that is not a database goes on to the server, which answers with its own error.
+- **PostgreSQL shows other databases' names and activity at "Structure and rows".** `pg_database` lists every database's name, and `pg_stat_activity` the query text of other sessions, other databases' included, as far as the account may see. `dblink` or `postgres_fdw`, if installed in a ticked database, can reach other databases.
 - **This widens the AI work before ADR 0017's verification gaps are closed**, which ROADMAP.md recommends against; it is done at the owner's request. The reading tool is ADR 0017's, so its gaps are this record's too.
 
 ## Licensing
