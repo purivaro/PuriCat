@@ -85,7 +85,7 @@
     "newTitle": "New connection",
     "editTitle": "Edit connection",
     "engine": "Database engine",
-    "sqlserverNote": "In this version PuriCat connects to SQL Server, browses its databases, schemas, tables and views, and reads rows. Query tabs, editing and the other tools come in later versions.",
+    "sqlserverNote": "In this version PuriCat connects to SQL Server, browses its databases, schemas, tables and views, reads rows and runs T-SQL in query tabs. Editing rows in a table and the other tools come in later versions.",
     "sqlserverTls": "SQL Server always encrypts the sign-in, even with TLS off. “Verify CA” and “Verify full” both check the server’s name in its certificate.",
     "readOnlyHintSqlserver": "Not needed: this version only reads from SQL Server. SQL Server has no read-only session to ask for, so for writing later, use an account that can only read (such as a member of db_datareader).",
     "name": "Name",
