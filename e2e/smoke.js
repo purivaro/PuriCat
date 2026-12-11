@@ -2851,7 +2851,7 @@
       await waitFor(dialog, "connection dialog");
       await click(document.querySelector('[role="dialog"] [data-engine="sqlserver"]'), "SQL Server");
       const note = flat(await waitFor(() => document.querySelector("[data-sqlserver-note]"), "what this version does with SQL Server"));
-      // There is no read-only session to ask SQL Server for, and nothing here writes to it.
+      // There is no read-only session to ask SQL Server for: its query tabs can write.
       const readOnly = document.querySelector('[role="dialog"] [role="switch"][aria-label="Read-only session"]');
       if (!readOnly?.disabled || readOnly.getAttribute("aria-checked") === "true") throw new Error("a read-only session is offered for SQL Server");
       const defaultPort = field("Port").value;
