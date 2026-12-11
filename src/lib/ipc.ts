@@ -291,6 +291,8 @@ export const ipc = {
   linkForgetFolder: (folder: string) => invoke<LinkStatus>("link_forget_folder", { folder }),
   linkCalls: () => invoke<LinkCall[]>("link_calls"),
   linkClearCalls: () => invoke<LinkStatus>("link_clear_calls"),
+  /** The window opened the tab a show request asked for (its title), or could not (why). */
+  linkShown: (id: number, title: string | null, error: string | null) => invoke<void>("link_shown", { id, title, error }),
   /** End-to-end tests only: run `puricat --mcp` in a folder of the test's data directory. */
   e2eLinkClient: (folder: string, input: string) => invoke<string>("e2e_link_client", { folder, input }),
   /** What the backup dialog of a database shows: the dump tool, the saved settings, the history. */

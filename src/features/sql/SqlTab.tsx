@@ -1,6 +1,7 @@
 import { save } from "@tauri-apps/plugin-dialog";
 import {
   AlignLeft,
+  Cable,
   ChevronDown,
   CircleAlert,
   CircleCheck,
@@ -19,6 +20,7 @@ import {
   Trash2,
   TriangleAlert,
   Unplug,
+  X,
 } from "lucide-react";
 import { AlertDialog, DropdownMenu } from "radix-ui";
 import { type PointerEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -54,7 +56,7 @@ import type {
 import { nodeKey, sessionOf, useConnections } from "../../stores/connections";
 import { HostKeyButton } from "../connections/HostKeyCheck";
 import { useSettings } from "../../stores/settings";
-import { type SqlTab, sqlEditors, sqlSeed, sqlTextKey, useWorkspace } from "../../stores/workspace";
+import { linkNote, shownOutcome, type SqlTab, sqlEditors, sqlSeed, sqlTextKey, useWorkspace } from "../../stores/workspace";
 import { DataGrid, type Selection } from "../table/DataGrid";
 import { EMPTY } from "../table/pending";
 import { type ParamDraft, remember, rememberedFor } from "./params";
@@ -122,9 +124,12 @@ export default function SqlTabView({ tab, active }: { tab: SqlTab; active: boole
   const [editorHeight, setEditorHeight] = useState(240);
   const [maxRows, setMaxRows] = useState(1000);
   const [running, setRunning] = useState(false);
-  const [outcome, setOutcome] = useState<RunOutcome | null>(null);
+  // A tab the Claude Code link opened starts with the read-only run it made.
+  const [outcome, setOutcome] = useState<RunOutcome | null>(() => shownOutcome(tab.id) ?? null);
   const [failure, setFailure] = useState<string | null>(null);
-  const [view, setView] = useState<"messages" | number>("messages");
+  const [view, setView] = useState<"messages" | number>(() => shownOutcome(tab.id)?.statements[0]?.results[0]?.id ?? "messages");
+  const note = linkNote(tab.id);
+  const [noteHidden, setNoteHidden] = useState(false);
   const [selection, setSelection] = useState<Selection | null>(null);
   const [confirm, setConfirm] = useState<{ sql: string; limit: number | null; risky: SqlStatement[]; params?: Record<string, ParamValue> } | null>(null);
   // Named parameters asked for before a run or an explain; the answer resolves the promise.
@@ -789,6 +794,29 @@ export default function SqlTabView({ tab, active }: { tab: SqlTab; active: boole
           </div>
         )}
       </div>
+
+      {/* Who put this query here, when it was Claude Code through the link */}
+      {note && !noteHidden && (
+        <div
+          data-sql-link-note={!note.ran ? "not-run" : shownOutcome(tab.id)?.statements[0]?.status === "error" ? "failed" : "ran"}
+          title={`${note.client} · ${note.folder}`}
+          className={cn(
+            "flex shrink-0 items-center gap-2 border-b border-border px-3 py-1.5 text-xs",
+            note.ran ? "bg-info-soft text-fg" : "bg-warn-soft text-fg",
+          )}
+        >
+          <Cable aria-hidden className="size-3.5 shrink-0 text-fg-muted" />
+          <span className="min-w-0 flex-1">
+            {t(
+              !note.ran ? "sql.linkNotRun" : shownOutcome(tab.id)?.statements[0]?.status === "error" ? "sql.linkFailed" : "sql.linkRan",
+              { folder: note.folder.split("/").filter(Boolean).pop() ?? note.folder },
+            )}
+          </span>
+          <IconButton label={t("sql.linkHide")} onClick={() => setNoteHidden(true)} className="size-6">
+            <X className="size-3.5" />
+          </IconButton>
+        </div>
+      )}
 
       {/* Editor */}
       <div style={{ height: editorHeight }} className="relative shrink-0">

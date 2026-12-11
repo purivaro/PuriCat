@@ -1161,6 +1161,8 @@ async fn run_on_console(
     sql: &str,
     options: &RunOptions,
 ) -> Result<RunOutcome> {
+    // A result the Claude Code link put in this tab is replaced by this run.
+    crate::link::forget_result(state, tab);
     let slot = console_slot(state, id, tab, database.clone()).await?;
     let mut console = slot.console.lock().await;
     slot.stop.store(false, Ordering::Relaxed);
@@ -1207,6 +1209,7 @@ pub async fn cancel_sql(state: State<'_, AppState>, tab: String) -> Result<()> {
 /// transaction is rolled back by the server.
 #[tauri::command]
 pub async fn close_console(state: State<'_, AppState>, tab: String) -> Result<()> {
+    crate::link::forget_result(&state, &tab);
     let slot = state.consoles.lock().await.remove(&tab);
     if let Some(slot) = slot {
         slot.abandon().await;
@@ -1284,12 +1287,18 @@ pub async fn export_result(
     format: Format,
     path: String,
 ) -> Result<usize> {
-    let slot = state
-        .consoles
-        .lock()
-        .await
-        .get(&tab)
-        .cloned()
+    let slot = state.consoles.lock().await.get(&tab).cloned();
+    // A tab the Claude Code link opened shows a result read on a connection of its own.
+    let shown = match (&slot, result) {
+        (None, 0) => crate::link::shown_result(&state, &tab),
+        _ => None,
+    };
+    if let Some(set) = shown {
+        return tokio::task::block_in_place(|| {
+            export::write(std::path::Path::new(&path), format, &set)
+        });
+    }
+    let slot = slot
         .ok_or_else(|| Error::NotFound("This query tab's results (run the query again)".into()))?;
     let console = slot.console.lock().await;
     let set = console.result(result)?;

@@ -6,20 +6,23 @@
 //! decides with [`run_tool`] over the connections the person shared. The bridge holds no
 //! credentials and has no database code; the socket exists only while the link is on.
 //!
-//! Only reading is here (slice 1): the catalogue and `run_select`. `propose_sql` of
-//! [`DbTools`] is never reachable through the link.
+//! Reading (slice 1): the catalogue and `run_select`. Showing (slice 2): `open_table` and
+//! `show_query` put a table or a query and its result in front of the person, through the
+//! app's [`Window`]; the rows stay there. `propose_sql` of [`DbTools`] is never reachable
+//! through the link.
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::agent_tools::{DbTools, MAX_ROWS};
-use crate::db::Session;
+use crate::agent_tools::{read_rows, DbTools, MAX_ROWS};
+use crate::db::console::ResultSet;
+use crate::db::{script, ObjectKind, Session, TableRef};
 use crate::mcp::{ToolHost, ToolOutput, ToolSpec};
 use crate::model::{Engine, Environment};
 use crate::{Error, Result};
@@ -39,6 +42,10 @@ const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_CONCURRENT_CALLS: usize = 4;
 /// How long the bridge waits for the app's answer. `run_select` gives up after 30 seconds.
 const REPLY_TIMEOUT: Duration = Duration::from_secs(90);
+/// Rows `show_query` fetches for the person, as many as a query tab keeps by default.
+pub const SHOW_ROWS: u32 = 1000;
+/// The longest text `show_query` puts in a tab.
+const MAX_SHOW_CHARS: usize = 50_000;
 /// What a client claims about itself is cut to this before it is kept or shown.
 pub const MAX_CLIENT_CHARS: usize = 100;
 pub const MAX_FOLDER_CHARS: usize = 500;
@@ -126,6 +133,47 @@ impl From<ToolOutput> for Reply {
             text: output.text,
             is_error: output.is_error,
         }
+    }
+}
+
+/// What a "show" tool asks of PuriCat's window, once every check has passed.
+#[derive(Debug)]
+pub enum Show {
+    /// Open a table or a view in its tab.
+    Table {
+        connection_id: String,
+        table: TableRef,
+        kind: ObjectKind,
+    },
+    /// Open a new query tab with the text and, when it ran, its result.
+    Query {
+        connection_id: String,
+        database: String,
+        sql: String,
+        ran: Option<Ran>,
+    },
+}
+
+/// A query `show_query` ran, read-only, for the person to see.
+#[derive(Debug)]
+pub struct Ran {
+    /// The rows (at most [`SHOW_ROWS`]) and whether more existed, or the server's error.
+    pub result: std::result::Result<(ResultSet, bool), String>,
+    pub elapsed_ms: u64,
+}
+
+/// PuriCat's window, as the show tools reach it.
+pub trait Window: Send + Sync {
+    /// Put `show` in front of the person. Returns the tab's title, or why it was not shown.
+    fn show(&self, show: Show) -> impl Future<Output = std::result::Result<String, String>> + Send;
+}
+
+/// No window: the show tools are refused. For callers that have none.
+pub struct NoWindow;
+
+impl Window for NoWindow {
+    async fn show(&self, _show: Show) -> std::result::Result<String, String> {
+        Err("PuriCat has no window to show it in".into())
     }
 }
 
@@ -249,6 +297,41 @@ pub fn tools() -> Vec<ToolSpec> {
                     "connection": connection, "database": database,
                     "sql": { "type": "string" },
                     "max_rows": { "type": "integer", "minimum": 1, "maximum": MAX_ROWS },
+                },
+                "required": ["connection", "database", "sql"],
+            }),
+            read_only: true,
+        },
+        ToolSpec {
+            name: "open_table",
+            description: "Open a table or view in a tab in the PuriCat app, for the person to \
+                          look at. Its rows are shown to the person there, not returned to you."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "connection": connection, "database": database, "schema": schema,
+                    "table": { "type": "string" },
+                },
+                "required": ["connection", "database", "table"],
+            }),
+            read_only: true,
+        },
+        ToolSpec {
+            name: "show_query",
+            description: format!(
+                "Open ONE read-only statement (SELECT, WITH, EXPLAIN) in a new query tab in the \
+                 PuriCat app, for the person to look at. On a connection shared with rows it \
+                 also runs there, read-only, and the person sees up to {SHOW_ROWS} rows; you get \
+                 only whether it ran, the row count and any error. Use run_select to read rows \
+                 yourself. Anything that writes is refused. The same rules as run_select apply \
+                 to the names it uses."
+            ),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "connection": connection, "database": database,
+                    "sql": { "type": "string" },
                 },
                 "required": ["connection", "database", "sql"],
             }),
@@ -524,11 +607,12 @@ async fn list_databases(connection: &Shared, session: &Session) -> Result<String
     })
 }
 
-async fn dispatch(
+async fn dispatch<W: Window>(
     shared: &[Shared],
     tool: &str,
     arguments: &Value,
     stop: Arc<AtomicBool>,
+    window: &W,
 ) -> Result<ToolOutput> {
     if tool == "list_connections" {
         return Ok(ToolOutput {
@@ -539,7 +623,13 @@ async fn dispatch(
     // Only these reach a connection. Anything else, propose_sql included, does not exist here.
     if !matches!(
         tool,
-        "list_databases" | "list_schemas" | "list_tables" | "describe_table" | "run_select"
+        "list_databases"
+            | "list_schemas"
+            | "list_tables"
+            | "describe_table"
+            | "run_select"
+            | "open_table"
+            | "show_query"
     ) {
         return Err(Error::Invalid("That tool is not available".into()));
     }
@@ -577,7 +667,24 @@ async fn dispatch(
         Error::Invalid("Give the database's name in \"database\"; list_databases lists them".into())
     })?;
     check_database(connection, database)?;
-    if tool == "run_select" && connection.engine == Engine::Mysql {
+    let reads = matches!(tool, "run_select" | "show_query");
+    if tool == "show_query" {
+        // The text alone decides: refused before anything reaches the server.
+        let sql = text_arg(arguments, "sql")
+            .ok_or_else(|| Error::Invalid("Give the statement in \"sql\"".into()))?;
+        if sql.chars().count() > MAX_SHOW_CHARS {
+            return Err(Error::Invalid(format!(
+                "That statement is longer than {MAX_SHOW_CHARS} characters"
+            )));
+        }
+        script::single_read(connection.engine, sql).map_err(|why| {
+            Error::Invalid(format!(
+                "{why}. show_query shows reading statements only; PuriCat takes no changes \
+                 from here."
+            ))
+        })?;
+    }
+    if reads && connection.engine == Engine::Mysql {
         let sql = text_arg(arguments, "sql").unwrap_or_default();
         // Read now: a database created since the person ticked theirs is not shared either.
         let server: Vec<String> = session
@@ -593,6 +700,13 @@ async fn dispatch(
             .map(|d| d.name)
             .collect();
         mysql_scope(sql, &connection.databases, &server).map_err(Error::Invalid)?;
+    }
+    match tool {
+        "open_table" => return open_table(connection, &session, database, arguments, window).await,
+        "show_query" => {
+            return show_query(connection, &session, database, arguments, stop, window).await
+        }
+        _ => {}
     }
     if tool == "list_schemas" && !session.capabilities().schemas {
         return Err(Error::Invalid(format!(
@@ -614,15 +728,167 @@ async fn dispatch(
     Ok(tools.call(tool, arguments.clone()).await)
 }
 
+/// Where a call's database is, in words: `database shop on "Shop DB"`.
+fn place(connection: &Shared, database: &str, schema: Option<&str>) -> String {
+    match schema {
+        Some(schema) => format!(
+            "schema {schema} of database {database} on \"{}\"",
+            connection.name
+        ),
+        None => format!("database {database} on \"{}\"", connection.name),
+    }
+}
+
+/// `open_table`: the table must be in the catalogue; its kind comes from there.
+async fn open_table<W: Window>(
+    connection: &Shared,
+    session: &Session,
+    database: &str,
+    arguments: &Value,
+    window: &W,
+) -> Result<ToolOutput> {
+    let name = text_arg(arguments, "table")
+        .ok_or_else(|| Error::Invalid("Give the table's name in \"table\"".into()))?;
+    let schema = session.capabilities().schemas.then(|| {
+        text_arg(arguments, "schema")
+            .unwrap_or("public")
+            .to_string()
+    });
+    let objects = session.list_objects(database, schema.as_deref()).await?;
+    // Exactly the name, or else the one name that differs from it only in case.
+    let object = objects
+        .iter()
+        .find(|o| o.name == name)
+        .or_else(|| {
+            let lower = name.to_lowercase();
+            let mut close = objects.iter().filter(|o| o.name.to_lowercase() == lower);
+            match (close.next(), close.next()) {
+                (Some(one), None) => Some(one),
+                _ => None,
+            }
+        })
+        .ok_or_else(|| {
+            Error::Invalid(format!(
+                "There is no table or view \"{name}\" in {}. list_tables lists them.",
+                place(connection, database, schema.as_deref())
+            ))
+        })?;
+    let what = match object.kind {
+        ObjectKind::Table => "table",
+        ObjectKind::View => "view",
+        ObjectKind::Matview => "materialized view",
+    };
+    let text = format!(
+        "Opened the {what} \"{}\" of {} in a tab in PuriCat. The person sees its rows there; \
+         none are returned here.",
+        object.name,
+        place(connection, database, schema.as_deref())
+    );
+    window
+        .show(Show::Table {
+            connection_id: connection.id.clone(),
+            table: TableRef {
+                database: database.to_string(),
+                schema,
+                name: object.name.clone(),
+            },
+            kind: object.kind,
+        })
+        .await
+        .map_err(Error::Unsupported)?;
+    Ok(ToolOutput {
+        text,
+        is_error: false,
+    })
+}
+
+/// `show_query`: the text was checked by [`dispatch`]. It runs, read-only, only on a
+/// connection whose rows are shared; the client learns the count, never a value.
+async fn show_query<W: Window>(
+    connection: &Shared,
+    session: &Session,
+    database: &str,
+    arguments: &Value,
+    stop: Arc<AtomicBool>,
+    window: &W,
+) -> Result<ToolOutput> {
+    let sql = text_arg(arguments, "sql").unwrap_or_default().to_string();
+    let rows = connection.effective_level() == Level::Rows;
+    let ran = if rows {
+        let started = Instant::now();
+        let result = read_rows(session, database, &sql, SHOW_ROWS, &stop)
+            .await
+            .map_err(|e| e.to_string());
+        Some(Ran {
+            result,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+        })
+    } else {
+        None
+    };
+    let mut is_error = false;
+    let outcome = match &ran {
+        Some(Ran {
+            result: Ok((set, capped)),
+            ..
+        }) => format!(
+            "ran it there, read-only: {}{}. The rows are shown to the person, not returned \
+             here; use run_select to read rows yourself.",
+            match set.rows.len() {
+                1 => "1 row".to_string(),
+                n => format!("{n} rows"),
+            },
+            if *capped {
+                format!(" (the first {SHOW_ROWS}; more exist)")
+            } else {
+                String::new()
+            }
+        ),
+        Some(Ran {
+            result: Err(why), ..
+        }) => {
+            is_error = true;
+            format!("it failed there: {why}")
+        }
+        None => format!(
+            "did not run it: \"{}\" is shared for its structure only{}. The person can run it \
+             there.",
+            connection.name,
+            if connection.environment == Environment::Production {
+                " (rows of a Production connection never are)"
+            } else {
+                ""
+            }
+        ),
+    };
+    let title = window
+        .show(Show::Query {
+            connection_id: connection.id.clone(),
+            database: database.to_string(),
+            sql,
+            ran,
+        })
+        .await
+        .map_err(Error::Unsupported)?;
+    Ok(ToolOutput {
+        text: format!(
+            "Opened the query in a new tab in PuriCat (\"{title}\") for {}, and {outcome}",
+            place(connection, database, None)
+        ),
+        is_error,
+    })
+}
+
 /// Do what a call asks, on what is shared. Every check is made here, at the time of the call.
-/// `stop` cancels a running query.
-pub async fn run_tool(
+/// `stop` cancels a running query. `window` shows what `open_table` and `show_query` ask for.
+pub async fn run_tool<W: Window>(
     shared: &[Shared],
     tool: &str,
     arguments: &Value,
     stop: Arc<AtomicBool>,
+    window: &W,
 ) -> ToolOutput {
-    match dispatch(shared, tool, arguments, stop).await {
+    match dispatch(shared, tool, arguments, stop, window).await {
         Ok(output) => output,
         Err(e) => ToolOutput {
             text: e.to_string(),
@@ -907,7 +1173,14 @@ mod tests {
     }
 
     async fn call(shared: &[Shared], tool: &str, arguments: Value) -> ToolOutput {
-        run_tool(shared, tool, &arguments, Arc::new(AtomicBool::new(false))).await
+        run_tool(
+            shared,
+            tool,
+            &arguments,
+            Arc::new(AtomicBool::new(false)),
+            &NoWindow,
+        )
+        .await
     }
 
     /// A SQLite file with one table, and a session on it.
@@ -961,7 +1234,9 @@ mod tests {
                 "list_schemas",
                 "list_tables",
                 "describe_table",
-                "run_select"
+                "run_select",
+                "open_table",
+                "show_query"
             ]
         );
         assert!(tools().iter().all(|t| t.read_only));
@@ -1375,7 +1650,7 @@ mod tests {
             let replies = exchange(&socket, SESSION).await;
             assert_eq!(replies.len(), 4);
             assert_eq!(replies[0]["result"]["serverInfo"]["name"], "puricat");
-            assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 6);
+            assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 8);
             assert_eq!(replies[2]["result"]["isError"], true);
             assert!(replies[2]["result"]["content"][0]["text"]
                 .as_str()

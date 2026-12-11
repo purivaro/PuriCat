@@ -1,15 +1,18 @@
 //! The app's end of the Claude Code link (ADR 0033): the switch, what is shared, the folders
-//! the person allowed, and the calls of this run.
+//! the person allowed, the calls of this run, and the window the show tools open tabs in.
 //!
 //! What is shared and which folders are allowed live in the settings table, under `link.`.
 //! The web view changes them only through the commands here, which check what they store;
 //! every call is checked again at the time it is made.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use puricat_core::link::{self, Level, Reply, Request, Shared};
+use puricat_core::db::console::{self, ResultSet, RunOutcome};
+use puricat_core::db::{ObjectKind, TableRef};
+use puricat_core::link::{self, Level, Reply, Request, Shared, Show};
 use puricat_core::model::{Engine, Environment};
 use puricat_core::{Error, Result};
 use serde::Serialize;
@@ -19,6 +22,12 @@ use crate::state::AppState;
 
 /// Sent to the web view whenever something in [`LinkStatus`] changed.
 pub const CHANGED_EVENT: &str = "link-changed";
+/// Sent to the web view to open a tab for a show tool; it answers with [`link_shown`].
+pub const SHOW_EVENT: &str = "link-show";
+/// How long a show tool waits for the window to say it opened the tab.
+const SHOW_TIMEOUT: Duration = Duration::from_secs(10);
+/// Results of `show_query` kept for export, the oldest forgotten first.
+const MAX_RESULTS: usize = 20;
 const ENABLED_KEY: &str = "link.enabled";
 const SHARE_PREFIX: &str = "link.share.";
 /// The databases ticked for a connection: a JSON list of exact names.
@@ -71,6 +80,159 @@ pub struct LinkState {
     declined: Mutex<Vec<String>>,
     calls: Mutex<VecDeque<Call>>,
     next_call: AtomicU64,
+    /// Show requests waiting for the window's answer, by id.
+    pending: Mutex<HashMap<u64, tokio::sync::oneshot::Sender<std::result::Result<String, String>>>>,
+    next_show: AtomicU64,
+    /// What `show_query` read, by tab, so the tab can export it; until the tab runs a
+    /// query of its own or closes.
+    results: Mutex<VecDeque<(String, ResultSet)>>,
+}
+
+/// A tab the window is asked to open, for `open_table` (`kind` "table") or `show_query`
+/// ("query").
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct ShowRequest {
+    id: u64,
+    kind: &'static str,
+    connection_id: String,
+    /// Who asked, to say so in the tab.
+    client: String,
+    folder: String,
+    table: Option<TableRef>,
+    object_kind: Option<ObjectKind>,
+    /// A new query tab's id, under which its result is kept for export.
+    tab_id: Option<String>,
+    database: Option<String>,
+    sql: Option<String>,
+    /// The read-only run, shaped as a run of the tab's own; `None` when it did not run.
+    outcome: Option<RunOutcome>,
+}
+
+/// The result `show_query` put in a tab, for export, if it is still kept.
+pub fn shown_result(state: &AppState, tab: &str) -> Option<ResultSet> {
+    let results = state.link.results.lock().unwrap();
+    results
+        .iter()
+        .find(|(id, _)| id == tab)
+        .map(|(_, set)| set.clone())
+}
+
+/// The tab ran a query of its own, or closed: what `show_query` put there is not needed.
+pub fn forget_result(state: &AppState, tab: &str) {
+    state
+        .link
+        .results
+        .lock()
+        .unwrap()
+        .retain(|(id, _)| id != tab);
+}
+
+fn keep_result(state: &AppState, tab: &str, set: ResultSet) {
+    let mut results = state.link.results.lock().unwrap();
+    results.push_back((tab.to_string(), set));
+    while results.len() > MAX_RESULTS {
+        results.pop_front();
+    }
+}
+
+/// Removes a show request that is no longer waited for: answered, timed out, or its call
+/// ended (the caller went away, the link was turned off).
+struct Waiting<'a> {
+    link: &'a LinkState,
+    id: u64,
+}
+
+impl Drop for Waiting<'_> {
+    fn drop(&mut self) {
+        self.link.pending.lock().unwrap().remove(&self.id);
+    }
+}
+
+/// PuriCat's window for one call: a tab is opened by the web view, which says when it has.
+struct CallWindow<'a> {
+    app: &'a AppHandle,
+    client: String,
+    folder: String,
+    /// `show_query` ran its query: `Some(true)` when it worked.
+    ran: Mutex<Option<bool>>,
+}
+
+impl link::Window for CallWindow<'_> {
+    async fn show(&self, show: Show) -> std::result::Result<String, String> {
+        let state = self.app.state::<AppState>();
+        let id = state.link.next_show.fetch_add(1, Ordering::Relaxed);
+        let mut request = ShowRequest {
+            id,
+            kind: "table",
+            connection_id: String::new(),
+            client: self.client.clone(),
+            folder: self.folder.clone(),
+            table: None,
+            object_kind: None,
+            tab_id: None,
+            database: None,
+            sql: None,
+            outcome: None,
+        };
+        let mut kept = None;
+        match show {
+            Show::Table {
+                connection_id,
+                table,
+                kind,
+            } => {
+                request.connection_id = connection_id;
+                request.table = Some(table);
+                request.object_kind = Some(kind);
+            }
+            Show::Query {
+                connection_id,
+                database,
+                sql,
+                ran,
+            } => {
+                let tab = format!("sql:link-{}-{id}", now_ms());
+                request.outcome = ran.map(|ran| {
+                    *self.ran.lock().unwrap() = Some(ran.result.is_ok());
+                    match ran.result {
+                        Ok((set, capped)) => {
+                            let outcome =
+                                console::read_outcome(&sql, Ok((&set, capped)), ran.elapsed_ms);
+                            keep_result(&state, &tab, set);
+                            kept = Some(tab.clone());
+                            outcome
+                        }
+                        Err(why) => console::read_outcome(&sql, Err(&why), ran.elapsed_ms),
+                    }
+                });
+                request.kind = "query";
+                request.connection_id = connection_id;
+                request.tab_id = Some(tab);
+                request.database = Some(database);
+                request.sql = Some(sql);
+            }
+        }
+        let (answer, answered) = tokio::sync::oneshot::channel();
+        state.link.pending.lock().unwrap().insert(id, answer);
+        let _waiting = Waiting {
+            link: &state.link,
+            id,
+        };
+        let shown = match self.app.emit(SHOW_EVENT, &request) {
+            Err(e) => Err(format!("PuriCat's window could not be reached: {e}")),
+            Ok(()) => match tokio::time::timeout(SHOW_TIMEOUT, answered).await {
+                Ok(Ok(answer)) => answer,
+                _ => Err("PuriCat's window did not open it in time".into()),
+            },
+        };
+        if shown.is_err() {
+            if let Some(tab) = kept {
+                forget_result(&state, &tab);
+            }
+        }
+        shown
+    }
 }
 
 #[derive(Serialize)]
@@ -363,22 +525,32 @@ impl link::Handler for Host {
             };
         }
         let shared = shared(&state).await;
+        let window = CallWindow {
+            app: &self.app,
+            client: client.clone(),
+            folder: folder.clone(),
+            ran: Mutex::new(None),
+        };
         let output = link::run_tool(
             &shared,
             &request.tool,
             &request.arguments,
             Arc::new(AtomicBool::new(false)),
+            &window,
         )
         .await;
         // Reading rows goes into the activity log, as in the AI panel: the client and the
-        // folder take the place of the provider and the model.
-        if request.tool == "run_select" {
+        // folder take the place of the provider and the model. A query show_query ran is a
+        // read too, though its rows went to the window; one it only opened is not.
+        let event = match (request.tool.as_str(), *window.ran.lock().unwrap()) {
+            ("run_select", _) | ("show_query", None) if output.is_error => Some("read_failed"),
+            ("run_select", _) => Some("read"),
+            ("show_query", Some(true)) => Some("read"),
+            ("show_query", Some(false)) => Some("read_failed"),
+            _ => None,
+        };
+        if let Some(event) = event {
             if let Ok(connection) = link::resolve(&shared, &request.arguments) {
-                let event = if output.is_error {
-                    "read_failed"
-                } else {
-                    "read"
-                };
                 crate::commands::audit(
                     &state,
                     &connection.id,
@@ -573,6 +745,26 @@ pub async fn link_forget_folder(
     state.link.declined.lock().unwrap().retain(|f| *f != folder);
     changed(&app);
     Ok(status(&state).await)
+}
+
+/// The window's answer to a [`SHOW_EVENT`]: the tab's title, or why it was not opened.
+#[tauri::command]
+pub fn link_shown(
+    state: State<'_, AppState>,
+    id: u64,
+    title: Option<String>,
+    error: Option<String>,
+) {
+    let answer = match (title, error) {
+        (Some(title), None) => Ok(cut(&title, 200)),
+        (_, error) => Err(cut(
+            &error.unwrap_or_else(|| "PuriCat's window did not open it".into()),
+            500,
+        )),
+    };
+    if let Some(waiting) = state.link.pending.lock().unwrap().remove(&id) {
+        let _ = waiting.send(answer);
+    }
 }
 
 /// The calls of this run, most recent first, with exactly what each client was given.

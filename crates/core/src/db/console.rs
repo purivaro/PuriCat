@@ -904,7 +904,36 @@ impl Console {
     }
 }
 
-pub(crate) fn preview(id: usize, set: &ResultSet, capped: bool) -> ResultPreview {
+/// One reading statement that ran elsewhere ([`Console::read_only`], for the Claude Code
+/// link), shaped as a query tab shows a run of its own. Its result, if any, has id 0.
+pub fn read_outcome(
+    sql: &str,
+    result: std::result::Result<(&ResultSet, bool), &str>,
+    elapsed_ms: u64,
+) -> RunOutcome {
+    let (status, results, message) = match result {
+        Ok((set, capped)) => (Status::Ok, vec![preview(0, set, capped)], None),
+        Err(why) => (Status::Error, Vec::new(), Some(why.to_string())),
+    };
+    RunOutcome {
+        statements: vec![StatementOutcome {
+            sql: sql.to_string(),
+            kind: Kind::Read,
+            status,
+            results,
+            rows_affected: None,
+            message,
+            elapsed_ms,
+        }],
+        skipped: 0,
+        resume: None,
+        in_transaction: false,
+        connection_lost: false,
+        elapsed_ms,
+    }
+}
+
+pub fn preview(id: usize, set: &ResultSet, capped: bool) -> ResultPreview {
     let mut truncated = Vec::new();
     let rows = set
         .rows

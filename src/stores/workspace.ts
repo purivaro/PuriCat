@@ -1,7 +1,7 @@
 import { create } from "zustand";
 
 import { ipc } from "../lib/ipc";
-import type { ObjectKind, RowFilter, TableRef } from "../lib/types";
+import type { LinkShowRequest, ObjectKind, RowFilter, RunOutcome, TableRef } from "../lib/types";
 
 export interface TableTab {
   id: string;
@@ -39,6 +39,30 @@ export const sqlSeed = (tabId: string) => seeds.get(tabId);
 /** What each open query tab's editor holds right now, for the agent's context. */
 export const sqlEditors = new Map<string, () => string>();
 
+/** Who opened a query tab through the Claude Code link, until the tab closes. */
+export interface LinkNote {
+  client: string;
+  folder: string;
+  /** The query ran, read-only, when the tab opened. */
+  ran: boolean;
+}
+const linkNotes = new Map<string, LinkNote>();
+export const linkNote = (tabId: string) => linkNotes.get(tabId);
+/** The read-only run a link-opened query tab starts with. */
+const shownOutcomes = new Map<string, RunOutcome>();
+export const shownOutcome = (tabId: string) => shownOutcomes.get(tabId);
+/** Tabs the Claude Code link may have open at once; it is refused beyond this. */
+export const MAX_LINK_TABS = 10;
+const linkTabs = new Set<string>();
+
+/** "Query 3": the next free number, so names stay unique while tabs are open. */
+function nextQueryTitle(tabs: Tab[]): string {
+  const used = new Set(tabs.flatMap((t) => (t.kind === "sql" ? [t.title] : [])));
+  let n = 1;
+  while (used.has(`Query ${n}`)) n++;
+  return `Query ${n}`;
+}
+
 const WELCOME: WelcomeTab = { id: "welcome", kind: "welcome" };
 
 export function tableTabId(connectionId: string, t: TableRef): string {
@@ -49,10 +73,14 @@ export function tableTabId(connectionId: string, t: TableRef): string {
 /** A closed query tab gives its connection back and its saved text is cleared. */
 function released(before: Tab[], after: Tab[]) {
   for (const t of before) {
-    if (t.kind === "sql" && !after.some((x) => x.id === t.id)) {
+    if (after.some((x) => x.id === t.id)) continue;
+    linkTabs.delete(t.id);
+    if (t.kind === "sql") {
       void ipc.closeConsole(t.id);
       void ipc.setSetting(sqlTextKey(t.id), "");
       seeds.delete(t.id);
+      linkNotes.delete(t.id);
+      shownOutcomes.delete(t.id);
     }
   }
 }
@@ -123,6 +151,12 @@ interface WorkspaceState {
   openTable: (connectionId: string, table: TableRef, objectKind: ObjectKind) => void;
   /** Open a new query tab, optionally with `text` already in the editor. */
   openSql: (connectionId: string, database: string | null, text?: string) => void;
+  /**
+   * Open what the Claude Code link asked for (ADR 0033): a table, or a new query tab with its
+   * text and read-only result. Returns the tab's title; throws, in words for the client, when
+   * it is refused.
+   */
+  showFromLink: (request: LinkShowRequest) => string;
   /** Show a saved script: the tab that already has it, or a new one. */
   openScript: (database: string | null, script: { id: number; connectionId: string; name: string; sql: string }) => void;
   /** A query tab becomes a saved script (it was saved under a name, or a script was loaded into it). */
@@ -203,16 +237,41 @@ export const useWorkspace = create<WorkspaceState>((set, get) => {
 
     openSql: (connectionId, database, text) => {
       const { tabs } = get();
-      // "Query 3" is the next free number, so names stay unique while tabs are open.
-      const used = new Set(tabs.flatMap((t) => (t.kind === "sql" ? [t.title] : [])));
-      let n = 1;
-      while (used.has(`Query ${n}`)) n++;
       const id = `sql:${crypto.randomUUID()}`;
       if (text) {
         seeds.set(id, text);
         void ipc.setSetting(sqlTextKey(id), text);
       }
-      commit({ tabs: [...tabs, { id, kind: "sql", connectionId, database, title: `Query ${n}` }], activeId: id });
+      commit({ tabs: [...tabs, { id, kind: "sql", connectionId, database, title: nextQueryTitle(tabs) }], activeId: id });
+    },
+
+    showFromLink: (request) => {
+      const { tabs } = get();
+      const full = () =>
+        new Error(
+          `${MAX_LINK_TABS} tabs that Claude Code opened are already open in PuriCat. Ask the person to close some of them first.`,
+        );
+      if (request.kind === "table") {
+        if (!request.table || !request.objectKind) throw new Error("The request named no table");
+        const id = tableTabId(request.connectionId, request.table);
+        if (!tabs.some((t) => t.id === id)) {
+          if (linkTabs.size >= MAX_LINK_TABS) throw full();
+          linkTabs.add(id);
+        }
+        get().openTable(request.connectionId, request.table, request.objectKind);
+        return request.table.name;
+      }
+      const { tabId: id, sql, database } = request;
+      if (!id || sql === null || database === null) throw new Error("The request named no query");
+      if (linkTabs.size >= MAX_LINK_TABS) throw full();
+      linkTabs.add(id);
+      const title = nextQueryTitle(tabs);
+      seeds.set(id, sql);
+      void ipc.setSetting(sqlTextKey(id), sql);
+      linkNotes.set(id, { client: request.client, folder: request.folder, ran: request.outcome !== null });
+      if (request.outcome) shownOutcomes.set(id, request.outcome);
+      commit({ tabs: [...tabs, { id, kind: "sql", connectionId: request.connectionId, database, title }], activeId: id });
+      return title;
     },
 
     openScript: (database, script) => {
