@@ -2830,7 +2830,7 @@
       await stage("ssh-browse", { firstRow: gridCells(), footer: footer() });
     }
 
-    // ---- SQL Server: connect, browse and read rows; nothing else is offered yet ---------
+    // ---- SQL Server: connect, browse, read rows and run T-SQL; nothing else yet ----------
     // The runner makes a database and a login that can only read it, on the local container
     // of TESTING.md; without one the placeholders stay as they are.
     const mssqlPort = "__MSSQL_PORT__";
@@ -2881,7 +2881,7 @@
       await click(msViews, "the views of sales");
       await waitFor(() => inMs("big_orders"), "the views of sales");
       const tree = [...msGroup().querySelectorAll("[data-tree-row]")].map(rowLabel);
-      // Only what this version does is offered: no query tab, no changes, no other tools.
+      // Only what this version does is offered: query tabs, but no changes and no other tools.
       const menus = {
         connection: await menuOf(treeRow("Shop on SQL Server"), "the connection's menu"),
         database: await menuOf(inMs("puricat_e2e"), "the database's menu"),
@@ -2889,12 +2889,13 @@
         table: await menuOf(inMs("orders"), "the table's menu"),
       };
       const offered = Object.values(menus).flat();
-      const notYet = ["New query", "Open SQL file", "New database", "Users", "Sessions", "Find", "Compare", "New table", "New view", "Definition", "Rename", "Change", "Copy rows", "Empty", "Drop", "Back up"];
+      const notYet = ["New database", "Users", "Sessions", "Find", "Compare", "New table", "New view", "Definition", "Rename", "Change", "Copy rows", "Empty", "Drop", "Back up"];
       const leaked = offered.filter((item) => notYet.some((x) => item.startsWith(x)));
       if (leaked.length) throw new Error(`SQL Server offers ${leaked.join(", ")}`);
+      if (!["New query", "Open SQL file…"].every((x) => menus.connection.some((item) => item.startsWith(x)))) throw new Error(`the connection's menu: ${menus.connection}`);
       if (menus.table.join() !== "Open data,Copy name") throw new Error(`the table's menu: ${menus.table}`);
       if (menus.schema.join() !== "Refresh") throw new Error(`the schema's menu: ${menus.schema}`);
-      if (menus.database.join() !== "Copy name,Refresh") throw new Error(`the database's menu: ${menus.database}`);
+      if (menus.database.join() !== "New query,Open SQL file…,Copy name,Refresh") throw new Error(`the database's menu: ${menus.database}`);
 
       // Rows, read only, with no filter to offer.
       await click(inMs("orders"), "orders on SQL Server");
@@ -2915,6 +2916,69 @@
       await stage("sqlserver-cell", { shortened, whole: msBox.value.length, where: document.querySelector("[data-cell-dialog] [data-cell-where]")?.textContent.trim() });
       await key("Escape");
       await waitFor(() => all("[data-cell-dialog]").every((d) => d.dataset.state === "closed"), "the SQL Server cell closed");
+
+      // A query tab on the database, from its menu: T-SQL runs batch by batch, split at GO,
+      // and what the server printed sits beside the batch that printed it.
+      await rightClick(inMs("puricat_e2e"));
+      await click(await waitFor(() => menuItem("New query"), "New query of the SQL Server database"), "new query on SQL Server");
+      await waitFor(() => frontTab()?.title.includes("Shop on SQL Server") && sqlTab()?.__editor, "a SQL Server query tab", 30000);
+      const msQueryTitle = frontTab().title;
+      const msDatabase = () => document.querySelector(`${panelSel} select[aria-label="Database"]`)?.value;
+      await waitFor(() => msDatabase() === "puricat_e2e", "the SQL Server query tab on puricat_e2e").catch(() => {
+        throw new Error(`the SQL Server query tab is on ${msDatabase()}`);
+      });
+      const msSql = { title: msQueryTitle, database: msDatabase() };
+      await runSql("-- SQL Server\nPRINT N'สวัสดีจาก T-SQL';\nSELECT code, customer, total FROM sales.orders WHERE code = 'SO-20001';\nGO\nSELECT DB_NAME() AS db, N'ไทย' AS word;");
+      await waitFor(() => !sqlButton("Stop") && gridCells().includes("SO-20001"), "rows in a SQL Server query tab", 20000);
+      msSql.row = gridCells();
+      msSql.tabs = all(`${panelSel} [role="tab"]`).map((b) => b.textContent.replace(/\s+/g, " ").trim());
+      msSql.summary = document.querySelector(`${panelSel} [data-sql-summary]`)?.textContent.trim();
+      if (msSql.row.join() !== "SO-20001,สมชาย ใจดี,1250.00") throw new Error(`the first batch's row: ${msSql.row}`);
+      await click(all(`${panelSel} [role="tab"]`).find((b) => b.textContent.trim().startsWith("Result 2")), "the second batch's result");
+      await waitFor(() => gridCells().join() === "puricat_e2e,ไทย", "the second batch's row");
+      await showMessages();
+      await waitFor(() => sqlStatus() === "ok,ok", "a message for each batch", 10000);
+      msSql.messages = messages();
+      msSql.notices = all(`${panelSel} [data-sql-notices]`).map((n) => n.textContent);
+      if (msSql.notices.join("|") !== "สวัสดีจาก T-SQL") throw new Error(`what the server printed: ${JSON.stringify(msSql.notices)}`);
+      await stage("sqlserver-query", { msSql });
+
+      // The impact guard: a batch that changes more rows than the connection allows is rolled
+      // back, and can then be run without the limit. The E2E login only reads, so the rows are
+      // its own, in a temporary table.
+      // (Each with a WHERE, and nothing dropped: those are asked about before they run.)
+      const pick = "UPDATE #picked SET code = code + '-x' WHERE code LIKE 'SO-%';";
+      await runSql(`SELECT TOP 40 o.code INTO #picked FROM sales.orders o CROSS JOIN sales.orders a CROSS JOIN sales.orders b CROSS JOIN sales.orders c;\nGO\n${pick}`);
+      await waitFor(() => !sqlButton("Stop") && sqlStatus() === "ok,blocked", "the guard on SQL Server", 20000);
+      const msGuard = { blocked: messages() };
+      if (!msGuard.blocked[1].text.includes("40")) throw new Error(`the blocked batch reads ${JSON.stringify(msGuard.blocked)}`);
+      await stage("sqlserver-blocked", { msGuard });
+      await runSql("SELECT COUNT(*) AS changed FROM #picked WHERE code LIKE '%-x';");
+      await waitFor(() => !sqlButton("Stop") && scalar() === "0", "nothing kept of the blocked batch", 20000);
+      await runSql(pick);
+      await waitFor(() => !sqlButton("Stop") && sqlStatus() === "blocked", "the batch blocked again", 20000);
+      await click(sqlButton("Run it without the limit"), "run it without the limit");
+      await waitFor(() => !sqlButton("Stop") && sqlStatus() === "ok" && messages()[0].text.includes("40 rows affected"), "the batch run without the limit", 20000);
+      msGuard.allowed = messages();
+      await runSql("SELECT COUNT(*) AS changed FROM #picked WHERE code LIKE '%-x';");
+      await waitFor(() => !sqlButton("Stop") && scalar() === "40", "the change kept", 20000);
+
+      // A transaction the user opens is theirs: the tab says so and holds its database.
+      await runSql("BEGIN TRANSACTION;\nUPDATE #picked SET code = 'tx' WHERE code LIKE 'SO-%';");
+      const msBadge = await waitFor(() => document.querySelector(`${panelSel} [data-sql-transaction]`), "the transaction on SQL Server", 20000);
+      const msTxn = { badge: msBadge.textContent.trim(), databaseLocked: document.querySelector(`${panelSel} select[aria-label="Database"]`).disabled };
+      await runSql("ROLLBACK;\nSELECT COUNT(*) AS still_tx FROM #picked WHERE code = 'tx';");
+      await waitFor(() => !sqlButton("Stop") && !document.querySelector(`${panelSel} [data-sql-transaction]`) && scalar() === "0", "the transaction rolled back", 20000);
+      msTxn.databaseLockedAfter = document.querySelector(`${panelSel} select[aria-label="Database"]`).disabled;
+      if (!msTxn.databaseLocked || msTxn.databaseLockedAfter) throw new Error(`the transaction on SQL Server: ${JSON.stringify(msTxn)}`);
+
+      // Stop ends a long batch, and the tab runs the next one on the same connection.
+      const msStop = await stopRun("WAITFOR DELAY '00:00:30';", "SQL Server");
+      await runSql("SELECT 7 AS after_stop;");
+      await waitFor(() => !sqlButton("Stop") && scalar() === "7", "a run after Stop (SQL Server)", 20000);
+      await stage("sqlserver-more", { msGuard, msTxn, msStop });
+      await click(document.querySelector('[role="tab"][aria-selected="true"] button'), "close the SQL Server query tab");
+      await waitFor(() => !all('[role="tab"]').some((t) => t.title === msQueryTitle), "the SQL Server query tab to close");
     }
 
     // ---- duplicate + delete through context menus -----------------------------------
