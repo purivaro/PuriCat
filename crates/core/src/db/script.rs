@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::model::Engine;
 use crate::{Error, Result};
 
+pub(crate) mod tsql;
+
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -62,6 +64,7 @@ fn scan_all(
     let bytes = sql.as_bytes();
     let mysql = engine == Engine::Mysql;
     let sqlite = engine == Engine::Sqlite;
+    let sqlserver = engine == Engine::Sqlserver;
     let mut depth = 0usize;
     let mut i = 0;
     while i < bytes.len() {
@@ -70,9 +73,10 @@ fn scan_all(
             // SQLite accepts MySQL's backticks around a name.
             b'\'' | b'"' | b'`' if c != b'`' || mysql || sqlite => {
                 // PostgreSQL treats backslashes literally unless the string is E'...';
-                // SQLite always does.
+                // SQLite and SQL Server always do.
                 let escapes = c != b'`'
                     && !sqlite
+                    && !sqlserver
                     && (mysql || (c == b'\'' && i > 0 && matches!(bytes[i - 1], b'e' | b'E')));
                 i += 1;
                 while i < bytes.len() {
@@ -114,6 +118,31 @@ fn scan_all(
                 }
                 i += 1;
             }
+            // SQL Server's brackets, where a doubled `]]` stands for one.
+            b'[' if sqlserver => {
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b']' {
+                        if bytes.get(i + 1) == Some(&b']') {
+                            i += 2;
+                            continue;
+                        }
+                        break;
+                    }
+                    i += 1;
+                }
+                i += 1;
+            }
+            // A variable (`@n`, `@@ROWCOUNT`) or a temporary table (`#t`, `##t`) is a name,
+            // never a keyword.
+            b'@' | b'#' if sqlserver => {
+                i += 1;
+                while i < bytes.len()
+                    && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'@' | b'#' | b'$'))
+                {
+                    i += 1;
+                }
+            }
             b'/' if bytes.get(i + 1) == Some(&b'*') => {
                 // PostgreSQL block comments nest; the others end at the first `*/`.
                 let nests = !mysql && !sqlite;
@@ -131,7 +160,7 @@ fn scan_all(
                     }
                 }
             }
-            b'$' if !mysql && !sqlite => {
+            b'$' if !mysql && !sqlite && !sqlserver => {
                 // Dollar-quoted string: $tag$ ... $tag$. `$1` is a parameter, not a quote.
                 let tag_end = (i + 1..bytes.len())
                     .find(|&j| !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_'));
@@ -287,6 +316,9 @@ fn literal(engine: Engine, name: &str, value: &ParamValue) -> Result<String> {
                 Engine::Postgres if text.contains('\\') => {
                     format!("E'{}'", doubled.replace('\\', "\\\\"))
                 }
+                // A Unicode literal: without the N, characters outside the database's code
+                // page (Thai, in most of them) become question marks.
+                Engine::Sqlserver => format!("N'{doubled}'"),
                 _ => format!("'{doubled}'"),
             }
         }
@@ -296,6 +328,12 @@ fn literal(engine: Engine, name: &str, value: &ParamValue) -> Result<String> {
 /// Split a script on semicolons that are not inside strings, comments or dollar quotes.
 /// Statements that contain nothing but whitespace and comments are dropped.
 pub fn split(engine: Engine, sql: &str) -> Vec<Statement> {
+    if engine == Engine::Sqlserver {
+        return tsql::batches(sql)
+            .into_iter()
+            .filter_map(|(from, to)| tsql::statement(sql, from, to))
+            .collect();
+    }
     let mut ends = Vec::new();
     if engine == Engine::Sqlite {
         ends = sqlite_ends(sql);
@@ -379,6 +417,9 @@ fn sqlite_ends(sql: &str) -> Vec<usize> {
 const DML: &[&str] = &["INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE"];
 
 pub fn classify(engine: Engine, statement: &str) -> (Kind, Option<&'static str>) {
+    if engine == Engine::Sqlserver {
+        return tsql::classify(statement);
+    }
     let mut words: Vec<(String, usize)> = Vec::new();
     scan(
         engine,
@@ -448,6 +489,11 @@ const OUTSIDE_EFFECTS: &[&str] = &[
 /// the server confirm that the text is a single statement, and runs it in a read-only
 /// transaction on a connection that is closed afterwards.
 pub fn single_read(engine: Engine, sql: &str) -> std::result::Result<Statement, &'static str> {
+    // A batch of T-SQL is not read statement by statement here, and SQL Server has no
+    // read-only transaction to hold one: nothing that must only read runs there.
+    if engine == Engine::Sqlserver {
+        return Err("Not available for SQL Server");
+    }
     // MySQL and MariaDB execute what is inside these comments; a reader skips it.
     if engine == Engine::Mysql && (sql.contains("/*!") || sql.contains("/*M!")) {
         return Err("Version comments (/*! ... */) are not accepted here");
