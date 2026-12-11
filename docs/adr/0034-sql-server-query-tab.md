@@ -52,7 +52,7 @@ The query tab of [0015](0015-sql-console.md) splits a script into statements at 
 - **The guard is stricter than SQL Server's own tools when a guarded batch fails.** With `XACT_ABORT OFF` the server keeps the statements before the error; the guard rolls the whole batch back and says so. A batch run without the limit behaves as in SQL Server's own tools.
 - **What the guard does not see:** rows changed by triggers (as on the other engines), anything a procedure changes (a batch that calls one is not guarded at all), and batches run inside the user's own transaction (as in 0015).
 - A `USE` in a script moves the tab's connection to that database for the batches and runs that follow; the tab's database selector does not follow it.
-- The row count's Stop in the explorer (0032 decision 6) goes through the same cancel. With the published driver that cancel always failed, so the connection was dropped every time; it is now returned for reuse.
+- The row count's Stop in the explorer (0032 decision 6) goes through the same cancel. With the published driver that cancel always failed, so the count's connection was dropped every time rather than reused; with the copy it succeeds, so the connection goes back to the session. That follows from the code and from the query tab's tests of the same cancel; the count's own test passes either way, since it cannot tell a reused connection from a new one.
 
 ## Licensing
 
