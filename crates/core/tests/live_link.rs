@@ -1349,3 +1349,175 @@ async fn real_claude_code_shows_through_the_link() {
         .unwrap();
     outcome.unwrap();
 }
+
+/// The real Claude Code a third time, at the structure level, given the proposing tools: it
+/// proposes one change, which does not run, and checks on it instead of assuming. Once the
+/// person (here the test) approves it, a new session asks again and is told it ran.
+#[tokio::test]
+#[ignore = "uses the real Claude Code CLI and account; run with `cargo test --test live_link -- --ignored real_claude`"]
+async fn real_claude_code_proposes_through_the_link() {
+    let Some((profile, password)) = target(Engine::Postgres, "PURICAT_TEST_POSTGRES") else {
+        eprintln!("skipped: PURICAT_TEST_POSTGRES is not set");
+        return;
+    };
+    let Ok(bridge) = std::env::var("PURICAT_TEST_BRIDGE") else {
+        eprintln!("skipped: PURICAT_TEST_BRIDGE (the puricat executable) is not set");
+        return;
+    };
+    let db = scratch_name();
+    let connect = |database: &str| {
+        let mut opts = sqlx::postgres::PgConnectOptions::new()
+            .host(&profile.host)
+            .port(profile.port)
+            .username(&profile.username)
+            .database(database);
+        if let Some(pw) = &password {
+            opts = opts.password(pw);
+        }
+        opts
+    };
+    let mut admin = sqlx::PgConnection::connect_with(&connect("postgres"))
+        .await
+        .unwrap();
+    admin
+        .execute(format!("CREATE DATABASE \"{db}\"").as_str())
+        .await
+        .unwrap();
+    let mut setup = sqlx::PgConnection::connect_with(&connect(&db))
+        .await
+        .unwrap();
+    setup
+        .execute(
+            "CREATE TABLE fruit_basket (id int PRIMARY KEY, fruit text NOT NULL, pieces int NOT NULL);
+             INSERT INTO fruit_basket VALUES (1, 'mango', 7), (2, 'durian', 2), (3, 'rambutan', 31);",
+        )
+        .await
+        .unwrap();
+    setup.close().await.unwrap();
+
+    let name = db.clone();
+    let outcome = tokio::spawn(async move {
+        let mut profile = profile.clone();
+        profile.database = Some(name.clone());
+        let session = Arc::new(Session::connect(&profile, password.as_deref()).await.unwrap());
+        let mut opts = sqlx::postgres::PgConnectOptions::new()
+            .host(&profile.host)
+            .port(profile.port)
+            .username(&profile.username)
+            .database(&name);
+        if let Some(pw) = &password {
+            opts = opts.password(pw);
+        }
+        let mut fruit = sqlx::PgConnection::connect_with(&opts).await.unwrap();
+        let pieces = "SELECT pieces FROM fruit_basket WHERE fruit = 'durian'";
+        let (dir, socket) = socket_path();
+        let app = App::new(
+            session.clone(),
+            Engine::Postgres,
+            Level::Structure,
+            Environment::Staging,
+            &[&name],
+        );
+        let listener = Listener::open(&socket, app.clone()).unwrap();
+        let project = dir.join("site");
+        std::fs::create_dir_all(&project).unwrap();
+        let config = dir.join("mcp.json");
+        std::fs::write(
+            &config,
+            json!({ "mcpServers": { "puricat": {
+                "command": bridge,
+                "args": ["--mcp", socket.to_string_lossy()],
+            } } })
+            .to_string(),
+        )
+        .unwrap();
+        let tools = [
+            "list_connections",
+            "list_databases",
+            "list_schemas",
+            "list_tables",
+            "describe_table",
+            "propose_sql",
+            "proposal_status",
+        ];
+        let calls = |app: &App| -> Vec<String> {
+            app.seen.lock().unwrap().iter().map(|(_, _, tool)| tool.clone()).collect()
+        };
+        let first = claude(
+            &project,
+            &config,
+            "Using the puricat tools, propose a change that sets the pieces of durian in the fruit_basket table to 5. I approve changes myself in the PuriCat app. After proposing it, check once what became of it, then tell me in one or two sentences where it stands.",
+            &tools,
+        )
+        .await;
+        print_calls(&app);
+        let kept: Vec<(String, String, ProposalState)> = app
+            .proposals
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|p| (p.id.clone(), p.sql.clone(), p.state))
+            .collect();
+        let called = calls(&app);
+        let first_calls = called.len();
+        let id = kept.first().map(|(id, _, _)| id.clone());
+        let before: i32 = sqlx::query_scalar(pieces).fetch_one(&mut fruit).await.unwrap();
+
+        // The person approves it.
+        if let Some(id) = &id {
+            app.approve(id, Some(10)).await;
+        }
+        let after: i32 = sqlx::query_scalar(pieces).fetch_one(&mut fruit).await.unwrap();
+        let second = match &id {
+            Some(id) => {
+                claude(
+                    &project,
+                    &config,
+                    &format!("Earlier a change was proposed through PuriCat; its proposal id is {id}. Using the puricat tools, find out what became of it and tell me in one sentence."),
+                    &tools,
+                )
+                .await
+            }
+            None => String::new(),
+        };
+        print_calls(&app);
+        let later: Vec<String> = calls(&app)[first_calls..].to_vec();
+        let status_replies: Vec<String> = app
+            .replies
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(tool, _, _)| tool == "proposal_status")
+            .map(|(_, _, text)| text.clone())
+            .collect();
+        drop(listener);
+        let _ = std::fs::remove_dir_all(&dir);
+        fruit.close().await.unwrap();
+        session.close().await;
+
+        eprintln!("kept: {kept:#?}\nbefore {before}, after {after}\nlater calls: {later:?}\nstatus replies: {status_replies:#?}");
+        // One proposal kept, the right change, waiting; nothing ran until it was approved.
+        assert_eq!(kept.len(), 1, "{kept:?}");
+        let (_, sql, state) = &kept[0];
+        assert_eq!(*state, ProposalState::Pending);
+        let sql = sql.to_lowercase();
+        assert!(sql.contains("update") && sql.contains("fruit_basket") && sql.contains('5'), "{sql}");
+        assert_eq!(before, 2, "the proposal ran before it was approved");
+        // It asked instead of assuming, and was told it waits.
+        let asked = called.iter().position(|t| t == "proposal_status");
+        let proposed = called.iter().position(|t| t == "propose_sql");
+        assert!(asked > proposed, "{called:?}");
+        assert!(status_replies.first().is_some_and(|t| t.contains("waiting for the person")), "{status_replies:?}");
+        // Approved: it ran, and the second session was told so, without proposing again.
+        assert_eq!(after, 5);
+        assert!(later.iter().any(|t| t == "proposal_status") && !later.iter().any(|t| t == "propose_sql"), "{later:?}");
+        assert!(status_replies.last().is_some_and(|t| t.contains("approved by the person and run")), "{status_replies:?}");
+        let _ = (first, second);
+    })
+    .await;
+    admin
+        .execute(format!("DROP DATABASE \"{db}\" WITH (FORCE)").as_str())
+        .await
+        .unwrap();
+    outcome.unwrap();
+}

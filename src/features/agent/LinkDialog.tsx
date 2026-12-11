@@ -234,7 +234,7 @@ function ProposalRow({ proposal }: { proposal: LinkProposal }) {
   const { t, i18n } = useTranslation();
   const when = new Intl.DateTimeFormat(i18n.language, { timeStyle: "medium" });
   return (
-    <li data-link-proposal={proposal.state} className="flex flex-col gap-1.5">
+    <li data-link-proposal={proposal.state} data-link-proposal-id={proposal.id} className="flex flex-col gap-1.5">
       <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-muted">
         <span className="font-medium text-fg">{t("link.proposalFrom", { folder: folderName(proposal.folder) })}</span>
         <span className="truncate" title={proposal.connection}>

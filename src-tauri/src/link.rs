@@ -375,6 +375,7 @@ pub async fn withdraw_stale(app: &AppHandle, state: &AppState, id: Option<&str>)
     let profiles = state.store.list_connections().await.unwrap_or_default();
     let folders = allowed_folders(state).await;
     let mut gone = Vec::new();
+    let mut logged = Vec::new();
     let mut hit = false;
     {
         let mut kept = state.link.proposals.lock().unwrap();
@@ -392,6 +393,7 @@ pub async fn withdraw_stale(app: &AppHandle, state: &AppState, id: Option<&str>)
                 proposal.note = Some(why.into());
                 hit |= Some(proposal.id.as_str()) == id;
                 gone.push(proposal.id.clone());
+                logged.push((proposal.clone(), why));
             }
         }
     }
@@ -402,6 +404,20 @@ pub async fn withdraw_stale(app: &AppHandle, state: &AppState, id: Option<&str>)
             .unwrap()
             .retain(|key, _| !gone.contains(key));
         changed(app);
+    }
+    // In the activity log, so a proposal there does not stay without an end.
+    for (proposal, why) in logged {
+        crate::commands::audit(
+            state,
+            &proposal.connection_id,
+            &proposal.database,
+            "link",
+            Some(&format!("{} · {}", proposal.client, proposal.folder)),
+            "withdrawn",
+            &proposal.sql,
+            why,
+        )
+        .await;
     }
     hit
 }

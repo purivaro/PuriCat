@@ -638,7 +638,7 @@ export interface ToolScope {
   readRows: boolean;
 }
 
-export type AuditEvent = "read" | "read_failed" | "proposed" | "approved" | "rejected" | "executed" | "blocked" | "failed";
+export type AuditEvent = "read" | "read_failed" | "proposed" | "approved" | "rejected" | "executed" | "blocked" | "failed" | "withdrawn";
 
 /** One line of the AI activity log. */
 export interface AuditEntry {

@@ -18,6 +18,7 @@ const EVENT_TONE: Record<AuditEvent, string> = {
   executed: "bg-ok-soft text-ok",
   blocked: "bg-warn-soft text-warn",
   failed: "bg-danger-soft text-danger",
+  withdrawn: "bg-sunken text-fg-muted",
 };
 
 /** The record of what the AI read and proposed, and what the user decided. Kept on this computer only. */

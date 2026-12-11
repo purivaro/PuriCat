@@ -577,7 +577,8 @@
         "rejected": "Rejected",
         "executed": "Run",
         "blocked": "Rolled back",
-        "failed": "Failed"
+        "failed": "Failed",
+        "withdrawn": "Withdrawn"
       }
     }
   },

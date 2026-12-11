@@ -554,7 +554,8 @@
         "rejected": "ปฏิเสธ",
         "executed": "รันแล้ว",
         "blocked": "ย้อนกลับ",
-        "failed": "ล้มเหลว"
+        "failed": "ล้มเหลว",
+        "withdrawn": "ถูกถอน"
       }
     }
   },

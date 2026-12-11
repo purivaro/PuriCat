@@ -111,8 +111,9 @@ pub struct HistoryEntry {
 
 /// One line of the AI activity log. `event` is one of `read` (rows were read), `read_failed`
 /// (a reading query was refused or failed), `proposed`,
-/// `approved`, `rejected`, `executed`, `blocked` (rolled back by the impact guard) and
-/// `failed`. SQL is stored with password literals masked.
+/// `approved`, `rejected`, `executed`, `blocked` (rolled back by the impact guard),
+/// `failed` and `withdrawn` (a Claude Code link proposal that what it needed stopped being
+/// shared before it ran). SQL is stored with password literals masked.
 #[derive(serde::Serialize, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AuditEntry {
