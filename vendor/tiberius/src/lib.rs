@@ -1,3 +1,4 @@
+// Changed by PuriCat: exports the batch stream's types (see PURICAT.md).
 //! An asynchronous, runtime-independent, pure-rust Tabular Data Stream (TDS)
 //! implementation for Microsoft SQL Server.
 //!
@@ -249,7 +250,10 @@ pub use tds::{
     },
     collation::Collation,
     numeric,
-    stream::{CommandReturnValue, CommandStream, QueryStream},
+    stream::{
+        BatchItem, BatchStream, CommandReturnValue, CommandStream, QueryStream, ServerMessage,
+        StatementDone,
+    },
     time, xml, EncryptionLevel,
 };
 pub use to_sql::{IntoSql, ToSql};

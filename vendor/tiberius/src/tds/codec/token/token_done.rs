@@ -1,3 +1,4 @@
+// Changed by PuriCat: `counted_rows`, `cur_cmd` and `has_error` (see PURICAT.md).
 use crate::{tds::codec::Encode, SqlReadBytes, TokenType};
 use asynchronous_codec::BytesMut;
 use bytes::BufMut;
@@ -69,6 +70,23 @@ impl TokenDone {
     /// section 2.2.7.6).
     pub(crate) fn is_attention(&self) -> bool {
         self.status.contains(DoneStatus::Attention)
+    }
+
+    /// PuriCat: the count, when the `DONE_COUNT` bit says there is one.
+    pub(crate) fn counted_rows(&self) -> Option<u64> {
+        self.status
+            .contains(DoneStatus::Count)
+            .then_some(self.done_rows)
+    }
+
+    /// PuriCat: the server's code for the statement this token ends.
+    pub(crate) fn cur_cmd(&self) -> u16 {
+        self.cur_cmd
+    }
+
+    /// PuriCat: the statement ended with an error.
+    pub(crate) fn has_error(&self) -> bool {
+        self.status.contains(DoneStatus::Error) || self.status.contains(DoneStatus::SrvError)
     }
 
     pub(crate) fn rows(&self) -> u64 {

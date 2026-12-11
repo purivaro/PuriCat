@@ -1,3 +1,4 @@
+// Changed by PuriCat: `Client::batch` (see PURICAT.md).
 pub(crate) mod auth;
 mod config;
 mod connection;
@@ -292,6 +293,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Client<S> {
         result.forward_to_metadata().await?;
 
         Ok(result)
+    }
+
+    /// Added by PuriCat: send `query` as a SQL batch and read its whole response, token
+    /// by token: rows and their metadata, the end of each statement with its count, and
+    /// the server's messages and errors, in order (see [`BatchStream`]). Unlike
+    /// [`simple_query`](Self::simple_query), nothing before the first result set is
+    /// skipped, and an error in one statement does not hide what the rest of the batch
+    /// returned.
+    ///
+    /// [`BatchStream`]: crate::BatchStream
+    pub async fn batch<'a, 'b>(
+        &'a mut self,
+        query: impl Into<Cow<'b, str>>,
+    ) -> crate::Result<crate::BatchStream<'a>>
+    where
+        'a: 'b,
+    {
+        self.connection.flush_stream().await?;
+
+        let req = BatchRequest::new(query, self.connection.context().transaction_descriptor());
+
+        let id = self.connection.context_mut().next_packet_id();
+        self.connection.send(PacketHeader::batch(id), req).await?;
+
+        let ts = TokenStream::new(&mut self.connection);
+        Ok(crate::BatchStream::new(ts.try_unfold()))
     }
 
     /// Execute a `BULK INSERT` statement, efficiently storing a large number of

@@ -1,3 +1,4 @@
+// Changed by PuriCat: `cancel_request` reads on until the acknowledgement (see PURICAT.md).
 #[cfg(any(
     feature = "rustls",
     feature = "native-tls",
@@ -457,7 +458,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> Connection<S> {
         self.flush_sink().await?;
         self.poisoned = false;
 
-        TokenStream::new(self).flush_done_attention().await
+        // Changed by PuriCat: the acknowledgement may come after the end of the message
+        // that carries the rest of the cancelled response (it does, from SQL Server 2022),
+        // so read message after message until it arrives. It must end its message: any
+        // data after it would mean the stream had lost its place among the tokens.
+        loop {
+            match TokenStream::new(self).flush_done_attention().await? {
+                Some(done) if self.is_eof() => return Ok(done),
+                Some(_) => {
+                    return Err(crate::Error::Protocol(
+                        "Data followed the acknowledgement of a cancel".into(),
+                    ))
+                }
+                None => self.flushed = false,
+            }
+        }
     }
 
     /// Cleans the packet stream from previous use. It is important to use the

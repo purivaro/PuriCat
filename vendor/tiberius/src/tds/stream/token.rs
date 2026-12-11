@@ -1,3 +1,4 @@
+// Changed by PuriCat: `flush_done_attention` reads one message at a time (see PURICAT.md).
 use crate::tds::codec::TokenSspi;
 use crate::{
     client::Connection,
@@ -216,26 +217,29 @@ where
     /// Drain the token stream after a client Attention signal has been sent,
     /// discarding every remaining token of the cancelled request until the
     /// acknowledging DONE token (with the `DONE_ATTN` status bit set) is
-    /// received, per MS-TDS section 2.2.1.6. Returns that DONE token so the
-    /// connection is left clean and ready for reuse.
-    pub(crate) async fn flush_done_attention(self) -> crate::Result<TokenDone> {
+    /// received, per MS-TDS section 2.2.1.6.
+    ///
+    /// Changed by PuriCat: reads one message only, and returns `None` at its end when the
+    /// acknowledgement was not in it; the server sends it after the rest of the cancelled
+    /// response, often in a message of its own, so the caller reads on
+    /// ([`Connection::cancel_request`]). Errors the server reported for the cancelled
+    /// request are part of what is discarded.
+    pub(crate) async fn flush_done_attention(self) -> crate::Result<Option<TokenDone>> {
         let mut stream = self.try_unfold();
 
         loop {
-            match stream.try_next().await? {
-                Some(ReceivedToken::Done(token))
-                | Some(ReceivedToken::DoneProc(token))
-                | Some(ReceivedToken::DoneInProc(token))
+            match stream.try_next().await {
+                Ok(Some(ReceivedToken::Done(token)))
+                | Ok(Some(ReceivedToken::DoneProc(token)))
+                | Ok(Some(ReceivedToken::DoneInProc(token)))
                     if token.is_attention() =>
                 {
-                    return Ok(token);
+                    return Ok(Some(token));
                 }
-                Some(_) => (),
-                None => {
-                    return Err(crate::Error::Protocol(
-                        "Never got a DONE token acknowledging the Attention signal.".into(),
-                    ))
-                }
+                Ok(Some(_)) => (),
+                // The end of the message; a server error seen in it is repeated here.
+                Ok(None) | Err(Error::Server(_)) => return Ok(None),
+                Err(e) => return Err(e),
             }
         }
     }
