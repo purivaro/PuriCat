@@ -1,4 +1,4 @@
-import { CircleCheck, CircleHelp, CircleX, History, MessageSquarePlus, RefreshCw, Sparkles } from "lucide-react";
+import { Cable, CircleCheck, CircleHelp, CircleX, History, MessageSquarePlus, RefreshCw, Sparkles } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -8,6 +8,7 @@ import { cn } from "../../lib/cn";
 import { ipc } from "../../lib/ipc";
 import type { AiProvider, CliStatus } from "../../lib/types";
 import { useAgent } from "../../stores/agent";
+import { useLink } from "../../stores/link";
 import { IconButton, Segmented, Spinner } from "../ui/primitives";
 
 const SIGN_IN_COMMAND: Record<AiProvider, string> = { claude: "claude auth login", codex: "codex login" };
@@ -41,6 +42,7 @@ export function AiPanel() {
   const [statuses, setStatuses] = useState<CliStatus[] | null>(null);
   const [checking, setChecking] = useState(false);
   const [logOpen, setLogOpen] = useState(false);
+  const linkOn = useLink((s) => !!s.status?.running);
 
   const check = useCallback(() => {
     setChecking(true);
@@ -68,6 +70,12 @@ export function AiPanel() {
         <IconButton label={t("ai.log.open")} onClick={() => setLogOpen(true)}>
           <History className="size-4" />
         </IconButton>
+        <span data-link-open className="relative">
+          <IconButton label={t("link.title")} active={linkOn} onClick={() => useLink.getState().setOpen(true)}>
+            <Cable className="size-4" />
+          </IconButton>
+          {linkOn && <span className="pointer-events-none absolute top-1 right-1 size-1.5 rounded-full bg-ok ring-2 ring-surface" />}
+        </span>
         <IconButton label={t("ai.recheck")} disabled={checking} onClick={check}>
           <RefreshCw className={cn("size-3.5", checking && "animate-spin")} />
         </IconButton>

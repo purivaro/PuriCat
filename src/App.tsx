@@ -13,6 +13,8 @@ import { Explorer } from "./components/layout/Explorer";
 import { TitleBar } from "./components/layout/TitleBar";
 import { Workspace } from "./components/layout/Workspace";
 import { Button, StateMessage } from "./components/ui/primitives";
+import { LinkConsent } from "./features/agent/LinkConsent";
+import { LinkDialog } from "./features/agent/LinkDialog";
 import { BackupDialog } from "./features/backup/BackupDialog";
 import { ConnectionDialog } from "./features/connections/ConnectionDialog";
 import { DatabaseDialogs } from "./features/schema/DatabaseDialogs";
@@ -32,6 +34,7 @@ import { browseOnly } from "./lib/connection";
 import { errorMessage, ipc } from "./lib/ipc";
 import { newQueryTarget } from "./lib/newQuery";
 import { useConnections } from "./stores/connections";
+import { useLink } from "./stores/link";
 import { resolveTheme, useSettings } from "./stores/settings";
 import { useUi } from "./stores/ui";
 import { useUpdates } from "./stores/updates";
@@ -223,6 +226,14 @@ export default function App() {
     return () => void menu.then((off) => off());
   }, [loaded]);
 
+  // The Claude Code link: a folder asking to use it shows wherever the person is.
+  useEffect(() => {
+    if (!inTauri) return;
+    void useLink.getState().refresh();
+    const changed = listen("link-changed", () => void useLink.getState().refresh());
+    return () => void changed.then((off) => off());
+  }, []);
+
   // Global shortcuts.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -326,6 +337,8 @@ export default function App() {
       <CompareDialog />
       <BackupDialog />
       <UpdateDialog />
+      <LinkDialog />
+      <LinkConsent />
       <CommandPalette />
       <Toaster
         theme={resolveTheme(theme)}

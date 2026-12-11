@@ -636,7 +636,8 @@ export interface AuditEntry {
   connectionId: string;
   connectionName: string;
   database: string;
-  provider: AiProvider;
+  /** `link`: a call from Claude Code outside PuriCat; `model` then holds the client and folder. */
+  provider: AiProvider | "link";
   model: string | null;
   event: AuditEvent;
   sql: string;
@@ -895,4 +896,54 @@ export type EndProcess = "query" | "connection";
 export interface AppError {
   kind: "invalid" | "not_found" | "database" | "store" | "secret" | "unsupported" | "conflict" | "io" | "unknown";
   message: string;
+}
+
+/** What a connection shares with Claude Code sessions outside PuriCat (ADR 0033). */
+export type LinkLevel = "structure" | "rows";
+
+export interface LinkConnection {
+  id: string;
+  name: string;
+  engine: Engine;
+  environment: Environment;
+  /** `null`: not shared. Production is never more than `structure`. */
+  level: LinkLevel | null;
+  /** The databases ticked: none can be reached until one is. Not used for SQLite. */
+  databases: string[];
+  open: boolean;
+}
+
+/** A folder whose first call waits for the person. */
+export interface LinkAsking {
+  folder: string;
+  client: string;
+}
+
+export interface LinkStatus {
+  supported: boolean;
+  enabled: boolean;
+  running: boolean;
+  /** Why the link did not start when the app opened. */
+  error: string | null;
+  /** What to run in a project's folder to give its Claude Code the tools. */
+  command: string;
+  connections: LinkConnection[];
+  folders: string[];
+  asking: LinkAsking[];
+  declined: string[];
+  callCount: number;
+}
+
+/** One call of this run, with exactly what the client was given. */
+export interface LinkCall {
+  id: number;
+  at: number;
+  client: string;
+  folder: string;
+  tool: string;
+  connection: string | null;
+  database: string | null;
+  input: string | null;
+  ok: boolean;
+  output: string;
 }

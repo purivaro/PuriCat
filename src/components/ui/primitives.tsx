@@ -139,7 +139,7 @@ export function Field({ label, hint, optional, className, children }: FieldProps
 interface SegmentedProps<T extends string> {
   value: T;
   onChange: (value: T) => void;
-  options: { value: T; label: ReactNode; className?: string }[];
+  options: { value: T; label: ReactNode; className?: string; disabled?: boolean; title?: string }[];
   label: string;
   className?: string;
 }
@@ -155,10 +155,12 @@ export function Segmented<T extends string>({ value, onChange, options, label, c
             type="button"
             role="radio"
             aria-checked={selected}
+            disabled={o.disabled}
+            title={o.title}
             onClick={() => onChange(o.value)}
             className={cn(
-              "inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-md px-3 text-xs whitespace-nowrap transition-colors",
-              selected ? "bg-surface font-semibold text-fg shadow-card ring-1 ring-border" : "text-fg-muted hover:text-fg",
+              "inline-flex h-7 flex-1 items-center justify-center gap-1.5 rounded-md px-3 text-xs whitespace-nowrap transition-colors disabled:cursor-not-allowed disabled:opacity-40",
+              selected ? "bg-surface font-semibold text-fg shadow-card ring-1 ring-border" : "text-fg-muted enabled:hover:text-fg",
               selected && o.className,
             )}
           >

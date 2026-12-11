@@ -38,6 +38,8 @@ pub struct ToolOutput {
 pub trait ToolHost: Send + Sync + 'static {
     fn tools(&self) -> Vec<ToolSpec>;
     fn call(&self, name: &str, arguments: Value) -> impl Future<Output = ToolOutput> + Send;
+    /// The client said who it is (`clientInfo` of `initialize`). Nothing is decided on it.
+    fn introduced(&self, _client_info: &Value) {}
 }
 
 /// Answer requests from one client until it disconnects.
@@ -77,6 +79,9 @@ async fn respond<H: ToolHost>(host: &H, message: &Value) -> Option<Value> {
     let params = message.get("params");
     let outcome: Result<Value, (i64, String)> = match method {
         "initialize" => {
+            if let Some(client) = params.and_then(|p| p.get("clientInfo")) {
+                host.introduced(client);
+            }
             let asked = params
                 .and_then(|p| p.get("protocolVersion"))
                 .and_then(Value::as_str);

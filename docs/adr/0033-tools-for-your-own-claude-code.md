@@ -1,0 +1,141 @@
+# 0033 — PuriCat's database tools for the user's own Claude Code sessions
+
+## Status
+
+Accepted (2026-12-11). Slice 1 (reading) is built; slices 2 and 3 are not. Where slice 1 differs from what was proposed, the decision below says so ("As built"). Asked for by the owner: a Claude Code session in an editor, working on a web site, should be able to look things up in the databases PuriCat connects to, and to show things in PuriCat's window, without the databases' credentials leaving the app. The AI panel of [ADR 0016](0016-agent-chat-without-tools.md) and [ADR 0017](0017-ai-database-tools.md) is not changed. Planned in three slices (decision 9); the first is reading.
+
+## Context
+
+ADR 0017 gives a model tools only inside PuriCat's own AI panel. PuriCat starts the CLI for one turn, with no built-in tools and none of the user's settings, binds the tools to the database of the tab in front, and opens a socket that exists for that turn.
+
+Someone working on a site in an editor has a different session: their own Claude Code, in the project's folder, with its own tools (shell, files, network) and their settings, and no PuriCat around it. Today that session reaches a database by being given credentials (an `.env` file, a `mysql` command line, a password pasted into the chat), or not at all. What is asked for:
+
+- the session looks up the tables, columns and rows of databases PuriCat already connects to, including those behind SSH tunnels;
+- it shows things to the person in PuriCat's window: a table, a query and its result;
+- later, it proposes a change that the person approves in PuriCat.
+
+What ADR 0017 had for free does not hold here:
+
+- **The client is not confined.** An outside session has a shell, files and the network. Rows it reads through PuriCat can go wherever it can write, and text in a table name, a column comment or a row reaches an agent that can run commands. ADR 0017's consequence "it cannot write" holds only for what goes through PuriCat, not for the session as a whole.
+- **There is no tab in front and no conversation in PuriCat.** The tools need the connection and the database named, and a place in the window where calls and proposals are shown.
+- **There is no next turn** to report a proposal's outcome into.
+- **The socket outlives a turn.** It exists while the app runs with the link on.
+
+Constraints kept from ADR 0017: credentials and hosts stay inside PuriCat; reading rows is the person's explicit choice and visible afterwards; a change is never one step from a model's text; PuriCat does not write a CLI's configuration.
+
+## Decision
+
+### 1. Off by default, and nothing shared until the person shares it
+
+- A switch in PuriCat, "Let Claude Code on this Mac use PuriCat", off by default, opens the link. Turning it off closes the socket and ends every client's access at once.
+- Each connection has its own setting: **Not shared** (default), **Structure**, or **Structure and rows**, with the meanings of ADR 0017.
+- A Production-labelled connection can be shared at **Structure** at most in this version.
+- As built (added before the merge, at the owner's request): **within a shared connection, only the databases the person ticks can be reached.** None is ticked when a connection is shared, and "Not shared" forgets the ticks. A tool that names a database that is not ticked is refused, with the same answer whether or not the database exists, and `list_databases` names only the ticked ones. A SQLite file is one database and goes with its connection. On PostgreSQL a session is bound to one database, so the database a call names is the check.
+- On MySQL one account reaches every database it may read, and a query names another database by putting it before a dot. `run_select` there reads the query first: a name before a dot that is a database not ticked, or one of MySQL's four system databases, is refused. Names are read as the server reads them: bare (a digit or a non-ASCII letter can start one), in backticks, in double quotes (names under `ANSI_QUOTES`), with spaces or comments around the dot. Through the link a MySQL query may not contain a backslash (under `NO_BACKSLASH_ESCAPES` the server ends a string where the reading would not) or a version comment, and SHOW (which names a database without a dot) and `EXPLAIN FOR CONNECTION` (another session's SQL) are refused. **This is a filter on the query's text, not a boundary the server holds.**
+- A tool acts on a shared connection only while it is open in PuriCat. A tool never opens a connection, starts an SSH tunnel or reads the Keychain because an agent asked: the answer says to open the connection in PuriCat first.
+
+### 2. A fixed place for the socket, for this user only
+
+- The socket is `link/mcp.sock` in PuriCat's data folder, in a directory of mode 0700. Debug builds already move the data folder with `PURICAT_DATA_DIR`, so development builds and the end-to-end runner never bind the installed app's socket.
+- macOS limits a socket's path to 104 bytes. The path is checked when the link is turned on, and a path that is too long refuses the switch with that reason. The default path is 78 bytes for a short user name.
+- A socket file left by a crash: on start PuriCat tries to connect to it. If nothing answers, the file is removed and bound again; if something answers, another PuriCat holds it, and the switch says so.
+
+### 3. A second bridge mode, which answers by itself when the app is closed
+
+`--mcp-bridge <socket>` stays the plain relay of ADR 0017. A new mode, `puricat --mcp`, is what an outside CLI starts:
+
+- It answers `initialize`, `ping` and `tools/list` itself, from a fixed list compiled into the executable. A session that starts before PuriCat, or while the link is off, still has the server and its tools.
+- Each `tools/call` opens a connection to the socket for that call, sends the client's identity with it (decision 6) and relays the answer. If the socket does not answer, the result is an error that says PuriCat is not open or its link is off.
+- The list of tools does not change with what is shared. A tool that is not allowed for the connection it names is refused at call time, with the reason. A list that followed the sharing would need `notifications/tools/list_changed` and clients that honour it.
+- Like the relay, it holds no credentials and has no database code.
+
+As built, checked with Claude Code 2.1.332 in a scratch folder: with the app closed the server connects, its six tools are listed, and a call returns the error text, which the model passes on to the person. The bridge answers one request at a time: two calls the model sent together reached the app one after the other.
+
+### 4. Registration is a command the person runs
+
+PuriCat never edits a CLI's configuration (ADR 0017). The link panel shows a command to copy, meant to be run in the project's folder:
+
+```
+claude mcp add puricat -- "/Applications/PuriCat.app/Contents/MacOS/puricat" --mcp
+```
+
+The socket is named after `--mcp` only when it is not where `--mcp` looks by itself, that is in a development build with its own data folder. Claude Code's default scope ("local") makes the server available in that folder only. `--scope user` works too, but the panel recommends a project: with user scope every session of the user would have the server, unattended ones included. Claude Code asks before each MCP tool call unless the person allows `mcp__puricat` in their own settings; PuriCat does not change that. Codex can be given the same command in its configuration; that is not verified.
+
+### 5. The tools, by slice
+
+Every tool names the connection by its name in PuriCat, and the database (and the schema on PostgreSQL), explicitly.
+
+| Slice | Tool | Needs |
+|---|---|---|
+| 1. Read | `list_connections`: the shared connections — name, engine, environment label, level, whether it is open in PuriCat. No host, port, user name or SSH details | The link on |
+| 1. Read | `list_databases`, `list_schemas` (PostgreSQL), `list_tables`, `describe_table` | Structure |
+| 1. Read | `run_select`: ADR 0017's reading tool, unchanged — one statement, prepared by the server, in a read-only transaction that is rolled back; 50 rows by default, 200 at most; cells cut at 300 characters; 30 seconds | Structure and rows |
+| 2. Show | `open_table`: opens the table in a tab in PuriCat | Structure |
+| 2. Show | `show_query`: opens a query tab with the text. If the text is one reading statement (the guard of `run_select`) and the connection is shared with rows, it also runs it there. The rows are shown to the person; the tool returns only whether it ran, the row count and any error | Structure to open; Structure and rows to run |
+| 3. Propose | `propose_sql`: ADR 0017's proposal, shown in PuriCat for review; returns an id | Structure |
+| 3. Propose | `proposal_status`: pending, rejected, ran (with the outcome) or failed | Structure |
+
+As built in slice 1: `list_connections` also gives the databases ticked of each connection, so an agent can go straight to them. `run_select` takes no schema: names are qualified in the SQL. SQL Server connections cannot be shared yet: ADR 0032 builds browsing only, and the reading tool has no SQL Server path.
+
+The "show" tools do not bring PuriCat's window forward by themselves; the answer says where the tab opened. Approving a proposal is ADR 0017's dialog and impact guard, unchanged. A proposal waits in PuriCat until the person decides or the app closes; it never runs because time passed.
+
+### 6. Who is asking: shown and remembered, not a security boundary
+
+- With each call the bridge sends the client's `clientInfo` from `initialize` (for example `claude-code 2.1.332`) and its working directory, which for Claude Code is the project's folder.
+- The first call from a folder PuriCat has not seen asks the person, in PuriCat's window, whether to allow that folder. Until then the call is refused with a message saying that it is waiting for the person to allow the folder in PuriCat. Allowed folders are listed in the link panel and can be removed.
+- As built: "Not now" refuses the folder's calls, without asking again, until the person allows it in the panel or the app restarts. At most three folders wait for an answer at once. The folder and the client's name are cut to 500 and 100 characters before they are kept or shown. The question starts with the focus on "Not now", and Esc answers "Not now".
+- This is a label and a convenience, **not a boundary**: any process of the same user can connect to the socket and claim any folder and any client name. What holds is what the person shared (decision 1), and in slice 3 the approval in PuriCat's window.
+
+### 7. Where it shows in PuriCat
+
+A link panel in the AI panel, beside the chat: the switch, the connections and their levels, the allowed folders, the setup command, and a live list of calls with the time, folder, tool and connection, and, for a reading call, exactly the text that was returned. In slice 3 proposals appear there with "Review and run…".
+
+### 8. The activity log
+
+Every call goes into the existing activity log (ADR 0017): reads with the SQL and the row count, refusals, and in slice 3 proposals and their outcomes. The client's name and the folder take the place of the provider and the model. SQL is stored with password literals masked, as now.
+
+As built, this is narrower: as in the AI panel, only `run_select` goes into the activity log, as `read`, or as `read_failed` when it was refused or failed; the provider is `link` and the model is "client · folder". Catalogue calls and refusals of other tools are not logged there. They are in the panel's list of calls, which keeps the last 100 calls of this run of the app in memory, each with exactly what the client was given, and is gone when the app closes.
+
+### 9. Slices and how each is tested
+
+1. **Read:** the link, sharing per connection, folder consent, the reading tools, the panel and the log. Unit tests of the `--mcp` mode (the app closed, a refused tool, a tool not allowed for a connection); live tests through the socket on MySQL and PostgreSQL; an end-to-end stage with a stand-in client; and one run by hand of the real Claude Code in a scratch folder, given the server with `--mcp-config <file> --strict-mcp-config` and never through the owner's own configuration.
+2. **Show:** `open_table` and `show_query`, with end-to-end stages.
+3. **Propose:** `propose_sql` and `proposal_status`.
+
+## Alternatives considered
+
+| Option | Why not |
+|---|---|
+| An MCP server on a loopback HTTP port with a token | ADR 0017's reason holds: a port any local process can reach, and a token in the CLI's configuration. The Unix socket is reachable by the same user only |
+| Give the session the credentials (an `.env`, a generic SQL MCP server) | The credentials leave the app; the SSH tunnels and the reading guard are lost; a Production database is a typo away |
+| Two models talking to each other: the editor's Claude asks PuriCat's chat | Two model turns per question, twice the cost and the time, and no clear owner of a decision. The tools give the same reach with one model |
+| Reuse `--mcp-bridge` as a relay that fails when the app is closed | A session started before PuriCat would lose the server until it is restarted |
+| A tool list that follows what is shared | Needs list-changed notifications and clients that honour them. A fixed list with refusal at call time is simpler and says why |
+| Open a closed connection on request | It would use Keychain credentials and start SSH tunnels without the person doing anything |
+| The allowed folder as the security boundary | Any process of the same user can claim a folder (decision 6) |
+| `propose_sql` waits for the person's decision | CLIs time tool calls out, and an agent would hang on a person (ADR 0017). A status tool instead |
+| Rows from a Production connection | The outside session can send what it reads anywhere. Until per-column redaction exists ([ROADMAP.md](../../ROADMAP.md)), Production is shared at Structure at most |
+
+## Consequences
+
+- A Claude Code session in an editor can see the structure, and where it is shared the rows, of databases PuriCat connects to, remote ones and ones behind SSH tunnels included, without a credential in the project. It can open a table, or a query and its result, in PuriCat for the person to look at.
+- A new local surface exists while the app runs with the link on: any process of the same user can call the tools on what is shared. Turning the link off removes it.
+- Rows read through `run_select` reach a session that can do whatever its user can, and a prompt injection in data can now steer an agent that has a shell. That is why rows are shared per connection, never from Production, and why the panel says so where rows are allowed.
+- The AI panel's own chat and its tools (ADR 0017) are unchanged.
+- New pieces: the `--mcp` mode, a setting for the link and one per connection, IPC commands for the panel. As built, the allowed folders are a setting too (a JSON list, at most 50), not a store table, and the general settings command refuses keys that start with `link.`, so only the link's own commands, which check what they store, change them. No new dependency; tokio's `io-std` feature is turned on for the bridge's stdin and stdout.
+- As built, the app answers at most four calls at once; a request must arrive within 10 seconds of connecting and is at most 1 MiB; the bridge waits 90 seconds for an answer. A caller that goes away ends its call, and a running query is cancelled on the server; turning the link off does the same to every call.
+
+Limitations:
+
+- **Unix only**, as ADR 0017; macOS is the platform it will be tested on.
+- **Same-user processes are trusted** (decision 6), now for as long as the link is on, not for one turn.
+- **Codex is not verified.**
+- **"Credentials and hosts stay inside PuriCat" means what PuriCat stores.** At "Structure and rows", `run_select` reads whatever the connection's account may read, which can include the server's own identity (its host name, the current user, version details) and, where the account is allowed, the server's account tables with their password hashes.
+- **MySQL's database scope is a filter on the query's text** (decision 1). A view or a stored function in a ticked database runs as it was defined and can read another database. The reading of `ANSI_QUOTES` and `NO_BACKSLASH_ESCAPES` is covered by unit tests only, not against a server with those modes.
+- **Whether a database of a given name exists can be learned on MySQL** by naming it in a query: a name that is not a database goes on to the server, which answers with its own error.
+- **PostgreSQL shows other databases' names and activity at "Structure and rows".** `pg_database` lists every database's name, and `pg_stat_activity` the query text of other sessions, other databases' included, as far as the account may see. `dblink` or `postgres_fdw`, if installed in a ticked database, can reach other databases.
+- **This widens the AI work before ADR 0017's verification gaps are closed**, which ROADMAP.md recommends against; it is done at the owner's request. The reading tool is ADR 0017's, so its gaps are this record's too.
+
+## Licensing
+
+No dependency is planned. The Model Context Protocol is an open specification; PuriCat implements the part it needs, as in ADR 0017.
