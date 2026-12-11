@@ -24,6 +24,8 @@ use super::{ValueKind, MAX_CELL_CHARS};
 use crate::model::Engine;
 use crate::{Error, Result};
 
+mod tsql;
+
 pub const MAX_RESULT_ROWS: u32 = 100_000;
 
 #[derive(Deserialize, Clone, Debug)]
@@ -87,6 +89,9 @@ pub struct StatementOutcome {
     /// Rows changed, for statements that do not return rows.
     pub rows_affected: Option<u64>,
     pub message: Option<String>,
+    /// What the server printed or warned while the statement ran (SQL Server's `PRINT`,
+    /// `RAISERROR` of low severity), in order.
+    pub notices: Vec<String>,
     pub elapsed_ms: u64,
 }
 
@@ -111,6 +116,8 @@ enum Conn {
     MySql(sqlx::MySqlConnection),
     Postgres(sqlx::PgConnection),
     Sqlite(sqlx::SqliteConnection),
+    /// Boxed: the driver's client is much larger than the others.
+    SqlServer(Box<super::sqlserver::Conn>),
 }
 
 /// Stops whatever the console's connection is running, from another connection.
@@ -129,6 +136,9 @@ pub enum Canceller {
     Sqlite {
         interrupt: Arc<AtomicBool>,
     },
+    /// A SQL Server query tab interrupts its own batch: the run looks at the stop flag while
+    /// it reads, and sends the server an attention on the same connection.
+    SqlServer,
 }
 
 impl Canceller {
@@ -151,6 +161,7 @@ impl Canceller {
                     .map_err(Error::database)?;
             }
             Canceller::Sqlite { interrupt } => interrupt.store(true, Ordering::Relaxed),
+            Canceller::SqlServer => {}
         }
         Ok(())
     }
@@ -459,6 +470,7 @@ impl Console {
             Conn::MySql(_) => Engine::Mysql,
             Conn::Postgres(_) => Engine::Postgres,
             Conn::Sqlite(_) => Engine::Sqlite,
+            Conn::SqlServer(_) => Engine::Sqlserver,
         }
     }
 
@@ -509,6 +521,7 @@ impl Console {
                 let bytes: Option<Vec<u8>> = row.try_get_unchecked(0)?;
                 Ok(bytes.map(lossy))
             }
+            Conn::SqlServer(_) => Err(sqlx::Error::Protocol("Not available for SQL Server".into())),
         }
     }
 
@@ -565,6 +578,14 @@ impl Console {
                     decode_sqlite
                 )
             }
+            // T-SQL runs through `run_tsql`; nothing else sends statements to it.
+            Conn::SqlServer(_) => Executed {
+                sets: Vec::new(),
+                affected: None,
+                error: Some("Not available for SQL Server".into()),
+                cancelled: false,
+                lost: false,
+            },
         };
         self.lost |= out.lost;
         out
@@ -627,6 +648,7 @@ impl Console {
             Conn::MySql(conn) => columns!(conn),
             Conn::Postgres(conn) => columns!(conn),
             Conn::Sqlite(conn) => columns!(conn),
+            Conn::SqlServer(_) => Vec::new(),
         }
     }
 
@@ -679,6 +701,7 @@ impl Console {
             Conn::MySql(conn) => (&mut *conn).prepare(&statement.text).await.map(|_| ()),
             Conn::Postgres(conn) => (&mut *conn).prepare(&statement.text).await.map(|_| ()),
             Conn::Sqlite(conn) => (&mut *conn).prepare(&statement.text).await.map(|_| ()),
+            Conn::SqlServer(_) => unreachable!("single_read refuses SQL Server"),
         };
         let result = match prepared {
             Err(e) => Err(Error::Database(message_of(&e))),
@@ -727,6 +750,9 @@ impl Console {
             ));
         }
         let engine = self.engine();
+        if engine == Engine::Sqlserver {
+            return self.run_tsql(sql, options, stop).await;
+        }
         let statements = script::split(engine, sql);
         if statements.is_empty() {
             return Err(Error::Invalid("There is no statement to run".into()));
@@ -759,6 +785,7 @@ impl Console {
                 results: Vec::new(),
                 rows_affected: None,
                 message: None,
+                notices: Vec::new(),
                 elapsed_ms: 0,
             };
 
@@ -923,6 +950,7 @@ pub fn read_outcome(
             results,
             rows_affected: None,
             message,
+            notices: Vec::new(),
             elapsed_ms,
         }],
         skipped: 0,

@@ -36,7 +36,7 @@ const MAX_CONNECTIONS: usize = 4;
 const SYSTEM_DATABASES: &[&str] = &["master", "model", "msdb", "tempdb"];
 const SYSTEM_SCHEMAS: &[&str] = &["sys", "INFORMATION_SCHEMA", "guest"];
 
-type Conn = Client<Compat<TcpStream>>;
+pub(super) type Conn = Client<Compat<TcpStream>>;
 
 pub struct SqlServerSession {
     config: Config,
@@ -112,6 +112,22 @@ impl SqlServerSession {
             )));
         }
         Ok(session)
+    }
+
+    /// A connection of its own for a query tab, on `database`. Not from the pool: the tab's
+    /// session state (`USE`, `SET`, temporary tables, a transaction) must stay its own.
+    pub(super) async fn console_connection(&self, database: Option<&str>) -> Result<Conn> {
+        let mut conn = Box::pin(open(&self.config, self.timeout, self.tls)).await?;
+        if let Some(db) = database {
+            let quoted = ident::sqlserver(db)?;
+            conn.simple_query(format!("USE {quoted}"))
+                .await
+                .map_err(error)?
+                .into_results()
+                .await
+                .map_err(error)?;
+        }
+        Ok(conn)
     }
 
     async fn lease(&self) -> Result<Lease<'_>> {
@@ -556,9 +572,11 @@ async fn read_rows(
     Ok(out)
 }
 
-/// A value as text. Pages ask the server to render nearly every column as text; floating
-/// point numbers come as numbers, written here in their shortest exact form.
-fn text_of(data: &ColumnData<'_>) -> Option<String> {
+/// A value as text, as SQL Server's own tools write it. Pages ask the server to render nearly
+/// every column as text; a query tab's values come as they are stored, and are written here:
+/// floating point numbers in their shortest exact form, decimals and `money` with every
+/// stored digit, times with as many fractional digits as their type keeps, binaries as hex.
+pub(super) fn text_of(data: &ColumnData<'_>) -> Option<String> {
     match data {
         ColumnData::String(v) => v.as_ref().map(|s| s.to_string()),
         ColumnData::F64(v) => v.map(|n| n.to_string()),
@@ -577,7 +595,144 @@ fn text_of(data: &ColumnData<'_>) -> Option<String> {
                 })
         }),
         ColumnData::Guid(v) => v.map(|g| g.to_string().to_uppercase()),
-        other => Some(format!("{other:?}")),
+        ColumnData::Numeric(v) => v.map(|n| decimal_text(n.value(), n.scale())),
+        ColumnData::Xml(v) => v.as_ref().map(|x| x.to_string()),
+        ColumnData::DateTime(v) => v.map(|t| {
+            // 1/300 of a second, shown in milliseconds as the server rounds them (.003, .007).
+            let fragments = t.seconds_fragments();
+            let millis = (fragments % 300 * 10 + 1) / 3;
+            format!(
+                "{} {}.{millis:03}",
+                day_text(1900, t.days() as i64),
+                clock_text(fragments as u64 / 300)
+            )
+        }),
+        // Minutes since midnight, whatever the driver calls them.
+        ColumnData::SmallDateTime(v) => v.map(|t| {
+            format!(
+                "{} {}",
+                day_text(1900, t.days() as i64),
+                clock_text(t.seconds_fragments() as u64 * 60)
+            )
+        }),
+        ColumnData::Date(v) => v.map(|d| day_text(1, d.days() as i64)),
+        ColumnData::Time(v) => v.map(|t| time_text(t.increments(), t.scale())),
+        ColumnData::DateTime2(v) => v.map(|t| {
+            format!(
+                "{} {}",
+                day_text(1, t.date().days() as i64),
+                time_text(t.time().increments(), t.time().scale())
+            )
+        }),
+        ColumnData::DateTimeOffset(v) => v.map(|t| {
+            // Stored in UTC, shown in the time of its offset, as the server writes it.
+            let (date, time, offset) = (t.datetime2().date(), t.datetime2().time(), t.offset());
+            let unit = 10u64.pow(time.scale() as u32);
+            let per_day = 86_400 * unit as i128;
+            let local = date.days() as i128 * per_day
+                + time.increments() as i128
+                + offset as i128 * 60 * unit as i128;
+            let (days, increments) = (local.div_euclid(per_day), local.rem_euclid(per_day));
+            let sign = if offset < 0 { '-' } else { '+' };
+            let minutes = offset.unsigned_abs();
+            format!(
+                "{} {} {sign}{:02}:{:02}",
+                day_text(1, days as i64),
+                time_text(increments as u64, time.scale()),
+                minutes / 60,
+                minutes % 60
+            )
+        }),
+    }
+}
+
+/// A decimal from its digits and scale: `12345` at scale 2 is `123.45`.
+fn decimal_text(value: i128, scale: u8) -> String {
+    let sign = if value < 0 { "-" } else { "" };
+    let digits = value.unsigned_abs().to_string();
+    let scale = scale as usize;
+    if scale == 0 {
+        return format!("{sign}{digits}");
+    }
+    let padded = format!("{digits:0>width$}", width = scale + 1);
+    let (whole, fraction) = padded.split_at(padded.len() - scale);
+    format!("{sign}{whole}.{fraction}")
+}
+
+/// `yyyy-mm-dd`, `days` after the first of January of `year`.
+fn day_text(year: i32, days: i64) -> String {
+    use chrono::Datelike;
+    match chrono::NaiveDate::from_ymd_opt(year, 1, 1)
+        .and_then(|first| first.checked_add_signed(chrono::Duration::days(days)))
+    {
+        Some(d) => format!("{:04}-{:02}-{:02}", d.year(), d.month(), d.day()),
+        None => format!("(day {days} after {year}-01-01)"),
+    }
+}
+
+/// `hh:mi:ss` from seconds since midnight.
+fn clock_text(seconds: u64) -> String {
+    format!(
+        "{:02}:{:02}:{:02}",
+        seconds / 3600,
+        seconds / 60 % 60,
+        seconds % 60
+    )
+}
+
+/// A `time` of `scale` fractional digits: `increments` of 10^-scale seconds since midnight.
+fn time_text(increments: u64, scale: u8) -> String {
+    let unit = 10u64.pow(scale as u32);
+    let clock = clock_text(increments / unit);
+    if scale == 0 {
+        clock
+    } else {
+        format!(
+            "{clock}.{:0width$}",
+            increments % unit,
+            width = scale as usize
+        )
+    }
+}
+
+/// A result column's type as SQL Server names it. The driver keeps the type, not its length,
+/// precision or scale; a nullable `smalldatetime` arrives as a `datetime` and a nullable
+/// `smallmoney` as `money`.
+pub(super) fn type_name(column: tiberius::ColumnType) -> &'static str {
+    use tiberius::ColumnType as T;
+    match column {
+        T::Null => "null",
+        T::Bit | T::Bitn => "bit",
+        T::Int1 => "tinyint",
+        T::Int2 => "smallint",
+        T::Int4 | T::Intn => "int",
+        T::Int8 => "bigint",
+        T::Datetime4 => "smalldatetime",
+        T::Datetime | T::Datetimen => "datetime",
+        T::Float4 => "real",
+        T::Float8 | T::Floatn => "float",
+        T::Money => "money",
+        T::Money4 => "smallmoney",
+        T::Guid => "uniqueidentifier",
+        T::Decimaln => "decimal",
+        T::Numericn => "numeric",
+        T::Daten => "date",
+        T::Timen => "time",
+        T::Datetime2 => "datetime2",
+        T::DatetimeOffsetn => "datetimeoffset",
+        T::BigVarBin => "varbinary",
+        T::BigBinary => "binary",
+        T::BigVarChar => "varchar",
+        T::BigChar => "char",
+        T::NVarchar => "nvarchar",
+        T::NChar => "nchar",
+        T::Xml => "xml",
+        // hierarchyid, geometry, geography: their bytes.
+        T::Udt => "udt",
+        T::Text => "text",
+        T::Image => "image",
+        T::NText => "ntext",
+        T::SSVariant => "sql_variant",
     }
 }
 
@@ -729,7 +884,7 @@ fn spelled(system_type: &str, max_length: i64, precision: i64, scale: i64) -> St
     }
 }
 
-fn value_kind(system_type: &str) -> ValueKind {
+pub(super) fn value_kind(system_type: &str) -> ValueKind {
     match system_type {
         "tinyint" | "smallint" | "int" | "bigint" | "decimal" | "numeric" | "float" | "real"
         | "money" | "smallmoney" => ValueKind::Number,
@@ -746,11 +901,11 @@ fn value_kind(system_type: &str) -> ValueKind {
 }
 
 /// The connection itself failed, rather than the server refusing a statement.
-fn below_sql(e: &tiberius::error::Error) -> bool {
+pub(super) fn below_sql(e: &tiberius::error::Error) -> bool {
     !matches!(e, tiberius::error::Error::Server(_))
 }
 
-fn error(e: tiberius::error::Error) -> Error {
+pub(super) fn error(e: tiberius::error::Error) -> Error {
     use tiberius::error::Error as E;
     Error::Database(match e {
         E::Server(token) => token.message().to_string(),
@@ -868,6 +1023,98 @@ mod tests {
             text_of(&ColumnData::Binary(Some(vec![1, 0xAB].into()))).as_deref(),
             Some("01AB")
         );
+    }
+
+    /// Each case was compared with the server's own `CONVERT` in `live_sqlserver_console.rs`.
+    #[test]
+    fn dates_times_and_decimals_read_as_the_server_writes_them() {
+        use tiberius::time::{Date, DateTime, DateTime2, DateTimeOffset, SmallDateTime, Time};
+        let since = |y, m, d, from: i32| {
+            (chrono::NaiveDate::from_ymd_opt(y, m, d).unwrap()
+                - chrono::NaiveDate::from_ymd_opt(from, 1, 1).unwrap())
+            .num_days()
+        };
+        let text = |data: ColumnData<'static>| text_of(&data).unwrap();
+        let day = since(2026, 12, 10, 1900) as i32;
+        let evening = 76_500; // 21:15:00, in seconds
+
+        // datetime: 1/300 s, written in milliseconds as the server rounds them.
+        for (fragments, shown) in [(1, "003"), (2, "007"), (299, "997"), (37, "123")] {
+            assert_eq!(
+                text(ColumnData::DateTime(Some(DateTime::new(
+                    day,
+                    evening * 300 + fragments
+                )))),
+                format!("2026-12-10 21:15:00.{shown}")
+            );
+        }
+        assert_eq!(
+            text(ColumnData::DateTime(Some(DateTime::new(-1, 337)))),
+            "1899-12-31 00:00:01.123"
+        );
+        // smalldatetime: minutes.
+        assert_eq!(
+            text(ColumnData::SmallDateTime(Some(SmallDateTime::new(
+                day as u16,
+                21 * 60 + 15
+            )))),
+            "2026-12-10 21:15:00"
+        );
+        assert_eq!(text(ColumnData::Date(Some(Date::new(0)))), "0001-01-01");
+        // time(n) and datetime2(n): n fractional digits, none at 0.
+        assert_eq!(
+            text(ColumnData::Time(Some(Time::new(765_001_234_567, 7)))),
+            "21:15:00.1234567"
+        );
+        assert_eq!(
+            text(ColumnData::Time(Some(Time::new(76_509, 0)))),
+            "21:15:09"
+        );
+        assert_eq!(
+            text(ColumnData::Time(Some(Time::new(76_509_500, 3)))),
+            "21:15:09.500"
+        );
+        let on = |y, m, d| Date::new(since(y, m, d, 1) as u32);
+        assert_eq!(
+            text(ColumnData::DateTime2(Some(DateTime2::new(
+                on(9999, 12, 31),
+                Time::new(863_999_999_999, 7)
+            )))),
+            "9999-12-31 23:59:59.9999999"
+        );
+        // datetimeoffset: stored in UTC, written in the time of its offset.
+        let offset = |y, m, d, increments, scale, minutes| {
+            text(ColumnData::DateTimeOffset(Some(DateTimeOffset::new(
+                DateTime2::new(on(y, m, d), Time::new(increments, scale)),
+                minutes,
+            ))))
+        };
+        assert_eq!(
+            offset(2026, 12, 31, 594_001_234_567, 7, 420),
+            "2026-12-31 23:30:00.1234567 +07:00"
+        );
+        assert_eq!(
+            offset(2025, 12, 31, 72_000, 0, 420),
+            "2026-01-01 03:00:00 +07:00"
+        );
+        assert_eq!(
+            offset(2026, 6, 1, 63_000, 0, -330),
+            "2026-06-01 12:00:00 -05:30"
+        );
+
+        // Decimals and money with every stored digit.
+        for (value, scale, shown) in [
+            (12_345, 2, "123.45"),
+            (-5, 1, "-0.5"),
+            (0, 2, "0.00"),
+            (123, 0, "123"),
+            (1, 5, "0.00001"),
+            (-1, 4, "-0.0001"),
+            (9_223_372_036_854_775_807, 4, "922337203685477.5807"),
+            (-9_223_372_036_854_775_808, 4, "-922337203685477.5808"),
+        ] {
+            assert_eq!(decimal_text(value, scale), shown);
+        }
     }
 
     #[test]

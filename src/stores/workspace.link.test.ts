@@ -17,6 +17,7 @@ const outcome: RunOutcome = {
       results: [{ id: 0, columns: [], rows: [], truncated: [], capped: false }],
       rowsAffected: null,
       message: null,
+      notices: [],
       elapsedMs: 3,
     },
   ],

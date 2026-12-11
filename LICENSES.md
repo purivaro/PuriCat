@@ -12,7 +12,7 @@ Status on 2026-11-16. This is a hand-maintained summary of **direct** dependenci
 |---|---|---|---|
 | tauri | 2 | MIT OR Apache-2.0 | Desktop shell, IPC |
 | sqlx | 0.8 | MIT OR Apache-2.0 | MySQL and PostgreSQL drivers, local SQLite store |
-| tiberius | 0.13 | MIT/Apache-2.0 | SQL Server driver ([ADR 0032](docs/adr/0032-sql-server.md)). Brings in `connection-string`, `enumflags2`, `secrecy`, `async-trait`, `futures-timer` (MIT OR Apache-2.0), `asynchronous-codec` and `pretty-hex` (MIT) |
+| tiberius | 0.13.0, a copy with PuriCat's changes in `vendor/tiberius` | MIT/Apache-2.0 | SQL Server driver ([ADR 0032](docs/adr/0032-sql-server.md)). Built from a copy of the published 0.13.0 that carries four changes for the query tab ([ADR 0034](docs/adr/0034-sql-server-query-tab.md)), listed in `vendor/tiberius/PURICAT.md`; both licence texts are kept with it, and each changed or added file says so at its top (Apache-2.0 section 4(b)). Brings in `connection-string`, `enumflags2`, `secrecy`, `async-trait`, `futures-timer` (MIT OR Apache-2.0), `asynchronous-codec` and `pretty-hex` (MIT) |
 | tokio-util | 0.7 | MIT | The compat layer between tokio's sockets and the driver's |
 | SQLite (bundled through sqlx / `libsqlite3-sys`) | — | SQLite: public domain; `libsqlite3-sys` bindings: MIT | Local settings database |
 | keyring | 3 | MIT OR Apache-2.0 | OS credential store |
@@ -81,7 +81,6 @@ The fonts are bundled; nothing is fetched from the network. The OFL requires its
 
 | Candidate | Phase | Licence | Note |
 |---|---|---|---|
-| tiberius (SQL Server) | 2b | MIT OR Apache-2.0 | Subject to evaluation ([ADR 0003](docs/adr/0003-database-drivers.md)) |
 | russh (SSH) | 2b | Apache-2.0 | [ADR 0009](docs/adr/0009-ssh-tunnels.md) |
 | Glide Data Grid 6.0.3 | 3 (fallback) | MIT | Peer dependencies declare React 16–18 only |
 | AG Grid Community | 3 (not chosen) | MIT | Range selection and clipboard paste are Enterprise-only (commercial licence) |
@@ -115,3 +114,4 @@ Monaco Editor was a candidate here until Phase 4; it is now a dependency and lis
 | Carry `monaco-editor`'s `ThirdPartyNotices.txt` into the shipped notice | Planned (Phase 7), through the generated notice |
 | Add a licence check to CI so new dependencies are reviewed | Planned (Phase 7) |
 | Re-check this file whenever a dependency is added or a major version changes | Ongoing |
+| Keep the notices of the modified `tiberius` copy: its two licence texts, and the line at the top of each file PuriCat changed or added | Done in `vendor/tiberius`; to be carried into the generated notice (Phase 7) |

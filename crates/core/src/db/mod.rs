@@ -230,7 +230,9 @@ pub enum Session {
 /// What SQL Server cannot do yet in this version.
 fn not_for_sqlserver() -> Error {
     Error::Unsupported(
-        "Not available for SQL Server yet: this version connects, browses and reads rows".into(),
+        "Not available for SQL Server yet: this version connects, browses, reads rows and runs \
+         queries in a query tab"
+            .into(),
     )
 }
 
@@ -1514,7 +1516,9 @@ impl Session {
     /// A connection of its own for one query tab, on `database` (the default one if `None`).
     pub async fn open_console(&self, database: Option<&str>) -> Result<console::Console> {
         match self {
-            Session::SqlServer(_) => Err(not_for_sqlserver()),
+            Session::SqlServer(s) => Ok(console::Console::sqlserver(
+                s.console_connection(database).await?,
+            )),
             Session::MySql(s) => s.open_console(database).await,
             Session::Postgres(s) => s.open_console(database).await,
             Session::Sqlite(s) => s.open_console(false).await,
@@ -1523,9 +1527,11 @@ impl Session {
 
     /// A connection of its own for a caller that must only read (the AI's query tool; see
     /// [`console::Console::read_only`]). On SQLite the file is opened so that the handle
-    /// cannot write; the servers are held by a read-only transaction instead.
+    /// cannot write; the servers are held by a read-only transaction instead. SQL Server has
+    /// no read-only transaction to hold a statement in, so it has no reader.
     pub async fn open_reader(&self, database: Option<&str>) -> Result<console::Console> {
         match self {
+            Session::SqlServer(_) => Err(not_for_sqlserver()),
             Session::Sqlite(s) => s.open_console(true).await,
             _ => self.open_console(database).await,
         }

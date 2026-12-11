@@ -39,9 +39,10 @@ import {
   StateMessage,
 } from "../../components/ui/primitives";
 import { cn } from "../../lib/cn";
-import { homeDatabase } from "../../lib/connection";
+import { homeDatabase, homeSchema } from "../../lib/connection";
 import { errorMessage, ipc, toAppError } from "../../lib/ipc";
 import type {
+  Engine,
   ExportFormat,
   HistoryEntry,
   ParamValue,
@@ -105,6 +106,9 @@ function toPage(result: ResultPreview): RowPage {
 
 const firstLine = (sql: string) => sql.replace(/\s+/g, " ").trim();
 
+/** The dialect sql-formatter formats each engine's SQL in. */
+const FORMAT_LANGUAGE = { postgres: "postgresql", mysql: "mysql", sqlite: "sqlite", sqlserver: "transactsql" } as const satisfies Record<Engine, string>;
+
 export default function SqlTabView({ tab, active }: { tab: SqlTab; active: boolean }) {
   const { t, i18n } = useTranslation();
   const connection = useConnections((s) => s.connections.find((c) => c.id === tab.connectionId));
@@ -114,6 +118,10 @@ export default function SqlTabView({ tab, active }: { tab: SqlTab; active: boole
   const connected = session.status === "connected";
   const hasSchemas = connected && session.info.capabilities.schemas;
   const database = tab.database ?? (connection ? homeDatabase(connection, hasSchemas) : null);
+  const defaultSchema = connection ? homeSchema(connection.engine) : null;
+  // MySQL and SQL Server tabs choose their database; a PostgreSQL tab stays on its own, and a
+  // SQLite file has only one.
+  const switchesDatabase = connection?.engine === "mysql" || connection?.engine === "sqlserver";
 
   const rootRef = useRef<HTMLDivElement>(null);
   const hostRef = useRef<HTMLDivElement>(null);
@@ -317,7 +325,7 @@ export default function SqlTabView({ tab, active }: { tab: SqlTab; active: boole
         const cached = columnCache.current.get(table);
         if (cached) return cached;
         // Prefer the place the explorer found the table in; otherwise the tab's database.
-        let ref = { database: database ?? "", schema: hasSchemas ? "public" : null, name: table } as {
+        let ref = { database: database ?? "", schema: defaultSchema, name: table } as {
           database: string;
           schema: string | null;
           name: string;
@@ -337,17 +345,18 @@ export default function SqlTabView({ tab, active }: { tab: SqlTab; active: boole
         return request;
       },
     }),
-    [tab.connectionId, database, hasSchemas],
+    [tab.connectionId, database, defaultSchema],
   );
 
   // Make the current database's tables known to the completion (and the explorer).
   useEffect(() => {
-    if (!connected || !database) return;
+    if (!connected) return;
     const store = useConnections.getState();
-    const key = hasSchemas ? nodeKey.schema(tab.connectionId, database, "public") : nodeKey.database(tab.connectionId, database);
-    if (!store.objects[key]) void store.loadObjects(tab.connectionId, database, hasSchemas ? "public" : null);
-    if (!hasSchemas && !store.databases[nodeKey.connection(tab.connectionId)]) void store.loadDatabases(tab.connectionId);
-  }, [connected, database, hasSchemas, tab.connectionId]);
+    if (switchesDatabase && !store.databases[nodeKey.connection(tab.connectionId)]) void store.loadDatabases(tab.connectionId);
+    if (!database) return;
+    const key = defaultSchema ? nodeKey.schema(tab.connectionId, database, defaultSchema) : nodeKey.database(tab.connectionId, database);
+    if (!store.objects[key]) void store.loadObjects(tab.connectionId, database, defaultSchema);
+  }, [connected, database, defaultSchema, switchesDatabase, tab.connectionId]);
 
   // ---- running ---------------------------------------------------------------------
   const limit = connection?.bulkReviewRows ?? 10;
@@ -547,7 +556,7 @@ export default function SqlTabView({ tab, active }: { tab: SqlTab; active: boole
       const selection = editor.getSelection();
       const whole = !selection || selection.isEmpty();
       const formatted = formatSql(monaco.textToRun(editor), {
-        language: engine === "postgres" ? "postgresql" : engine === "mysql" ? "mysql" : engine === "sqlite" ? "sqlite" : "sql",
+        language: FORMAT_LANGUAGE[engine],
         keywordCase: "upper",
         tabWidth: 2,
       });
@@ -630,8 +639,7 @@ export default function SqlTabView({ tab, active }: { tab: SqlTab; active: boole
           <span className="truncate font-medium">{connection.name}</span>
           <EnvBadge environment={connection.environment} />
         </div>
-        {/* A PostgreSQL tab stays on its database, and a SQLite file has only one. */}
-        {hasSchemas || connection.engine === "sqlite" ? (
+        {!switchesDatabase ? (
           <span className="shrink-0 rounded-md bg-sunken px-2 py-1 font-mono text-xs text-fg-muted" title={t("sql.database")}>
             {database}
           </span>
@@ -789,10 +797,15 @@ export default function SqlTabView({ tab, active }: { tab: SqlTab; active: boole
                     <TextCursorInput className="size-3.5" /> {t("sql.runCurrent")}
                     <span className="ml-auto pl-6 text-xs text-fg-subtle">⇧⌘↵</span>
                   </DropdownMenu.Item>
-                  <DropdownMenu.Separator className={menuSeparatorClass} />
-                  <DropdownMenu.Item className={menuItemClass} data-sql-explain onSelect={() => void explain(false)}>
-                    <ListTree className="size-3.5" /> {t("plan.menu")}
-                  </DropdownMenu.Item>
+                  {/* SQL Server's plans are not read yet. */}
+                  {connection.engine !== "sqlserver" && (
+                    <>
+                      <DropdownMenu.Separator className={menuSeparatorClass} />
+                      <DropdownMenu.Item className={menuItemClass} data-sql-explain onSelect={() => void explain(false)}>
+                        <ListTree className="size-3.5" /> {t("plan.menu")}
+                      </DropdownMenu.Item>
+                    </>
+                  )}
                 </DropdownMenu.Content>
               </DropdownMenu.Portal>
             </DropdownMenu.Root>
@@ -1055,7 +1068,11 @@ function Messages({ outcome, failure, limit, running, onRunAnyway }: MessagesPro
     return <div className="flex h-full items-center justify-center text-[13px] text-fg-subtle">{running ? <Spinner /> : t("sql.noResults")}</div>;
   }
   const detail = (s: StatementOutcome) => {
-    if (s.status === "blocked") return t("sql.blocked", { rows: number.format(s.rowsAffected ?? 0), limit: number.format(limit) });
+    if (s.status === "blocked") {
+      // SQL Server under SET NOCOUNT ON does not say how many rows changed.
+      if (s.rowsAffected === null) return t("sql.blockedUnmeasured");
+      return t("sql.blocked", { rows: number.format(s.rowsAffected), limit: number.format(limit) });
+    }
     if (s.message) return s.message;
     const parts = s.results.map((r) => t("sql.rows", { count: r.rows.length }) + (r.capped ? "+" : ""));
     if (s.rowsAffected !== null) parts.push(t("sql.affected", { count: s.rowsAffected }));
@@ -1073,7 +1090,15 @@ function Messages({ outcome, failure, limit, running, onRunAnyway }: MessagesPro
                 <div className="truncate font-mono text-xs text-fg" title={s.sql}>
                   {firstLine(s.sql)}
                 </div>
-                <div className={cn("mt-0.5 text-xs break-words", s.status === "ok" ? "text-fg-muted" : STATUS_TONE[s.status])}>{detail(s)}</div>
+                <div className={cn("mt-0.5 text-xs break-words whitespace-pre-line", s.status === "ok" ? "text-fg-muted" : STATUS_TONE[s.status])}>
+                  {detail(s)}
+                </div>
+                {/* What the server printed or warned (SQL Server's PRINT), as it was written. */}
+                {s.notices.length > 0 && (
+                  <div data-sql-notices className="mt-1.5 rounded-md bg-sunken px-2 py-1 font-mono text-[11px] leading-relaxed whitespace-pre-wrap text-fg-muted">
+                    {s.notices.join("\n")}
+                  </div>
+                )}
                 {s.status === "blocked" && outcome.resume && (
                   <div className="mt-2 flex flex-wrap items-center gap-2">
                     <Button size="sm" variant="danger" disabled={running} onClick={() => onRunAnyway(outcome.resume!)}>

@@ -22,7 +22,7 @@
 
 ![PuriCat: a PostgreSQL table next to the AI agent, which has read the data and proposed a change that waits for approval](docs/images/hero.png)
 
-> **Early development (v0.5).** PuriCat connects to **MySQL** and **PostgreSQL** servers, browses **SQL Server** databases and opens **SQLite** files, and has been tested on **macOS on Apple Silicon** only. There is no Windows or Linux build yet. Until you trust it, use it on data you can afford to lose or with a read-only account. [STATUS.md](STATUS.md) lists every feature and how it was tested.
+> **Early development (v0.5).** PuriCat connects to **MySQL** and **PostgreSQL** servers, browses and queries **SQL Server** databases and opens **SQLite** files, and has been tested on **macOS on Apple Silicon** only. There is no Windows or Linux build yet. Until you trust it, use it on data you can afford to lose or with a read-only account. [STATUS.md](STATUS.md) lists every feature and how it was tested.
 
 ## Download
 
@@ -112,9 +112,9 @@ Open a `.db`, `.sqlite` or `.sqlite3` file — an app's data, a project's databa
 
 Turn on *Connect through an SSH server* in a connection and give the server: a host name, an address or an alias of your `~/.ssh/config`. PuriCat opens the tunnel with your computer's own `ssh`, so your keys, your agent and your SSH settings apply as in a terminal. It uses keys only and never asks for an SSH password. The first time, it shows the server's key fingerprint for you to compare with the one the server's administrator gives you, and connects only after you trust it; a server whose key has changed is refused. A server you reach through a jump host (`ProxyJump`) is trusted once in Terminal instead (`ssh` to it and accept its key), because PuriCat could only read its key directly.
 
-### SQL Server, to look at the data
+### SQL Server: browse and run T-SQL
 
-Connect to SQL Server 2012 or later with a SQL Server login, directly or through SSH, and browse its databases, schemas, tables and views: rows page by page, sorted, a long value in full, an exact count. That is all for now: query tabs, editing and the other tools come later, and the menus offer only what works. SQL Server has no read-only session for PuriCat to ask for, so use an account that can only read, such as a member of `db_datareader`. [What works for SQL Server, and its limits](DATABASE_COMPATIBILITY.md#sql-server--browsing-adr-0032).
+Connect to SQL Server 2012 or later with a SQL Server login, directly or through SSH, and browse its databases, schemas, tables and views: rows page by page, sorted, a long value in full, an exact count. Query tabs run T-SQL: the script is split into batches at `GO` lines and sent batch by batch, as SQL Server's own tools do; `PRINT` output and every error with its line in the script are shown; a batch that changes more rows than the connection allows is rolled back first, as on MySQL and PostgreSQL; and Stop works. Editing in the grid, filters and the other tools come later, and the menus offer only what works. SQL Server has no read-only session for PuriCat to ask for, so where nothing should change, use an account that can only read, such as a member of `db_datareader`. [What works for SQL Server, and its limits](DATABASE_COMPATIBILITY.md#sql-server--browsing-adr-0032) · [query tabs on SQL Server](DATABASE_COMPATIBILITY.md#sql-server--query-tabs-adr-0034).
 
 ### English and Thai, light and dark
 
@@ -132,7 +132,7 @@ The threat model, and the limits of each of these, are in [SECURITY.md](SECURITY
 
 ## Not there yet
 
-Query tabs and editing for SQL Server, restoring a backup over an existing database, encrypted backups, and Windows or Linux builds are planned but not built. The [roadmap](ROADMAP.md) has the order.
+Editing SQL Server tables in the grid, restoring a backup over an existing database, encrypted backups, and Windows or Linux builds are planned but not built. The [roadmap](ROADMAP.md) has the order.
 
 ## Build from source
 

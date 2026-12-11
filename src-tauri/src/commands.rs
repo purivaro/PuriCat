@@ -1844,6 +1844,11 @@ async fn run_proposal(
     lift_limit: bool,
 ) -> Result<RunOutcome> {
     let profile = state.store.get_connection(&proposal.connection_id).await?;
+    if profile.engine == Engine::Sqlserver {
+        return Err(Error::Unsupported(
+            "Claude's proposals do not run on SQL Server yet".into(),
+        ));
+    }
     if profile.read_only {
         return Err(Error::Invalid(
             "This connection is read-only. Turn off the read-only session in its settings to run this.".into(),

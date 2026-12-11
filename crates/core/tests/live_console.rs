@@ -311,6 +311,8 @@ async fn scenario(
         }
         // This scenario is about servers; a file has no connection to lose.
         Canceller::Sqlite { .. } => unreachable!("this scenario runs against a server"),
+        // SQL Server has its own live test (`live_sqlserver_console.rs`).
+        Canceller::SqlServer => unreachable!("this scenario runs on MySQL and PostgreSQL"),
     }
     tokio::time::sleep(Duration::from_millis(300)).await;
     let outcome = run(&mut console, "SELECT 1; SELECT 2").await;
