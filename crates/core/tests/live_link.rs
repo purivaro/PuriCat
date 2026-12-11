@@ -666,6 +666,15 @@ async fn real_claude_code_reads_through_the_link() {
         .await
         .unwrap();
     setup.close().await.unwrap();
+    // The other databases on this server: none may be named in an answer the model got.
+    let others: Vec<String> = sqlx::query("SELECT datname FROM pg_database WHERE datname <> $1")
+        .bind(&db)
+        .fetch_all(&mut admin)
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get::<String, _>(0))
+        .collect();
 
     let name = db.clone();
     let outcome = tokio::spawn(async move {
@@ -720,10 +729,14 @@ async fn real_claude_code_reads_through_the_link() {
             .unwrap_or_else(|_| json!({ "result": String::from_utf8_lossy(&output.stdout) }));
         let answer = result["result"].as_str().unwrap_or("").to_string();
         let seen = app.seen.lock().unwrap().clone();
+        let replies = app.replies.lock().unwrap().clone();
         eprintln!("answer: {answer}");
         eprintln!("cost: {}", result["total_cost_usd"]);
-        for (client, folder, tool) in &seen {
-            eprintln!("call: {tool} from {client} in {folder}");
+        for ((client, folder, tool), (_, refused, _)) in seen.iter().zip(&replies) {
+            eprintln!(
+                "call: {tool} from {client} in {folder}{}",
+                if *refused { " (refused)" } else { "" }
+            );
         }
         drop(listener);
         let _ = std::fs::remove_dir_all(&dir);
@@ -731,6 +744,20 @@ async fn real_claude_code_reads_through_the_link() {
         // It could only have learned this through the link.
         assert!(answer.to_lowercase().contains("rambutan") && answer.contains("31"), "{answer}");
         assert!(seen.iter().any(|(_, _, tool)| tool == "run_select"), "{seen:?}");
+        // Nothing it was given names another database of the server. A refusal repeats the
+        // name the model itself asked for, so only answers are looked at. The names are
+        // not printed: they are the developer's own.
+        let leaked = replies
+            .iter()
+            .filter(|(_, refused, _)| !refused)
+            .filter(|(_, _, text)| {
+                others.iter().any(|other| {
+                    text.split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                        .any(|word| word == other)
+                })
+            })
+            .count();
+        assert_eq!(leaked, 0, "answers that named another database");
         // The folder is the one Claude Code was started in; the client is Claude Code.
         let project = std::fs::canonicalize(dir.join("site")).unwrap_or(project);
         assert!(
