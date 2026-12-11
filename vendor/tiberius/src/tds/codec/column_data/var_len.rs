@@ -1,3 +1,4 @@
+// Changed by PuriCat: a test follows money decoding to an exact `Numeric` (see PURICAT.md).
 use crate::{
     sql_read_bytes::SqlReadBytes, tds::codec::VarLenContext, ColumnData, Error, VarLenType,
 };
@@ -110,7 +111,8 @@ mod tests {
 
         let ctx = VarLenContext::new(VarLenType::Money, 8, None);
         let data = decode(&mut buf.into_sql_read_bytes(), &ctx).await.unwrap();
-        assert_eq!(data, ColumnData::F64(None));
+        // Changed by PuriCat: money decodes to an exact `Numeric`.
+        assert_eq!(data, ColumnData::Numeric(None));
     }
 
     #[tokio::test]

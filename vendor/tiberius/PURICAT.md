@@ -14,7 +14,8 @@ PuriCat's changes are listed below, and each changed file says so at its top.
 
 ## Changes
 
-All are additions, except the cancel, which now succeeds where it failed.
+All are additions, except the cancel, which now succeeds where it failed, and `money`, which
+now arrives exact.
 
 1. **`Client::batch` and `BatchStream`** (`src/client.rs`, `src/tds/stream/batch.rs`, exported
    from `src/lib.rs` and `src/tds/stream.rs`). A SQL batch's whole response, token by token:
@@ -40,3 +41,9 @@ All are additions, except the cancel, which now succeeds where it failed.
    statement waiting before any result, between two results, while rows were streaming, and
    after it had finished: each time the connection was usable afterwards and an open
    transaction was still open.
+4. **`money` and `smallmoney` decode to an exact `Numeric` of scale 4** (`money::decode` in
+   `src/tds/codec/column_data/money.rs`; the tests there and in `var_len.rs` follow). The
+   published driver divided the stored integer by 10,000 into an `f64`, which cannot hold
+   every `money` value: above about 900 billion the last decimal places came out wrong. A
+   `money` column is therefore no longer read as `f64` through `FromSql`; PuriCat never
+   does.

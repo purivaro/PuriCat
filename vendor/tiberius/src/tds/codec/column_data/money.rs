@@ -1,4 +1,5 @@
-use crate::{error::Error, sql_read_bytes::SqlReadBytes, ColumnData};
+// Changed by PuriCat: money decodes to an exact `Numeric` (see PURICAT.md).
+use crate::{error::Error, sql_read_bytes::SqlReadBytes, tds::Numeric, ColumnData};
 use bytes::BufMut;
 use std::fmt::Display;
 
@@ -217,15 +218,17 @@ pub(crate) async fn decode<R>(src: &mut R, len: u8) -> crate::Result<ColumnData<
 where
     R: SqlReadBytes + Unpin,
 {
+    // Changed by PuriCat: an exact decimal of scale 4, as stored. The published driver
+    // divided by 1e4 into an `f64`, which loses the last digits above about 900 billion.
+    let scaled = |value: i64| ColumnData::Numeric(Some(Numeric::new_with_scale(value as i128, 4)));
     let res = match len {
-        0 => ColumnData::F64(None),
-        4 => ColumnData::F64(Some(src.read_i32_le().await? as f64 / 1e4)),
-        8 => ColumnData::F64(Some({
+        0 => ColumnData::Numeric(None),
+        4 => scaled(src.read_i32_le().await? as i64),
+        8 => {
             let high = src.read_i32_le().await? as i64;
-            let low = src.read_u32_le().await? as f64;
-
-            ((high << 32) as f64 + low) / 1e4
-        })),
+            let low = src.read_u32_le().await? as i64;
+            scaled((high << 32) | low)
+        }
         _ => {
             return Err(Error::Protocol(
                 format!("money: length of {} is invalid", len).into(),
@@ -242,7 +245,7 @@ mod tests {
     use crate::sql_read_bytes::test_utils::IntoSqlReadBytes;
     use bytes::{BufMut, BytesMut};
 
-    // `smallmoney` (len 4) is a single scaled `i32` divided by 1e4: 12345 -> 1.2345.
+    // `smallmoney` (len 4) is a single scaled `i32`: 12345 -> 1.2345.
     #[tokio::test]
     async fn decode_smallmoney_arm() {
         let mut buf = BytesMut::new();
@@ -250,13 +253,13 @@ mod tests {
 
         let data = decode(&mut buf.into_sql_read_bytes(), 4).await.unwrap();
         match data {
-            ColumnData::F64(Some(v)) => assert!((v - 1.2345).abs() < 1e-9, "v={}", v),
-            other => panic!("expected F64, got {:?}", other),
+            ColumnData::Numeric(Some(n)) => assert_eq!((n.value(), n.scale()), (12345, 4)),
+            other => panic!("expected Numeric, got {:?}", other),
         }
     }
 
-    // `money` (len 8) is two 32-bit words: `((high << 32) + low) / 1e4`.
-    // high = 1, low = 30000 gives ((1 << 32) + 30000) / 1e4 = 429499.7296.
+    // `money` (len 8) is two 32-bit words, high first: `(high << 32) | low`.
+    // high = 1, low = 30000 gives (1 << 32) + 30000 = 4294997296, i.e. 429499.7296.
     #[tokio::test]
     async fn decode_money_arm() {
         let mut buf = BytesMut::new();
@@ -265,8 +268,8 @@ mod tests {
 
         let data = decode(&mut buf.into_sql_read_bytes(), 8).await.unwrap();
         match data {
-            ColumnData::F64(Some(v)) => assert!((v - 429499.7296).abs() < 1e-6, "v={}", v),
-            other => panic!("expected F64, got {:?}", other),
+            ColumnData::Numeric(Some(n)) => assert_eq!((n.value(), n.scale()), (4294997296, 4)),
+            other => panic!("expected Numeric, got {:?}", other),
         }
     }
 
