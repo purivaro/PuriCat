@@ -682,6 +682,7 @@ Added with the data compare ([ADR 0044](docs/adr/0044-data-sync.md)). Each test 
 | Not compared | `twice` (computed) | `id` (numbered by each side) | — |
 | The script | `UPDATE … SET name = 'n1100', raw = X'00FF' WHERE id = 1100;` and `-- DELETE … WHERE id = 5000;` | `-- DELETE FROM "app"."lines" WHERE "region" = 'east' AND "n" = 1;` | `UPDATE "kv" SET "v" = 1 WHERE "k" = 'a';` |
 | After the script | Every row but the extra one the same as the source's, column by column | Nothing to add or change | Nothing to add or change |
+| Literals and comments | The missing row's name holds a backslash and a line break: written in hex; no `SET SESSION` in the script | The changed row's source text holds a backslash: an `E''` string | The extra row's key holds a line break and `DROP TABLE kv; --`: every script line naming it stays a comment (with the old single `--` the script ran the drop: tried) |
 
 Not covered: across engines (refused); a table without a primary key (refused, by reading the code); more than 10,000 differences (no script, by reading the code); Stop between pages; a MySQL case-insensitive key that differs only in case; MariaDB.
 
