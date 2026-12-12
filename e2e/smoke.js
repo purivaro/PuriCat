@@ -223,6 +223,61 @@
       status: document.querySelector("footer")?.textContent.trim(),
     });
 
+    // ---- connection groups and colours -------------------------------------------------
+    // A group from a connection's menu; another connection joins it; fold, rename, colour;
+    // the connection dialog shows both; ungroup. Neither closes an open session.
+    const groupHeader = (name) => document.querySelector(`[data-connection-group="${name}"] [data-tree-row]`);
+    const inGroup = (name) => [...(document.querySelector(`[data-connection-group="${name}"]`)?.querySelectorAll("[data-tree-row]") ?? [])].slice(1).map(rowLabel);
+    const fromMenu = async (row, item, sub, what) => {
+      await rightClick(row);
+      await click(await waitFor(() => menuItem(item), `${item} of ${what}`), item);
+      await click(await waitFor(() => menuItem(sub), `${sub} in ${item}`), sub);
+    };
+    const groupDialog = () => document.querySelector("[data-group-dialog]");
+    await fromMenu(treeRow("Demo MySQL"), "Group", "New group…", "Demo MySQL");
+    const groupTitle = (await waitFor(() => groupDialog()?.querySelector("h2")?.textContent, "the new group dialog")).trim();
+    await type(groupDialog().querySelector("input"), "  Shop   demos ");
+    await click(exact("[data-group-dialog] button", "Create group"), "create the group");
+    await waitFor(() => !groupDialog(), "the group dialog to close");
+    await waitFor(() => inGroup("Shop demos").join() === "Demo MySQL", "Demo MySQL in the group");
+    await fromMenu(treeRow("Demo PostgreSQL"), "Group", "Shop demos", "Demo PostgreSQL");
+    await waitFor(() => inGroup("Shop demos").includes("Demo PostgreSQL"), "Demo PostgreSQL in the group");
+    // Still connected: the database list under PostgreSQL stayed, and so did its rows.
+    if (!treeRows("puricat_e2e").length || !gridCells().includes("SO-10001")) throw new Error("moving a connection into a group closed its session");
+    const groupCount = groupHeader("Shop demos").textContent.replace(/\s+/g, " ").trim();
+    await click(groupHeader("Shop demos"), "fold the group");
+    await waitFor(() => !treeRow("Demo MySQL") && !treeRow("Demo PostgreSQL"), "the group folded");
+    await click(groupHeader("Shop demos"), "unfold the group");
+    await waitFor(() => treeRow("Demo MySQL") && treeRow("Demo PostgreSQL"), "the group unfolded");
+    await rightClick(groupHeader("Shop demos"));
+    await click(await waitFor(() => menuItem("Rename group…"), "Rename group…"), "rename the group");
+    await waitFor(() => groupDialog()?.querySelector("input")?.value === "Shop demos", "the group's name in the rename dialog");
+    await type(groupDialog().querySelector("input"), "Demos");
+    await click(exact("[data-group-dialog] button", "Rename"), "rename");
+    await waitFor(() => !groupDialog() && inGroup("Demos").length === 2 && !groupHeader("Shop demos"), "the group renamed");
+    await fromMenu(treeRow("Demo PostgreSQL"), "Color", "Teal", "Demo PostgreSQL");
+    await waitFor(() => treeRow("Demo PostgreSQL")?.querySelector('[data-connection-color="teal"]'), "teal beside Demo PostgreSQL");
+    // The colour follows the connection: its tab and the title bar's chip for the tab in front.
+    const teal = await waitFor(() => {
+      const tabs = all('[role="tab"]').filter((t) => t.querySelector('[data-connection-color="teal"]')).length;
+      const title = document.querySelector('[data-tauri-drag-region] [data-connection-color="teal"]') ? 1 : 0;
+      return tabs > 0 && { tabs, title };
+    }, "teal on the PostgreSQL tab");
+    await stage("connection-groups", { groupTitle, groupCount, members: inGroup("Demos"), teal });
+    // The connection dialog shows both, as saved.
+    await rightClick(treeRow("Demo PostgreSQL"));
+    await click(await waitFor(() => menuItem("Edit…"), "Edit… of Demo PostgreSQL"), "edit Demo PostgreSQL");
+    const groupField = await waitFor(() => document.querySelector("[data-connection-group-field]"), "the group field");
+    const chosenColor = document.querySelector('[data-connection-color-field] [aria-checked="true"]')?.getAttribute("aria-label");
+    if (groupField.value !== "Demos" || chosenColor !== "Teal") throw new Error(`the dialog shows group ${groupField.value} and colour ${chosenColor}`);
+    await key("Escape");
+    await waitFor(() => !document.querySelector("[data-connection-group-field]"), "the connection dialog closed");
+    // Ungroup: both back at the top level; the colour stays.
+    await rightClick(groupHeader("Demos"));
+    await click(await waitFor(() => menuItem("Ungroup"), "Ungroup"), "ungroup");
+    await waitFor(() => !document.querySelector("[data-connection-group]") && treeRow("Demo MySQL") && treeRow("Demo PostgreSQL"), "the group gone");
+    log.push({ stage: "connection-groups-ungrouped", color: !!treeRow("Demo PostgreSQL").querySelector('[data-connection-color="teal"]') });
+
     // ---- a new database from the connection's menu ------------------------------------
     // The form only chooses; the statement shown is the backend's, and it is what runs.
     const ddl = () => document.querySelector("[data-new-database]");
