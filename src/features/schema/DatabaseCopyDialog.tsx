@@ -15,7 +15,7 @@ const COPY_PAGE = 1000;
 
 type CopyState =
   | { phase: "choose" }
-  | { phase: "copying"; table: number; written: number }
+  | { phase: "copying"; names: string[]; table: number; written: number }
   | { phase: "done"; tables: number; written: number; unapplied: Unapplied[] }
   | { phase: "stopped"; table: number; written: number };
 
@@ -76,7 +76,8 @@ function Copier({
   const stop = useRef(false);
   const number = new Intl.NumberFormat();
   const into = connections.find((c) => c.id === targetId);
-  const status = sessionOf(sessions, targetId).status;
+  const targetSession = sessionOf(sessions, targetId);
+  const status = targetSession.status;
   const readOnly = !!into?.readOnly;
   const production = into?.environment === "production";
   const copying = state.phase === "copying";
@@ -89,9 +90,14 @@ function Copier({
     return () => onBusy(false);
   }, [copying, onBusy]);
 
-  // The target: connected when chosen, then its databases (not this one).
+  // The target: connected when chosen (after a failure, once more each time it is chosen),
+  // then its databases (not this one).
+  const tried = useRef<string | null>(null);
   useEffect(() => {
-    if (status === "idle" || status === "error") void useConnections.getState().connect(targetId);
+    if (status === "idle" || (status === "error" && tried.current !== targetId)) {
+      tried.current = targetId;
+      void useConnections.getState().connect(targetId);
+    }
   }, [targetId, status]);
   useEffect(() => {
     if (status !== "connected") return;
@@ -132,20 +138,28 @@ function Copier({
   const tables = current?.plan?.tables ?? [];
   const statements = current?.plan ? [...tables.flatMap((x) => x.beforeRows), ...tables.flatMap((x) => x.afterRows)] : [];
 
+  // One copy at a time: the form is locked from the click on, while the tables are made.
+  const runningNow = useRef(false);
   const run = async (e: FormEvent) => {
     e.preventDefault();
-    if (!current?.plan) return;
+    if (!current?.plan || runningNow.current) return;
+    runningNow.current = true;
     setError(null);
     stop.current = false;
     onBusy(true);
     let token: string | null = null;
     let written = 0;
     let table = 0;
+    let names = tables.map((x) => x.source.name);
+    setState({ phase: "copying", names, table, written });
     try {
-      token = await ipc.databaseCopyStart(connection.id, database, schema, targetId, targetDatabase, data);
-      setState({ phase: "copying", table, written });
+      // The backend plans again as it starts: its tables are the ones the pages follow.
+      const started = await ipc.databaseCopyStart(connection.id, database, schema, targetId, targetDatabase, data);
+      token = started.token;
+      names = started.tables;
+      setState({ phase: "copying", names, table, written });
       if (data) {
-        for (; table < tables.length; table++) {
+        for (; table < names.length; table++) {
           for (let offset = 0; ; ) {
             if (stop.current) {
               await ipc.tableCopyAbandon(token);
@@ -155,20 +169,21 @@ function Copier({
             const read = await ipc.tableCopyPage(token, offset, COPY_PAGE, table);
             offset += read;
             written += read;
-            setState({ phase: "copying", table, written });
+            setState({ phase: "copying", names, table, written });
             if (read < COPY_PAGE) break;
           }
         }
       }
       const unapplied = await ipc.tableCopyFinish(token);
-      setState({ phase: "done", tables: tables.length, written, unapplied });
-      toast.success(t("databaseCopy.done", { place, there, count: tables.length }));
+      setState({ phase: "done", tables: names.length, written, unapplied });
+      toast.success(t("databaseCopy.done", { place, there, count: names.length }));
     } catch (err) {
       if (token) await ipc.tableCopyAbandon(token).catch(() => {});
       setError(errorMessage(err));
       // Once tables are made, the form does not offer the copy again: they are there.
       setState(token ? { phase: "stopped", table, written } : { phase: "choose" });
     } finally {
+      runningNow.current = false;
       onBusy(false);
       void useConnections.getState().loadObjects(targetId, targetDatabase, schema);
     }
@@ -224,6 +239,7 @@ function Copier({
             <Spinner className="size-3" /> {t("copy.connecting")}
           </p>
         )}
+        {targetSession.status === "error" && <Failure message={targetSession.message || t("copy.cannotConnect")} />}
         <div className="flex items-center gap-3">
           <div className="min-w-0 flex-1">
             <div className="text-[13px] font-medium">{t("tableCopy.rows")}</div>
@@ -278,12 +294,12 @@ function Copier({
             <div className="flex items-center gap-2 text-[13px]">
               <Spinner className="size-3.5" />
               <span className="min-w-0 flex-1 truncate">
-                {t("databaseCopy.copying", { name: tables[state.table]?.source.name ?? "", at: state.table + 1, of: tables.length })}
+                {t("databaseCopy.copying", { name: state.names[state.table] ?? "", at: Math.min(state.table + 1, state.names.length), of: state.names.length })}
               </span>
               <span className="text-xs text-fg-muted tabular-nums">{t("dump.rowsWritten", { count: state.written, formatted: number.format(state.written) })}</span>
             </div>
             <div className="h-1 overflow-hidden rounded bg-border">
-              <div className="h-full bg-accent transition-[width]" style={{ width: `${Math.min(100, (state.table / Math.max(1, tables.length)) * 100)}%` }} />
+              <div className="h-full bg-accent transition-[width]" style={{ width: `${Math.min(100, (state.table / Math.max(1, state.names.length)) * 100)}%` }} />
             </div>
           </div>
         )}

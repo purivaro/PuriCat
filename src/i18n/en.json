@@ -79,6 +79,7 @@
     "rowsHere_one": "then its {{formatted}} row (about)",
     "rowsHere_other": "then its rows (about {{formatted}})",
     "rowsHereAll": "then its rows",
+    "unsaved": "This table has edits that are not saved: the copy holds the rows as they are in the database.",
     "production": "The target connection is labelled Production: this makes a table there and writes rows into it.",
     "copying": "Copying into {{place}}",
     "copy": "Copy table",
