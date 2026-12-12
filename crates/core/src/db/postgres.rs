@@ -610,6 +610,10 @@ impl PgSession {
                     (_, "s") => {
                         line.push_str(&format!(" GENERATED ALWAYS AS ({}) STORED", cell(5)))
                     }
+                    // PostgreSQL 18's virtual generated column.
+                    (_, "v") => {
+                        line.push_str(&format!(" GENERATED ALWAYS AS ({}) VIRTUAL", cell(5)))
+                    }
                     _ if !cell(5).is_empty() => line.push_str(&format!(" DEFAULT {}", cell(5))),
                     _ => {}
                 }
@@ -651,7 +655,7 @@ impl PgSession {
             "SELECT pg_get_indexdef(i.indexrelid)
              FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
              WHERE i.indrelid = $1::oid
-               AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = i.indexrelid)
+               AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = i.indexrelid AND k.conrelid = i.indrelid)
              ORDER BY ic.relname",
         )
         .await?
@@ -703,7 +707,8 @@ impl PgSession {
         let mut tx = pool.begin().await.map_err(Error::database)?;
         tx.execute(
             "SET LOCAL datestyle = 'ISO'; SET LOCAL intervalstyle = 'postgres'; \
-             SET LOCAL extra_float_digits = 3",
+             SET LOCAL extra_float_digits = 3; SET LOCAL standard_conforming_strings = on; \
+             SET LOCAL row_security = off",
         )
         .await
         .map_err(Error::database)?;

@@ -107,16 +107,16 @@ async fn mysql_dump_loads_back_the_same_rows() {
             "CREATE TABLE items (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(80) NOT NULL, note TEXT NULL, \
                amount DECIMAL(12,2) NULL, ratio DOUBLE NULL, flags BIT(3) NULL, raw VARBINARY(16) NULL, \
                made DATETIME(3) NULL, doc JSON NULL, size ENUM('s','m','l') NULL, pt POINT NULL, \
-               seen TIMESTAMP(3) NULL, twice DECIMAL(13,2) AS (amount * 2) VIRTUAL)",
+               seen TIMESTAMP(3) NULL, f FLOAT NULL, twice DECIMAL(13,2) AS (amount * 2) VIRTUAL)",
         )
         .await
         .unwrap();
         // Written in a time zone of its own; a zero timestamp and a key of 0 need a lax mode.
         conn.execute("SET time_zone = '+07:00', sql_mode = 'NO_AUTO_VALUE_ON_ZERO'").await.unwrap();
         conn.execute(
-            "INSERT INTO items (name, note, amount, ratio, flags, raw, made, doc, size, pt, seen) VALUES \
-               ('สวัสดี O''Brien', 'a\\\\b \\\"q\\\" ; -- not a comment', 12.50, 0.1 + 0.2, b'101', 0x00FF0A, '2026-12-13 01:02:03.456', '{\"a\": [1, 2.50]}', 'm', ST_GeomFromText('POINT(1 2)'), '2026-12-13 01:02:03.456'), \
-               ('two', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, '0000-00-00 00:00:00')",
+            "INSERT INTO items (name, note, amount, ratio, flags, raw, made, doc, size, pt, seen, f) VALUES \
+               ('สวัสดี O''Brien', 'a\\\\b \\\"q\\\" ; -- not a comment', 12.50, 0.1 + 0.2, b'101', 0x00FF0A, '2026-12-13 01:02:03.456', '{\"a\": [1, 2.50]}', 'm', ST_GeomFromText('POINT(1 2)'), '2026-12-13 01:02:03.456', 1234567.875), \
+               ('two', CONCAT('one', CHAR(13), CHAR(10), 'two', CHAR(0), 'three', CHAR(26)), NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, '0000-00-00 00:00:00', 13.7563309)",
         )
         .await
         .unwrap();
@@ -153,6 +153,15 @@ async fn mysql_dump_loads_back_the_same_rows() {
         // The generated column computed again; the next key after the largest loaded.
         let twice: (String,) = sqlx::query_as("SELECT CAST(twice AS CHAR) FROM items WHERE id = 1").fetch_one(&mut into).await.unwrap();
         assert_eq!(twice.0, "25.00");
+        // A FLOAT keeps every digit (as text MySQL gives six: 1234570, 13.7563).
+        let floats: (String, String) = sqlx::query_as(
+            "SELECT CAST(CAST(f AS DOUBLE) AS CHAR), (SELECT CAST(CAST(f AS DOUBLE) AS CHAR) FROM items WHERE id = 2) FROM items WHERE id = 1",
+        )
+        .fetch_one(&mut into)
+        .await
+        .unwrap();
+        assert_eq!(floats, ("1234567.875".to_string(), "13.756330490112305".to_string()));
+        assert!(text.contains("'one\\r\\ntwo\\0three\\Z'"), "CR, LF, NUL and ^Z written as escapes: {text}");
         into.execute("INSERT INTO items (name) VALUES ('next')").await.unwrap();
         let next: (i64,) = sqlx::query_as("SELECT MAX(id) FROM items").fetch_one(&mut into).await.unwrap();
         assert_eq!(next.0, 26);
@@ -216,7 +225,9 @@ async fn postgres_dump_loads_back_the_same_rows() {
              CREATE FUNCTION app.mark() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.name := NEW.name || '!'; RETURN NEW; END $$; \
              CREATE TRIGGER items_mark BEFORE INSERT ON app.items FOR EACH ROW EXECUTE FUNCTION app.mark(); \
              ALTER TABLE app.items ADD COLUMN day date, ADD COLUMN span interval; \
-             UPDATE app.items SET day = '2026-12-13', span = '1 day 02:03:04.5' WHERE id = 1;",
+             UPDATE app.items SET day = '2026-12-13', span = '1 day 02:03:04.5' WHERE id = 1; \
+             CREATE UNIQUE INDEX items_name_u ON app.items (name); \
+             CREATE TABLE app.refs (n text REFERENCES app.items (name));",
         )
         .await
         .unwrap();
@@ -250,6 +261,9 @@ async fn postgres_dump_loads_back_the_same_rows() {
         let next: (i32, i32, Option<String>) =
             sqlx::query_as("SELECT id, code, twice::text FROM app.items WHERE name = 'next!'").fetch_one(&mut into).await.unwrap();
         assert!(into.execute("UPDATE app.items SET parent = 999 WHERE id = 1").await.is_err(), "the foreign key holds");
+        // A unique index another table's foreign key uses is the table's own: written too.
+        let unique: (Option<String>,) = sqlx::query_as("SELECT to_regclass('app.items_name_u')::text").fetch_one(&mut into).await.unwrap();
+        assert_eq!(unique.0.as_deref(), Some("app.items_name_u"));
         assert_eq!((next.0, next.1, next.2), (26, 26, None));
         session.close().await;
     })
