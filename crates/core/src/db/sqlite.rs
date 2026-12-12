@@ -480,7 +480,7 @@ impl SqliteSession {
     }
 }
 
-fn only_main(database: &str) -> Result<()> {
+pub(super) fn only_main(database: &str) -> Result<()> {
     if database == MAIN {
         Ok(())
     } else {

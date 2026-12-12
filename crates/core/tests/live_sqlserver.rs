@@ -1014,6 +1014,164 @@ async fn definitions_read_back_as_the_same_table() {
     run(&mut a, &format!("DROP LOGIN [{reader}]")).await;
 }
 
+/// The information view on SQL Server: foreign keys both ways, the server's record of what
+/// uses a table (a view, a procedure) and what a view uses, triggers and their events, and
+/// what an account that may only read rows is shown of it.
+#[tokio::test]
+async fn table_information_from_the_catalogue() {
+    use puricat_core::db::info::DependencyKind;
+    let Some(t) = target() else {
+        eprintln!("skipped: PURICAT_TEST_SQLSERVER is not set");
+        return;
+    };
+    let db = make_scratch(&t).await;
+    let mut a = admin(&t).await;
+    run(&mut a, &format!("USE [{db}]")).await;
+    for batch in DEFINED.split("\nGO\n") {
+        run(&mut a, batch).await;
+    }
+    run(
+        &mut a,
+        "CREATE PROCEDURE shop.p_count AS SELECT COUNT(*) FROM shop.orders",
+    )
+    .await;
+    run(&mut a, "EXEC sys.sp_addextendedproperty 'MS_Description', N'ลูกค้า', 'SCHEMA', 'shop', 'TABLE', 'customers'").await;
+    let session = connect(&t, TlsMode::Require).await.expect("connects");
+    let names = |list: &[puricat_core::db::info::Dependency]| -> Vec<(String, DependencyKind)> {
+        list.iter()
+            .map(|d| (d.table.name.clone(), d.kind))
+            .collect()
+    };
+    let links = |list: &[puricat_core::db::info::Link]| -> Vec<String> {
+        list.iter()
+            .map(|l| {
+                format!(
+                    "{} {}.{} ({}) → ({}) {}/{}",
+                    l.name,
+                    l.table.schema.as_deref().unwrap_or(""),
+                    l.table.name,
+                    l.columns.join(","),
+                    l.ref_columns.join(","),
+                    l.on_delete.as_deref().unwrap_or("-"),
+                    l.on_update.as_deref().unwrap_or("-")
+                )
+            })
+            .collect()
+    };
+
+    let orders = session
+        .table_info(&table(&db, "shop", "orders"), ObjectKind::Table)
+        .await
+        .unwrap();
+    assert!(orders.exact);
+    assert_eq!(
+        links(&orders.references),
+        ["fk_orders_customer shop.customers (customer_id) → (id) SET NULL/CASCADE"]
+    );
+    assert!(orders.referenced_by.is_empty());
+    assert_eq!(
+        names(&orders.used_by),
+        [
+            ("p_count".to_string(), DependencyKind::Procedure),
+            ("v_open".to_string(), DependencyKind::View)
+        ]
+    );
+    assert_eq!(
+        orders
+            .triggers
+            .iter()
+            .map(|t| format!("{} {} {}", t.name, t.timing, t.events))
+            .collect::<Vec<_>>(),
+        ["tr_orders_check AFTER INSERT", "tr_orders_off AFTER UPDATE"]
+    );
+    assert!(orders.facts.created.is_some() && orders.facts.updated.is_some());
+    assert!(orders.facts.total_bytes.is_some(), "{:?}", orders.facts);
+
+    let customers = session
+        .table_info(&table(&db, "shop", "customers"), ObjectKind::Table)
+        .await
+        .unwrap();
+    assert_eq!(customers.facts.comment.as_deref(), Some("ลูกค้า"));
+    assert_eq!(
+        links(&customers.referenced_by),
+        ["fk_orders_customer shop.orders (customer_id) → (id) SET NULL/CASCADE"]
+    );
+    // The record follows the object: the renamed view, under its new name.
+    assert_eq!(
+        names(&customers.used_by),
+        [("v_renamed".to_string(), DependencyKind::View)]
+    );
+
+    let open = session
+        .table_info(&table(&db, "shop", "v_open"), ObjectKind::View)
+        .await
+        .unwrap();
+    assert_eq!(
+        names(&open.uses),
+        [("orders".to_string(), DependencyKind::Table)]
+    );
+    assert!(session
+        .table_info(&table(&db, "shop", "v_open"), ObjectKind::Table)
+        .await
+        .is_err());
+
+    // A login that may only read rows.
+    let reader = format!(
+        "puricat_reader_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let password = format!("Rd-{}aA1", uuid::Uuid::new_v4().simple());
+    run(&mut a, "USE master").await;
+    run(
+        &mut a,
+        &format!("CREATE LOGIN [{reader}] WITH PASSWORD = '{password}', CHECK_POLICY = OFF"),
+    )
+    .await;
+    run(&mut a, &format!("USE [{db}]")).await;
+    run(&mut a, &format!("CREATE USER [{reader}] FOR LOGIN [{reader}]; ALTER ROLE db_datareader ADD MEMBER [{reader}]")).await;
+    let mut profile = t.profile.clone();
+    profile.username = reader.clone();
+    let as_reader = Session::connect(&profile.normalized().unwrap(), Some(&password))
+        .await
+        .unwrap();
+    let seen = as_reader
+        .table_info(&table(&db, "shop", "orders"), ObjectKind::Table)
+        .await
+        .unwrap();
+    // Its keys, triggers and sizes as before; what uses the table it may not see, and the
+    // result says so.
+    assert!(!orders.limited && seen.limited);
+    assert_eq!(links(&seen.references), links(&orders.references));
+    assert_eq!(seen.triggers.len(), 2);
+    assert!(seen.used_by.is_empty(), "{:?}", names(&seen.used_by));
+    let filled = table(&db, "sales", "orders");
+    let sizes = |i: &puricat_core::db::info::TableInfo| (i.facts.data_bytes, i.facts.total_bytes);
+    let by_sa = session
+        .table_info(&filled, ObjectKind::Table)
+        .await
+        .unwrap();
+    let by_reader = as_reader
+        .table_info(&filled, ObjectKind::Table)
+        .await
+        .unwrap();
+    assert!(
+        by_sa.facts.total_bytes.is_some_and(|b| b > 0),
+        "{:?}",
+        by_sa.facts
+    );
+    assert_eq!(sizes(&by_reader), sizes(&by_sa));
+
+    as_reader.close().await;
+    drop(as_reader);
+    session.close().await;
+    drop(session);
+    run(&mut a, "USE master").await;
+    drop(a);
+    drop_scratch(&t, &db).await;
+    let mut a = admin(&t).await;
+    run(&mut a, &format!("DROP LOGIN [{reader}]")).await;
+}
+
 /// A count waits on a row another connection holds; stopping it cancels it on the server,
 /// and the connection it ran on is used again with nothing of the cancelled count left in it.
 #[tokio::test]

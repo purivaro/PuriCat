@@ -15,6 +15,7 @@ use tokio::sync::Semaphore;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 mod definition;
+mod info;
 
 use super::filter::Where;
 use super::write::CellValue;

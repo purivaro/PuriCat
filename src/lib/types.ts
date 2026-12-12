@@ -457,6 +457,59 @@ export interface TableColumns {
   estimatedRows: number | null;
 }
 
+/** What the server keeps about a table, each only where the engine has it (`db::info::Facts`). */
+export interface TableFacts {
+  engine: string | null;
+  collation: string | null;
+  comment: string | null;
+  owner: string | null;
+  dataBytes: number | null;
+  indexBytes: number | null;
+  totalBytes: number | null;
+  created: string | null;
+  updated: string | null;
+  nextId: string | null;
+}
+
+/** A foreign key seen from the table it is shown on: `table` is the other table. */
+export interface TableLink {
+  name: string;
+  table: TableRef;
+  /** The columns of the table that refers. */
+  columns: string[];
+  /** The columns referred to. */
+  refColumns: string[];
+  onDelete: string | null;
+  onUpdate: string | null;
+}
+
+export type DependencyKind = "table" | "view" | "matview" | "procedure" | "function" | "trigger" | "other";
+
+export interface TableDependency {
+  table: TableRef;
+  kind: DependencyKind;
+}
+
+export interface TableTrigger {
+  name: string;
+  timing: string;
+  events: string;
+}
+
+/** What a table or a view is tied to (`db::info::TableInfo`). */
+export interface TableInfo {
+  facts: TableFacts;
+  references: TableLink[];
+  referencedBy: TableLink[];
+  usedBy: TableDependency[];
+  uses: TableDependency[];
+  triggers: TableTrigger[];
+  /** `false`: what uses what was read from the views' text, not the server's record. */
+  exact: boolean;
+  /** The account may not see every object that uses this one. */
+  limited: boolean;
+}
+
 /** The statements that would create a table or a view as it is now. */
 export interface TableDefinition {
   sql: string;

@@ -5,7 +5,6 @@ import {
   ClipboardPaste,
   Eye,
   Funnel,
-  KeyRound,
   Lock,
   Pencil,
   Plug,
@@ -36,6 +35,7 @@ import { CellDialog } from "./CellDialog";
 import { DataGrid, rangeOf, type Selection } from "./DataGrid";
 import { sameFilters } from "./filter";
 import { FilterBar } from "./FilterBar";
+import { StructureView } from "./TableInfo";
 import {
   addRows,
   type Cell,
@@ -488,7 +488,7 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
             <Spinner /> {t("common.loading")}
           </div>
         ) : view === "structure" ? (
-          <Structure page={page} />
+          <StructureView page={page} connectionId={tab.connectionId} table={tab.table} objectKind={tab.objectKind} />
         ) : (
           <>
             <DataGrid
@@ -745,44 +745,3 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
   );
 }
 
-function Structure({ page }: { page: RowPage }) {
-  const { t } = useTranslation();
-  const th = "sticky top-0 z-10 border-b border-border bg-sunken px-3 py-2 text-left text-xs font-semibold";
-  const td = "border-b border-border px-3 py-1.5 align-top";
-  return (
-    <div className="h-full overflow-auto">
-      <table className="w-full border-separate border-spacing-0 text-[13px]">
-        <thead>
-          <tr>
-            <th className={cn(th, "w-10 text-right text-fg-subtle")}>#</th>
-            <th className={th}>{t("table.column")}</th>
-            <th className={th}>{t("table.type")}</th>
-            <th className={th}>{t("table.nullable")}</th>
-            <th className={th}>{t("table.default")}</th>
-            <th className={th}>{t("table.key")}</th>
-          </tr>
-        </thead>
-        <tbody data-selectable>
-          {page.columns.map((c, i) => (
-            <tr key={c.name} className="hover:bg-sunken/70">
-              <td className={cn(td, "text-right font-mono text-[11px] text-fg-subtle")}>{i + 1}</td>
-              <td className={cn(td, "font-medium")}>{c.name}</td>
-              <td className={cn(td, "font-mono text-xs text-fg-muted")}>{c.dataType}</td>
-              <td className={cn(td, c.nullable ? "text-fg-muted" : "font-medium")}>{c.nullable ? t("table.yes") : t("table.no")}</td>
-              <td className={cn(td, "max-w-80 font-mono text-xs break-words text-fg-muted")}>
-                {c.default ?? <span className="text-fg-subtle italic">{c.generated ? t("table.generated") : "—"}</span>}
-              </td>
-              <td className={td}>
-                {c.primaryKey && (
-                  <span className="inline-flex items-center gap-1 rounded bg-accent-soft px-1.5 py-0.5 text-[11px] font-semibold text-accent-text">
-                    <KeyRound className="size-3" /> {t("table.primaryKey")}
-                  </span>
-                )}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
-  );
-}

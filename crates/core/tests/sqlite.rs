@@ -1970,3 +1970,129 @@ async fn find_in_database() {
         [("cheap", ObjectKind::View, true)]
     );
 }
+
+/// The information view: foreign keys in both directions (SQLite gives them no name, so they
+/// are numbered), the views that name a table, what a view names, and triggers. SQLite keeps
+/// no record of what a view reads: the result says it is a reading of the text.
+#[tokio::test]
+async fn table_information_reads_the_file() {
+    use puricat_core::db::info::DependencyKind;
+    let scratch = Scratch::new(
+        "CREATE TABLE customers (id INTEGER PRIMARY KEY, name TEXT);
+         CREATE TABLE \"order items\" (id INTEGER PRIMARY KEY, n INT);
+         CREATE TABLE orders (id INTEGER PRIMARY KEY, customer_id INT REFERENCES customers (id) ON DELETE SET NULL,
+           a INT, b INT, FOREIGN KEY (a, b) REFERENCES pairs (x, y) ON UPDATE CASCADE);
+         CREATE TABLE pairs (x INT, y INT, PRIMARY KEY (x, y));
+         CREATE TABLE orders_2026 (id INTEGER PRIMARY KEY);
+         CREATE VIEW recent AS SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer_id;
+         CREATE VIEW recent_names AS SELECT name FROM \"recent\";
+         CREATE VIEW only_2026 AS SELECT id FROM orders_2026;
+         CREATE VIEW items_view AS SELECT n FROM [order items];
+         CREATE TRIGGER orders_stamp AFTER INSERT ON orders BEGIN SELECT 1; END;
+         CREATE TRIGGER orders_guard BEFORE DELETE ON orders BEGIN SELECT 1; END;",
+    )
+    .await;
+    let session = open(&scratch).await;
+    let info = |name: &str, kind: ObjectKind| {
+        let (session, table) = (&session, table(name));
+        async move { session.table_info(&table, kind).await.unwrap() }
+    };
+    let names = |list: &[puricat_core::db::info::Dependency]| -> Vec<(String, DependencyKind)> {
+        list.iter()
+            .map(|d| (d.table.name.clone(), d.kind))
+            .collect()
+    };
+
+    let orders = info("orders", ObjectKind::Table).await;
+    assert!(!orders.exact);
+    let refs: Vec<_> = orders
+        .references
+        .iter()
+        .map(|l| {
+            (
+                l.name.as_str(),
+                l.table.name.as_str(),
+                l.columns.join(","),
+                l.ref_columns.join(","),
+                l.on_delete.as_deref(),
+                l.on_update.as_deref(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        refs,
+        [
+            (
+                "#0",
+                "pairs",
+                "a,b".to_string(),
+                "x,y".to_string(),
+                Some("NO ACTION"),
+                Some("CASCADE")
+            ),
+            (
+                "#1",
+                "customers",
+                "customer_id".to_string(),
+                "id".to_string(),
+                Some("SET NULL"),
+                Some("NO ACTION")
+            ),
+        ]
+    );
+    // orders_2026 is another name: it does not use orders.
+    assert_eq!(
+        names(&orders.used_by),
+        [("recent".to_string(), DependencyKind::View)]
+    );
+    assert_eq!(
+        orders
+            .triggers
+            .iter()
+            .map(|t| format!("{} {} {}", t.name, t.timing, t.events))
+            .collect::<Vec<_>>(),
+        ["orders_guard BEFORE DELETE", "orders_stamp AFTER INSERT"]
+    );
+    let customers = info("customers", ObjectKind::Table).await;
+    assert_eq!(
+        customers
+            .referenced_by
+            .iter()
+            .map(|l| (l.table.name.as_str(), l.columns.join(",")))
+            .collect::<Vec<_>>(),
+        [("orders", "customer_id".to_string())]
+    );
+    let pairs = info("pairs", ObjectKind::Table).await;
+    assert_eq!(pairs.referenced_by.len(), 1);
+    assert_eq!(pairs.referenced_by[0].ref_columns, ["x", "y"]);
+
+    let recent = info("recent", ObjectKind::View).await;
+    assert_eq!(
+        names(&recent.uses),
+        [
+            ("customers".to_string(), DependencyKind::Table),
+            ("orders".to_string(), DependencyKind::Table)
+        ]
+    );
+    assert_eq!(
+        names(&recent.used_by),
+        [("recent_names".to_string(), DependencyKind::View)]
+    );
+    // A quoted name with a space.
+    let items = info("order items", ObjectKind::Table).await;
+    assert_eq!(
+        names(&items.used_by),
+        [("items_view".to_string(), DependencyKind::View)]
+    );
+    assert!(session
+        .table_info(
+            &TableRef {
+                database: "other".into(),
+                schema: None,
+                name: "orders".into()
+            },
+            ObjectKind::Table
+        )
+        .await
+        .is_err());
+}
