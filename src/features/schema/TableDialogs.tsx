@@ -280,8 +280,15 @@ function DumpForm({ task, onBusy, onDone }: FormProps) {
   const number = new Intl.NumberFormat();
   const blocked = useUnsaved(task);
 
+  // One export at a time: a second click before the first has its file (the save panel is
+  // open) would ask for another file and write it too.
+  const [starting, setStarting] = useState(false);
+  const runningNow = useRef(false);
   const run = async (e: FormEvent) => {
     e.preventDefault();
+    if (runningNow.current) return;
+    runningNow.current = true;
+    setStarting(true);
     setError(null);
     stop.current = false;
     onBusy(true);
@@ -314,11 +321,13 @@ function DumpForm({ task, onBusy, onDone }: FormProps) {
       setError(errorMessage(err));
       setState({ phase: "choose" });
     } finally {
+      runningNow.current = false;
+      setStarting(false);
       onBusy(false);
     }
   };
 
-  const writing = state.phase === "writing";
+  const writing = state.phase === "writing" || starting;
   return (
     <form data-dump-form onSubmit={(e) => void run(e)} className="flex min-h-0 flex-col">
       <Header
