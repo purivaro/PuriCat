@@ -33,11 +33,20 @@ export function FormView({ page, pending, editable, onChange, selection, onSelec
     if (row < 0 || row >= count) return;
     onSelect({ anchor: { r: row, c }, focus: { r: row, c } });
   };
+  const root = useRef<HTMLDivElement>(null);
   const onKeyDown = (e: KeyboardEvent) => {
     // ⌥↑ / ⌥↓ move between rows from anywhere in the form, fields included.
     if (!e.altKey || (e.key !== "ArrowUp" && e.key !== "ArrowDown")) return;
     e.preventDefault();
+    // What is being typed is staged first (a field is staged when it loses focus), and the
+    // same column's field has the keyboard on the next row: the fields are new there.
+    const typing = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const column = typing?.getAttribute("data-form-field");
+    typing?.blur();
     go(e.key === "ArrowUp" ? r - 1 : r + 1);
+    if (column) {
+      requestAnimationFrame(() => root.current?.querySelector<HTMLElement>(`[data-form-field="${CSS.escape(column)}"]`)?.focus());
+    }
   };
 
   if (count === 0) return null;
@@ -46,7 +55,7 @@ export function FormView({ page, pending, editable, onChange, selection, onSelec
   const edited = page.columns.some((_, col) => isEdited(pending, r, col));
 
   return (
-    <div data-form-view className="flex h-full flex-col" onKeyDown={onKeyDown}>
+    <div ref={root} data-form-view className="flex h-full flex-col" onKeyDown={onKeyDown}>
       <div className="flex h-10 shrink-0 items-center gap-2 border-b border-border px-4">
         <IconButton label={`${t("form.previous")} (⌥↑)`} disabled={r === 0} onClick={() => go(r - 1)}>
           <ChevronUp className="size-4" />
@@ -104,6 +113,8 @@ function Field({ col, value, changed, inserted, reason, cut, onFocus, onCommit, 
   const text = value ?? "";
   const [draft, setDraft] = useState(text);
   const ref = useRef<HTMLTextAreaElement & HTMLInputElement>(null);
+  // Escape gives the typing up: the blur it causes must not stage it.
+  const cancelled = useRef(false);
   // A change from elsewhere (undo, the grid, a dialog) shows here unless the field is being typed in.
   useEffect(() => {
     if (document.activeElement !== ref.current) setDraft(text);
@@ -111,6 +122,10 @@ function Field({ col, value, changed, inserted, reason, cut, onFocus, onCommit, 
   const multiline = col.kind === "text" || col.kind === "json" ? text.includes("\n") || text.length > 80 : false;
   const readOnly = reason !== null || cut;
   const finish = () => {
+    if (cancelled.current) {
+      cancelled.current = false;
+      return;
+    }
     if (readOnly || draft === text) return;
     onCommit(draft);
   };
@@ -128,11 +143,17 @@ function Field({ col, value, changed, inserted, reason, cut, onFocus, onCommit, 
     onBlur: finish,
     onKeyDown: (e: KeyboardEvent) => {
       if (e.key === "Escape") {
+        cancelled.current = true;
         setDraft(text);
         (e.target as HTMLElement).blur();
       } else if (e.key === "Enter" && (!multiline || e.metaKey)) {
         e.preventDefault();
         finish();
+      } else if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "s" && !readOnly && draft !== text) {
+        // ⌘S saves what is being typed too: staged here, then saved once the table has it.
+        e.preventDefault();
+        finish();
+        setTimeout(() => window.dispatchEvent(new globalThis.KeyboardEvent("keydown", { key: "s", metaKey: e.metaKey, ctrlKey: e.ctrlKey })));
       }
     },
     title: reason && reason !== "readonly" ? t(`table.notEditable.${reason}`) : undefined,
