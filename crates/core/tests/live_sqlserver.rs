@@ -434,7 +434,15 @@ async fn filters_find_what_the_grid_shows() {
            (1, 'a[1]', N'สวัสดี', 'ab', 'old', N'เก่า', N'<a/>'),
            (2, 'a1', N'  ', 'cd', '', N'', N''),
            (3, '50%_off!', NULL, NULL, NULL, NULL, NULL),
-           (4, '', N'', 'ef', 'older', N'ใหม่', N'<b>x</b>');",
+           (4, '', N'', 'ef', 'older', N'ใหม่', N'<b>x</b>');
+         CREATE TABLE dbo.measures (id int PRIMARY KEY, f float NULL, r real NULL);
+         INSERT INTO dbo.measures VALUES
+           (1, CAST(0.1 AS float) + CAST(0.2 AS float), CAST(0.3 AS real)),
+           (2, 1234567.891, CAST(1234.567 AS real)),
+           (3, 1.5e-10, CAST(1.5e-10 AS real)),
+           (4, 1e300, CAST(3.4e38 AS real)),
+           (5, -2.5, CAST(-7.125 AS real)),
+           (6, 9007199254740993, CAST(16777217 AS real));",
     )
     .await;
     drop(a);
@@ -451,6 +459,7 @@ async fn filters_find_what_the_grid_shows() {
         ("at", "2026-12-10 21:15:00.123"),
         ("at", "2026-12-10T21:15:00.123"),
         ("small", "2026-12-10 21:15:00"),
+        ("small", "2026-12-10T21:15:00"),
         ("price", "12.5000"),
         ("price", "12.5"),
         ("ratio", "0.1"),
@@ -506,6 +515,20 @@ async fn filters_find_what_the_grid_shows() {
         &session,
         &orders,
         json!([cond("amount", "greater", "99999999999999999999")]),
+    )
+    .await;
+    assert!(ids.is_empty());
+    let (ids, _) = through(
+        &session,
+        &orders,
+        json!([cond("amount", "greaterOrEqual", "1234.56")]),
+    )
+    .await;
+    assert_eq!(ids, ["1"]);
+    let (ids, _) = through(
+        &session,
+        &orders,
+        json!([cond("day", "lessOrEqual", "2026-12-09")]),
     )
     .await;
     assert!(ids.is_empty());
@@ -592,6 +615,32 @@ async fn filters_find_what_the_grid_shows() {
     )
     .await;
     assert_eq!(ids, ["1", "2"]);
+
+    // Approximate numbers: the text the grid writes for each value, read back by the server,
+    // finds that row and only it ("Filter by this value" on a float or a real).
+    let measures = table(&db, "dbo", "measures");
+    let all = session.fetch_rows(&measures, &page(0, 100)).await.unwrap();
+    assert_eq!(all.rows.len(), 6);
+    for row in &all.rows {
+        let id = row[0].clone().unwrap();
+        for (i, column) in [(1, "f"), (2, "r")] {
+            let shown = row[i].clone().unwrap();
+            let (ids, count) =
+                through(&session, &measures, json!([cond(column, "equals", &shown)])).await;
+            assert_eq!((ids, count), (vec![id.clone()], 1), "{column} = {shown}");
+        }
+    }
+    let (ids, _) = through(
+        &session,
+        &measures,
+        json!([cond("f", "greaterOrEqual", "0.3")]),
+    )
+    .await;
+    assert_eq!(
+        ids,
+        ["1", "2", "4", "6"],
+        "0.1 + 0.2 is a little more than 0.3"
+    );
 
     // Text, `text`, `ntext` and `xml`: what LIKE would take for a wildcard is a character.
     let notes = table(&db, "dbo", "notes");

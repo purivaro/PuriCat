@@ -920,10 +920,10 @@ pub(crate) fn filter_value(c: &ColumnMeta, p: &str, value: &str) -> Result<Optio
         }
         "decimal" | "numeric" | "money" | "smallmoney" => {
             let Some(scale) = plain_decimal(text) else {
-                return refuse("a number written in digits, like 12.50,");
+                return refuse("a number written in digits (like 12.50)");
             };
             if scale > 38 {
-                return refuse("a number of at most 38 decimal places,");
+                return refuse("a number of at most 38 decimal places");
             }
             format!("CONVERT(decimal(38,{scale}), {p})")
         }
@@ -1146,7 +1146,11 @@ mod tests {
         assert_eq!(typed("money", "12.5"), "CONVERT(decimal(38,1), @P1)");
         assert_eq!(typed("numeric", ".5"), "CONVERT(decimal(38,1), @P1)");
         assert_eq!(typed("numeric", "-7"), "CONVERT(decimal(38,0), @P1)");
-        assert!(value("decimal", "1e5").is_err());
+        let refused = value("decimal", "1e5").unwrap_err().to_string();
+        assert!(
+            refused.contains("“1e5” is not a number written in digits (like 12.50), and column c"),
+            "{refused}"
+        );
         assert!(value("decimal", &format!("0.{}", "1".repeat(39))).is_err());
         // A real stays a real: 0.1 widened to a float is not the float 0.1.
         assert_eq!(typed("real", "0.1"), "CONVERT(real, @P1)");
