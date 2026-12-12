@@ -33,6 +33,25 @@ pub enum Environment {
     Production,
 }
 
+/// A colour the person gives a connection, to tell it apart in the tree, the tabs and the
+/// title bar. A fixed set, so that each reads in the light and the dark theme alike.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ConnectionColor {
+    Red,
+    Orange,
+    Amber,
+    Green,
+    Teal,
+    Blue,
+    Violet,
+    Pink,
+    Gray,
+}
+
+/// The longest name of a group of connections.
+pub const MAX_GROUP_CHARS: usize = 60;
+
 /// TLS policy, named after the PostgreSQL `sslmode` values and mapped per engine.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
@@ -106,6 +125,11 @@ pub struct ConnectionProfile {
     pub favorite: bool,
     #[serde(default)]
     pub tags: Vec<String>,
+    /// The folder of the explorer the connection is shown in; `None` at the top level.
+    #[serde(default)]
+    pub group: Option<String>,
+    #[serde(default)]
+    pub color: Option<ConnectionColor>,
     #[serde(default = "default_timeout")]
     pub connect_timeout_secs: u32,
     /// Saves touching more rows than this always go through the review step.
@@ -143,6 +167,17 @@ impl ConnectionProfile {
             .filter(|t| !t.is_empty())
             .collect();
         self.tags.dedup();
+        // Spaces inside a group's name are kept as one, so "Web  sites" and "Web sites" are
+        // one folder.
+        self.group =
+            clean_opt(self.group).map(|g| g.split_whitespace().collect::<Vec<_>>().join(" "));
+        if let Some(group) = &self.group {
+            if group.chars().count() > MAX_GROUP_CHARS {
+                return Err(Error::Invalid(format!(
+                    "A group's name takes at most {MAX_GROUP_CHARS} characters"
+                )));
+            }
+        }
 
         if self.name.is_empty() {
             return Err(Error::Invalid("Connection name is required".into()));
@@ -292,6 +327,47 @@ mod tests {
         assert_eq!(p.tls, TlsMode::Prefer);
         assert_eq!(p.connect_timeout_secs, 10);
         assert_eq!(p.bulk_review_rows, 10);
+    }
+
+    #[test]
+    fn a_group_and_a_colour_are_kept_as_given_and_tidied() {
+        let p = sample().normalized().unwrap();
+        assert_eq!((p.group.clone(), p.color), (None, None));
+        let mut grouped = sample();
+        grouped.group = Some("  Web \t sites ".into());
+        grouped.color = Some(ConnectionColor::Teal);
+        let grouped = grouped.normalized().unwrap();
+        assert_eq!(grouped.group.as_deref(), Some("Web sites"));
+        assert_eq!(serde_json::to_value(grouped.color).unwrap(), "teal");
+        let mut blank = sample();
+        blank.group = Some("   ".into());
+        assert_eq!(blank.normalized().unwrap().group, None);
+        let mut long = sample();
+        long.group = Some("ก".repeat(MAX_GROUP_CHARS + 1));
+        assert!(long.normalized().is_err());
+        // A SQLite profile keeps them too: they are about the explorer, not the server.
+        let mut file = sample();
+        file.engine = Engine::Sqlite;
+        file.file = Some("/tmp/a.db".into());
+        file.group = Some("Files".into());
+        file.color = Some(ConnectionColor::Gray);
+        let file = file.normalized().unwrap();
+        assert_eq!(
+            (file.group.as_deref(), file.color),
+            (Some("Files"), Some(ConnectionColor::Gray))
+        );
+        // Profiles saved before groups existed read as having none.
+        let old: ConnectionProfile = serde_json::from_value(serde_json::json!({
+            "name": "x", "engine": "mysql", "host": "h", "port": 3306
+        }))
+        .unwrap();
+        assert_eq!((old.group, old.color), (None, None));
+        assert!(
+            serde_json::from_value::<ConnectionProfile>(serde_json::json!({
+                "name": "x", "engine": "mysql", "color": "chartreuse"
+            }))
+            .is_err()
+        );
     }
 
     #[test]

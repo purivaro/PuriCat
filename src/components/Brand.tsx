@@ -2,11 +2,31 @@ import { useTranslation } from "react-i18next";
 
 import brandMark from "../assets/brand-mark.png";
 import { cn } from "../lib/cn";
-import type { Engine, Environment } from "../lib/types";
+import { CONNECTION_COLORS } from "../lib/connectionGroups";
+import type { ConnectionColor, Engine, Environment } from "../lib/types";
 
 /** The PuriCat mark: the app icon itself, so the window and the Dock always match. */
 export function BrandMark({ className }: { className?: string }) {
   return <img src={brandMark} alt="" draggable={false} className={cn("pointer-events-none select-none", className)} />;
+}
+
+/**
+ * The colour a person gave a connection: a small square, so it is not read as the round
+ * dot that says whether the connection is open. Nothing when it has none.
+ */
+export function ColorSwatch({ color, className }: { color: ConnectionColor | null | undefined; className?: string }) {
+  const { t } = useTranslation();
+  if (!color) return null;
+  return (
+    <span
+      role="img"
+      data-connection-color={color}
+      aria-label={t(`colors.${color}`)}
+      title={t(`colors.${color}`)}
+      style={{ background: CONNECTION_COLORS[color] }}
+      className={cn("size-2.5 shrink-0 rounded-[3px]", className)}
+    />
+  );
 }
 
 // Engine tags are PuriCat's own glyphs, not vendor logos.

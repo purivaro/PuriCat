@@ -19,6 +19,8 @@ const base: ConnectionProfile = {
   readOnly: false,
   favorite: false,
   tags: [],
+  group: null,
+  color: null,
   connectTimeoutSecs: 10,
   bulkReviewRows: 10,
   createdAt: 0,

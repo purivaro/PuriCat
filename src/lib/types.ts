@@ -2,6 +2,8 @@
 
 export type Engine = "mysql" | "postgres" | "sqlite" | "sqlserver";
 export type Environment = "development" | "staging" | "production";
+/** A colour the person gives a connection (`model::ConnectionColor`). */
+export type ConnectionColor = "red" | "orange" | "amber" | "green" | "teal" | "blue" | "violet" | "pink" | "gray";
 export type TlsMode = "disable" | "prefer" | "require" | "verify-ca" | "verify-full";
 
 /**
@@ -44,6 +46,9 @@ export interface ConnectionProfile {
   readOnly: boolean;
   favorite: boolean;
   tags: string[];
+  /** The explorer's folder the connection is shown in; `null` at the top level. */
+  group: string | null;
+  color: ConnectionColor | null;
   connectTimeoutSecs: number;
   bulkReviewRows: number;
   createdAt: number;

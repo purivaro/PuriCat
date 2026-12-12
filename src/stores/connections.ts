@@ -2,8 +2,9 @@ import { create } from "zustand";
 
 import i18n from "../i18n";
 import { SQLITE_MAIN } from "../lib/connection";
+import { cleanGroup } from "../lib/connectionGroups";
 import { errorMessage, ipc, toAppError } from "../lib/ipc";
-import type { ConnectionProfile, ConnectionView, DbObject, Namespace, PasswordChange, ServerInfo } from "../lib/types";
+import type { ConnectionColor, ConnectionProfile, ConnectionView, DbObject, Namespace, PasswordChange, ServerInfo } from "../lib/types";
 import { useWorkspace } from "./workspace";
 
 export type SessionState =
@@ -49,12 +50,20 @@ interface ConnectionsState {
   schemas: Record<string, Loadable<Namespace>>;
   objects: Record<string, Loadable<DbObject>>;
   expanded: Record<string, boolean>;
+  /** Groups the person folded in the explorer, by name; kept between launches. */
+  foldedGroups: Record<string, boolean>;
 
   load: () => Promise<void>;
   save: (profile: ConnectionProfile, password: PasswordChange) => Promise<ConnectionView>;
   duplicate: (id: string, name: string) => Promise<void>;
   remove: (id: string) => Promise<void>;
   toggleFavorite: (id: string) => Promise<void>;
+  /** Put a connection in a group, or (`null`) at the top level. */
+  setGroup: (id: string, group: string | null) => Promise<void>;
+  setColor: (id: string, color: ConnectionColor | null) => Promise<void>;
+  /** Every connection of group `from` moves to `to` (`null`: out of any group). */
+  renameGroup: (from: string, to: string | null) => Promise<void>;
+  foldGroup: (name: string, folded: boolean) => void;
 
   connect: (id: string) => Promise<boolean>;
   disconnect: (id: string) => Promise<void>;
@@ -65,6 +74,17 @@ interface ConnectionsState {
   loadDatabases: (id: string) => Promise<void>;
   loadSchemas: (id: string, database: string) => Promise<void>;
   loadObjects: (id: string, database: string, schema: string | null) => Promise<void>;
+}
+
+const FOLDED_KEY = "puricat.foldedGroups";
+
+function readFolded(): Record<string, boolean> {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(FOLDED_KEY) ?? "{}");
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? (parsed as Record<string, boolean>) : {};
+  } catch {
+    return {};
+  }
 }
 
 function forget<T>(record: Record<string, T>, connectionId: string): Record<string, T> {
@@ -97,6 +117,7 @@ export const useConnections = create<ConnectionsState>((set, get) => {
     schemas: {},
     objects: {},
     expanded: {},
+    foldedGroups: readFolded(),
 
     load: async () => set({ connections: await ipc.listConnections(), loaded: true }),
 
@@ -131,6 +152,43 @@ export const useConnections = create<ConnectionsState>((set, get) => {
       const { hasPassword: _ignored, ...profile } = current;
       await get().save({ ...profile, favorite: !profile.favorite }, { action: "keep" });
     },
+
+    setGroup: async (id, group) => {
+      const current = get().connections.find((c) => c.id === id);
+      if (!current) return;
+      const { hasPassword: _ignored, ...profile } = current;
+      await get().save({ ...profile, group: group === null ? null : cleanGroup(group) }, { action: "keep" });
+    },
+
+    setColor: async (id, color) => {
+      const current = get().connections.find((c) => c.id === id);
+      if (!current) return;
+      const { hasPassword: _ignored, ...profile } = current;
+      await get().save({ ...profile, color }, { action: "keep" });
+    },
+
+    renameGroup: async (from, to) => {
+      const target = to === null ? null : cleanGroup(to);
+      // One at a time: a failure stops the rest, and what moved already stays moved.
+      for (const c of get().connections.filter((x) => x.group === from)) {
+        const { hasPassword: _ignored, ...profile } = c;
+        await get().save({ ...profile, group: target }, { action: "keep" });
+      }
+      const folded = get().foldedGroups[from];
+      if (folded !== undefined) {
+        get().foldGroup(from, false);
+        if (target) get().foldGroup(target, folded);
+      }
+    },
+
+    foldGroup: (name, folded) =>
+      set((s) => {
+        const next = { ...s.foldedGroups };
+        if (folded) next[name] = true;
+        else delete next[name];
+        localStorage.setItem(FOLDED_KEY, JSON.stringify(next));
+        return { foldedGroups: next };
+      }),
 
     connect: async (id) => {
       const state = get().sessions[id]?.status;

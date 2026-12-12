@@ -103,6 +103,8 @@ fn same_endpoint(a: &ConnectionProfile, b: &ConnectionProfile) -> bool {
         environment: Default::default(),
         favorite: false,
         tags: Vec::new(),
+        group: None,
+        color: None,
         bulk_review_rows: 0,
         created_at: 0,
         updated_at: 0,
@@ -2002,4 +2004,27 @@ pub fn e2e_report(text: String) -> Result<()> {
     }
     let _ = text;
     Err(Error::Unsupported("Not available in this build".into()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use puricat_core::model::ConnectionColor;
+
+    #[test]
+    fn what_only_the_explorer_shows_leaves_an_open_session_alone() {
+        let base: ConnectionProfile = serde_json::from_value(serde_json::json!({
+            "name": "Shop", "engine": "mysql", "host": "db", "port": 3306, "username": "app"
+        }))
+        .unwrap();
+        let mut cosmetic = base.clone();
+        cosmetic.name = "Shop (live)".into();
+        cosmetic.favorite = true;
+        cosmetic.group = Some("Web sites".into());
+        cosmetic.color = Some(ConnectionColor::Teal);
+        assert!(same_endpoint(&base, &cosmetic));
+        let mut moved = base.clone();
+        moved.host = "db2".into();
+        assert!(!same_endpoint(&base, &moved));
+    }
 }

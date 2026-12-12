@@ -1,5 +1,6 @@
 import {
   Activity,
+  Check,
   ChevronRight,
   Columns3,
   CopyPlus,
@@ -11,12 +12,18 @@ import {
   Eraser,
   Eye,
   FileCode2,
+  Folder,
+  FolderMinus,
+  FolderOpen,
+  FolderPen,
+  FolderPlus,
   FolderTree,
   GitCompareArrows,
   HardDriveDownload,
   Lock,
   Pencil,
   PencilLine,
+  Palette,
   Plug,
   Plus,
   RefreshCw,
@@ -43,12 +50,13 @@ import { HostKeyButton } from "../../features/connections/HostKeyCheck";
 import { clipboard } from "../../lib/clipboard";
 import { cn } from "../../lib/cn";
 import { browseOnly, fullPlace } from "../../lib/connection";
+import { arrange, COLOR_ORDER, groupNames } from "../../lib/connectionGroups";
 import { errorMessage, ipc } from "../../lib/ipc";
 import type { ConnectionView, DbObject, FlushKind, Namespace } from "../../lib/types";
 import { type Loadable, nodeKey, sessionOf, useConnections } from "../../stores/connections";
 import { type TableTask, useUi } from "../../stores/ui";
 import { tableTabId, useWorkspace } from "../../stores/workspace";
-import { EngineTag, EnvBadge } from "../Brand";
+import { ColorSwatch, EngineTag, EnvBadge } from "../Brand";
 import {
   Button,
   IconButton,
@@ -600,7 +608,12 @@ function ConnectionNode({ connection, query }: { connection: ConnectionView; que
         expanded={open}
         title={fullPlace(connection)}
         icon={<EngineTag engine={connection.engine} className="size-4 rounded text-[9px]" />}
-        label={<span className="font-medium">{connection.name}</span>}
+        label={
+          <span className="flex min-w-0 items-center gap-1.5">
+            <ColorSwatch color={connection.color} />
+            <span className="truncate font-medium">{connection.name}</span>
+          </span>
+        }
         trailing={
           <>
             {connection.readOnly && <Lock aria-label={t("explorer.readOnly")} className="size-3 shrink-0 text-fg-subtle" />}
@@ -700,6 +713,8 @@ function ConnectionNode({ connection, query }: { connection: ConnectionView; que
               {connection.favorite ? <StarOff className="size-3.5" /> : <Star className="size-3.5" />}
               {connection.favorite ? t("explorer.unfavorite") : t("explorer.favorite")}
             </ContextMenu.Item>
+            <GroupMenu connection={connection} />
+            <ColorMenu connection={connection} />
             <ContextMenu.Separator className={menuSeparatorClass} />
             <ContextMenu.Item className={cn(menuItemClass, menuDangerClass)} onSelect={() => askDelete(connection)}>
               <Trash2 className="size-3.5" /> {t("explorer.delete")}
@@ -757,7 +772,7 @@ export function Explorer() {
     if (!query) return connections.map((c) => ({ connection: c, childQuery: "" }));
     const out: { connection: ConnectionView; childQuery: string }[] = [];
     for (const c of connections) {
-      const own = [c.name, c.host, c.file ?? "", ...c.tags].some((v) => lower(v).includes(query));
+      const own = [c.name, c.host, c.file ?? "", c.group ?? "", ...c.tags].some((v) => lower(v).includes(query));
       const prefix = JSON.stringify([c.id]).slice(0, -1);
       const below = [objects, databases, schemas].some((record) =>
         Object.entries(record).some(
@@ -770,8 +785,8 @@ export function Explorer() {
     return out;
   }, [connections, query, objects, databases, schemas]);
 
-  const favorites = visible.filter((v) => v.connection.favorite);
-  const others = visible.filter((v) => !v.connection.favorite);
+  const { favorites, groups, ungrouped } = arrange(visible);
+  const folded = useConnections((s) => s.foldedGroups);
 
   return (
     <div className="flex h-full min-w-0 flex-col">
@@ -833,14 +848,141 @@ export function Explorer() {
             {favorites.map((v) => (
               <ConnectionNode key={v.connection.id} connection={v.connection} query={v.childQuery} />
             ))}
-            {others.length > 0 && <SectionLabel>{t("explorer.all")}</SectionLabel>}
+            {(groups.length > 0 || ungrouped.length > 0) && <SectionLabel>{t("explorer.all")}</SectionLabel>}
           </>
         )}
-        {others.map((v) => (
+        {groups.map((g) => {
+          // A search shows what it found, folded or not.
+          const open = !!query || !folded[g.name];
+          return (
+            <div key={g.name} role="group" data-connection-group={g.name}>
+              <GroupRow name={g.name} count={g.items.length} open={open} searching={!!query} />
+              {open && (
+                <div className="ml-[13px] border-l border-border pl-px">
+                  {g.items.map((v) => (
+                    <ConnectionNode key={v.connection.id} connection={v.connection} query={v.childQuery} />
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })}
+        {ungrouped.map((v) => (
           <ConnectionNode key={v.connection.id} connection={v.connection} query={v.childQuery} />
         ))}
       </div>
     </div>
+  );
+}
+
+/** A group's folder: folds and unfolds, and its menu renames it or takes its connections out. */
+function GroupRow({ name, count, open, searching }: { name: string; count: number; open: boolean; searching: boolean }) {
+  const { t } = useTranslation();
+  const { foldGroup, renameGroup } = useConnections.getState();
+  const Icon = open ? FolderOpen : Folder;
+  return (
+    <Row
+      depth={0}
+      expanded={open}
+      title={t("groups.title", { name, count })}
+      icon={<Icon className="size-3.5 text-fg-subtle" />}
+      label={<span className="truncate font-medium text-fg-muted">{name}</span>}
+      trailing={<span className="shrink-0 text-[11px] text-fg-subtle tabular-nums">{count}</span>}
+      // While searching, everything found stays open.
+      onClick={() => !searching && foldGroup(name, open)}
+      menu={
+        <>
+          <ContextMenu.Item className={menuItemClass} onSelect={() => useUi.getState().askGroup({ kind: "rename", from: name })}>
+            <FolderPen className="size-3.5" /> {t("groups.rename")}
+          </ContextMenu.Item>
+          <ContextMenu.Item
+            className={menuItemClass}
+            onSelect={() =>
+              void renameGroup(name, null)
+                .then(() => toast.success(t("groups.ungrouped", { name })))
+                .catch((e: unknown) => toast.error(errorMessage(e)))
+            }
+          >
+            <FolderMinus className="size-3.5" /> {t("groups.ungroup")}
+          </ContextMenu.Item>
+        </>
+      }
+    />
+  );
+}
+
+const submenuTriggerClass = cn(menuItemClass, "data-[state=open]:bg-accent-soft data-[state=open]:text-accent-text");
+
+/** "Group": the groups in use, a new one, or none. */
+function GroupMenu({ connection }: { connection: ConnectionView }) {
+  const { t } = useTranslation();
+  const connections = useConnections((s) => s.connections);
+  const names = groupNames(connections);
+  const move = (group: string | null) => () =>
+    void useConnections
+      .getState()
+      .setGroup(connection.id, group)
+      .catch((e: unknown) => toast.error(errorMessage(e)));
+  return (
+    <ContextMenu.Sub>
+      <ContextMenu.SubTrigger className={submenuTriggerClass}>
+        <Folder className="size-3.5" /> {t("groups.menu")}
+        <ChevronRight className="ml-auto size-3.5 text-fg-subtle" />
+      </ContextMenu.SubTrigger>
+      <ContextMenu.Portal>
+        <ContextMenu.SubContent className={cn(menuContentClass, "max-h-80 overflow-y-auto")} sideOffset={4}>
+          {names.map((name) => (
+            <ContextMenu.Item key={name} className={menuItemClass} disabled={connection.group === name} onSelect={move(name)}>
+              <Check className={cn("size-3.5", connection.group !== name && "invisible")} />
+              <span className="max-w-56 truncate">{name}</span>
+            </ContextMenu.Item>
+          ))}
+          {names.length > 0 && <ContextMenu.Separator className={menuSeparatorClass} />}
+          <ContextMenu.Item className={menuItemClass} onSelect={() => useUi.getState().askGroup({ kind: "new", connectionId: connection.id })}>
+            <FolderPlus className="size-3.5" /> {t("groups.new")}
+          </ContextMenu.Item>
+          {connection.group && (
+            <ContextMenu.Item className={menuItemClass} onSelect={move(null)}>
+              <FolderMinus className="size-3.5" /> {t("groups.leave")}
+            </ContextMenu.Item>
+          )}
+        </ContextMenu.SubContent>
+      </ContextMenu.Portal>
+    </ContextMenu.Sub>
+  );
+}
+
+/** "Colour": a swatch per colour, or none. */
+function ColorMenu({ connection }: { connection: ConnectionView }) {
+  const { t } = useTranslation();
+  const paint = (color: ConnectionView["color"]) => () =>
+    void useConnections
+      .getState()
+      .setColor(connection.id, color)
+      .catch((e: unknown) => toast.error(errorMessage(e)));
+  return (
+    <ContextMenu.Sub>
+      <ContextMenu.SubTrigger className={submenuTriggerClass}>
+        <Palette className="size-3.5" /> {t("colors.menu")}
+        <ChevronRight className="ml-auto size-3.5 text-fg-subtle" />
+      </ContextMenu.SubTrigger>
+      <ContextMenu.Portal>
+        <ContextMenu.SubContent className={menuContentClass} sideOffset={4}>
+          {COLOR_ORDER.map((color) => (
+            <ContextMenu.Item key={color} className={menuItemClass} onSelect={paint(color)}>
+              <Check className={cn("size-3.5", connection.color !== color && "invisible")} />
+              <ColorSwatch color={color} className="size-3" />
+              {t(`colors.${color}`)}
+            </ContextMenu.Item>
+          ))}
+          <ContextMenu.Separator className={menuSeparatorClass} />
+          <ContextMenu.Item className={menuItemClass} disabled={!connection.color} onSelect={paint(null)}>
+            <Check className={cn("size-3.5", connection.color && "invisible")} />
+            {t("colors.none")}
+          </ContextMenu.Item>
+        </ContextMenu.SubContent>
+      </ContextMenu.Portal>
+    </ContextMenu.Sub>
   );
 }
 
