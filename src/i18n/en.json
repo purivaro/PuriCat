@@ -43,6 +43,16 @@
     "language": "Language",
     "noConnection": "No connection"
   },
+  "form": {
+    "previous": "Previous row",
+    "next": "Next row",
+    "position": "Row {{row}} of {{count}}",
+    "new": "New",
+    "deleted": "To be deleted",
+    "edited": "Edited",
+    "default": "Default",
+    "whole": "Show the whole value"
+  },
   "info": {
     "facts": "About",
     "comment": "Comment",
@@ -271,6 +281,7 @@
   },
   "table": {
     "data": "Data",
+    "form": "Form",
     "structure": "Structure",
     "notConnected": "This connection is closed",
     "notConnectedBody": "Connect to “{{name}}” to load this table.",
