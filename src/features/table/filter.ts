@@ -1,4 +1,4 @@
-import type { ColumnMeta, FilterOp, RowFilter, ValueKind } from "../../lib/types";
+import type { ColumnMeta, Engine, FilterOp, RowFilter, ValueKind } from "../../lib/types";
 
 /** Operators that take no value. */
 export const takesNoValue = (op: FilterOp) => op === "isNull" || op === "isNotNull" || op === "isEmpty" || op === "isNotEmpty";
@@ -58,6 +58,22 @@ export function opsFor(kind: ValueKind): FilterOp[] {
   }
 }
 
+const LIKE_OPS: FilterOp[] = ["contains", "notContains", "startsWith", "endsWith"];
+
+/**
+ * `opsFor` for one column of one engine. On SQL Server the server's text of a `float` or
+ * `real` is not what the grid shows, so parts of it are not offered, and a
+ * `uniqueidentifier` holds no text to be empty (see `db::filter`).
+ */
+export function opsForColumn(column: ColumnMeta, engine?: Engine): FilterOp[] {
+  const ops = opsFor(column.kind);
+  if (engine !== "sqlserver") return ops;
+  const type = column.dataType.toLowerCase();
+  if (type === "float" || type === "real") return ops.filter((op) => !LIKE_OPS.includes(op));
+  if (type === "uniqueidentifier") return ops.filter((op) => op !== "isEmpty" && op !== "isNotEmpty");
+  return ops;
+}
+
 /** One row of the filter bar: a condition being written, not yet sent. */
 export interface Draft {
   id: number;
@@ -78,13 +94,13 @@ export interface Draft {
 
 let nextId = 1;
 
-export function newDraft(column: ColumnMeta): Draft {
-  return { id: nextId++, column: column.name, op: opsFor(column.kind)[0]!, value: "" };
+export function newDraft(column: ColumnMeta, engine?: Engine): Draft {
+  return { id: nextId++, column: column.name, op: opsForColumn(column, engine)[0]!, value: "" };
 }
 
 /** Moving a condition to another column keeps its operator when the new column allows it. */
-export function withColumn(draft: Draft, column: ColumnMeta): Draft {
-  const ops = opsFor(column.kind);
+export function withColumn(draft: Draft, column: ColumnMeta, engine?: Engine): Draft {
+  const ops = opsForColumn(column, engine);
   return { ...draft, column: column.name, op: ops.includes(draft.op) ? draft.op : ops[0]! };
 }
 

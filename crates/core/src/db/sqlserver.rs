@@ -14,6 +14,7 @@ use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
+use super::filter::Where;
 use super::write::CellValue;
 use super::{
     ident, Capabilities, ColumnMeta, DbObject, Namespace, ObjectKind, Order, PageRequest,
@@ -418,24 +419,32 @@ impl SqlServerSession {
         &self,
         table: &TableRef,
         meta: &TableMeta,
+        filter: &Where,
         order: &Order,
         req: &PageRequest,
     ) -> Result<Vec<Vec<Option<String>>>> {
-        let sql = page_sql(table, meta, order)?;
+        let sql = page_sql(table, meta, filter, order)?;
         let offset = req.offset as i64;
         let fetch = req.limit as i64 + 1;
-        self.rows(&sql, &[&offset, &fetch]).await
+        // The filter's values are `@P1…`; the page's offset and size come after them.
+        let mut params: Vec<&dyn ToSql> = filter.params.iter().map(|v| v as &dyn ToSql).collect();
+        params.push(&offset);
+        params.push(&fetch);
+        self.rows(&sql, &params).await
     }
 
-    /// Every row of a table, counted by the server. Setting `stop` cancels it there.
-    pub async fn count(&self, table: &TableRef, stop: &AtomicBool) -> Result<u64> {
+    /// The rows of a table that pass `filter` (every row, without one), counted by the
+    /// server. Setting `stop` cancels it there.
+    pub async fn count(&self, table: &TableRef, filter: &Where, stop: &AtomicBool) -> Result<u64> {
         let sql = format!(
-            "SELECT CONVERT(nvarchar(30), COUNT_BIG(*)) FROM {}",
-            name(table)?
+            "SELECT CONVERT(nvarchar(30), COUNT_BIG(*)) FROM {}{}",
+            name(table)?,
+            filter.sql
         );
+        let params: Vec<&dyn ToSql> = filter.params.iter().map(|v| v as &dyn ToSql).collect();
         let mut lease = self.lease().await?;
         let answer = {
-            let counting = read_rows(lease.conn(), &sql, &[]);
+            let counting = read_rows(lease.conn(), &sql, &params);
             tokio::pin!(counting);
             loop {
                 tokio::select! {
@@ -747,7 +756,7 @@ fn name(table: &TableRef) -> Result<String> {
     ))
 }
 
-fn page_sql(table: &TableRef, meta: &TableMeta, order: &Order) -> Result<String> {
+fn page_sql(table: &TableRef, meta: &TableMeta, filter: &Where, order: &Order) -> Result<String> {
     let mut exprs = Vec::with_capacity(meta.columns.len());
     for c in &meta.columns {
         // One unit more than the preview shows, so a cut value can be told from a short one.
@@ -767,10 +776,14 @@ fn page_sql(table: &TableRef, meta: &TableMeta, order: &Order) -> Result<String>
     } else {
         parts.join(", ")
     };
+    let after = filter.params.len();
     Ok(format!(
-        "SELECT {} FROM {} ORDER BY {order_by} OFFSET @P1 ROWS FETCH NEXT @P2 ROWS ONLY",
+        "SELECT {} FROM {}{} ORDER BY {order_by} OFFSET @P{} ROWS FETCH NEXT @P{} ROWS ONLY",
         exprs.join(", "),
-        name(table)?
+        name(table)?,
+        filter.sql,
+        after + 1,
+        after + 2
     ))
 }
 
@@ -842,23 +855,128 @@ fn major(version: &str) -> u32 {
 /// characters, or `bytes` bytes as hex. `float` and `real` come as numbers (`text_of`).
 pub(super) fn cell_expr(c: &ColumnMeta, chars: usize, bytes: usize) -> Result<String> {
     let col = ident::sqlserver(&c.name)?;
-    let text = |styled: String| format!("LEFT({styled}, {chars})");
     Ok(match c.base_type.as_str() {
         "float" | "real" => col,
         "binary" | "varbinary" | "image" | "timestamp" => {
             format!("CONVERT(varchar(max), SUBSTRING({col}, 1, {bytes}), 2)")
         }
+        _ => format!("LEFT({}, {chars})", shown_text(c)?),
+    })
+}
+
+/// The whole of a value as the text the grid shows, rendered by the server, for the types
+/// [`cell_expr`] renders there: not `float` and `real` (the grid writes those itself), nor
+/// binary types (the grid shows hex).
+pub(crate) fn shown_text(c: &ColumnMeta) -> Result<String> {
+    let col = ident::sqlserver(&c.name)?;
+    Ok(match c.base_type.as_str() {
         // `121` keeps the milliseconds; the default style would print `Dec 10 2026  9:15PM`.
-        "datetime" => text(format!("CONVERT(nvarchar(max), {col}, 121)")),
-        "smalldatetime" => text(format!("CONVERT(nvarchar(max), {col}, 120)")),
+        "datetime" => format!("CONVERT(nvarchar(max), {col}, 121)"),
+        "smalldatetime" => format!("CONVERT(nvarchar(max), {col}, 120)"),
         // Four decimal places, as stored; the default style rounds to two.
-        "money" | "smallmoney" => text(format!("CONVERT(nvarchar(max), {col}, 2)")),
+        "money" | "smallmoney" => format!("CONVERT(nvarchar(max), {col}, 2)"),
         _ if c.kind == ValueKind::Other && !is_plain_other(&c.base_type) => {
             // CLR types (hierarchyid, geometry, geography): their own text form.
-            text(format!("{col}.ToString()"))
+            format!("{col}.ToString()")
         }
-        _ => text(format!("CONVERT(nvarchar(max), {col})")),
+        _ => format!("CONVERT(nvarchar(max), {col})"),
     })
+}
+
+/// Text types a filter compares as they are. `text` and `ntext` take no `=` or `<` (the
+/// server refuses the comparison), and `xml` not even `LIKE`: those are compared as
+/// [`shown_text`].
+pub(crate) fn is_plain_text(base_type: &str) -> bool {
+    matches!(
+        base_type,
+        "char" | "varchar" | "nchar" | "nvarchar" | "sysname"
+    )
+}
+
+/// What a filter compares a column with, for `value` bound as `p`: the value converted to a
+/// type the column compares with exactly, so that a stored `1.50` is found by `1.5` and
+/// an index on the column can be used. `None`: the column is compared as [`shown_text`].
+///
+/// The types are wider than the column's own, so that "less than 99999999999" on an `int`
+/// or on a `decimal(12,2)` is a comparison and not an overflow, and so that `1.555` is not
+/// rounded into a `decimal(12,2)` it then equals: a decimal value keeps every digit it was
+/// written with. Dates are read in the forms the grid shows, whatever the session's
+/// language. A value the type cannot hold is refused here when that can be told from its
+/// text, and otherwise by the server, with its own message.
+pub(crate) fn filter_value(c: &ColumnMeta, p: &str, value: &str) -> Result<Option<String>> {
+    let text = value.trim();
+    let refuse = |what: &str| {
+        Err(Error::Invalid(format!(
+            "“{value}” is not {what}, and column {} holds those",
+            c.name
+        )))
+    };
+    Ok(Some(match c.base_type.as_str() {
+        "tinyint" | "smallint" | "int" | "bigint" => {
+            if plain_decimal(text) != Some(0) {
+                return refuse("a whole number");
+            }
+            format!("CONVERT(bigint, {p})")
+        }
+        "decimal" | "numeric" | "money" | "smallmoney" => {
+            let Some(scale) = plain_decimal(text) else {
+                return refuse("a number written in digits, like 12.50,");
+            };
+            if scale > 38 {
+                return refuse("a number of at most 38 decimal places,");
+            }
+            format!("CONVERT(decimal(38,{scale}), {p})")
+        }
+        // A `real` compared with a `float` is widened, and 0.1 as a real is not 0.1.
+        "float" | "real" => {
+            if !super::filter::is_number(text) {
+                return refuse("a number");
+            }
+            format!("CONVERT({}, {p})", c.base_type)
+        }
+        // CONVERT takes any number for a bit, and makes 2 a 1; the grid shows 1 and 0.
+        "bit" => {
+            if !["0", "1", "true", "false"]
+                .iter()
+                .any(|b| text.eq_ignore_ascii_case(b))
+            {
+                return refuse("1, 0, true or false");
+            }
+            format!("CONVERT(bit, {p})")
+        }
+        // Styles 121 and 120 are the grid's forms; 126 is the same with a `T` between date
+        // and time. Without a style, `datetime` reads `2026-12-10 21:15` by the language.
+        "datetime" | "smalldatetime" => {
+            let style = if text.contains('T') {
+                126
+            } else if c.base_type == "datetime" {
+                121
+            } else {
+                120
+            };
+            format!("CONVERT({}, {p}, {style})", c.base_type)
+        }
+        // The newer types read ISO dates the same in every language; without a precision
+        // they hold the most digits.
+        "date" | "time" | "datetime2" | "datetimeoffset" | "uniqueidentifier" => {
+            format!("CONVERT({}, {p})", c.base_type)
+        }
+        base if is_plain_text(base) => p.to_string(),
+        _ => return Ok(None),
+    }))
+}
+
+/// The number of decimal places of a number written in digits (`12`, `-0.50`, `.5`), or
+/// `None` for anything else, an exponent included.
+fn plain_decimal(text: &str) -> Option<usize> {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let all = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match digits.split_once('.') {
+        None => all(digits).then_some(0),
+        Some((whole, fraction)) => {
+            ((whole.is_empty() || all(whole)) && all(fraction)).then_some(fraction.len())
+        }
+    }
 }
 
 /// Types of the `Other` kind that convert to text directly.
@@ -980,7 +1098,7 @@ mod tests {
             schema: Some("dbo".into()),
             name: "orders".into(),
         };
-        let sql = page_sql(&table, &meta, &vec![("id".into(), true)]).unwrap();
+        let sql = page_sql(&table, &meta, &Where::default(), &vec![("id".into(), true)]).unwrap();
         assert_eq!(
             sql,
             "SELECT LEFT(CONVERT(nvarchar(max), [id]), 1001), \
@@ -991,11 +1109,75 @@ mod tests {
              FROM [shop].[dbo].[orders] ORDER BY [id] DESC OFFSET @P1 ROWS FETCH NEXT @P2 ROWS ONLY"
         );
         // Without a key or a sort, OFFSET still needs an ORDER BY.
-        let unordered = page_sql(&table, &meta, &Vec::new()).unwrap();
+        let unordered = page_sql(&table, &meta, &Where::default(), &Vec::new()).unwrap();
         assert!(
             unordered.contains("ORDER BY (SELECT NULL) OFFSET"),
             "{unordered}"
         );
+        // A filter's values come first; the page's offset and size are numbered after them.
+        let filter = Where {
+            sql: " WHERE [id] = CONVERT(bigint, @P1) OR [id] = CONVERT(bigint, @P2)".into(),
+            params: vec!["1".into(), "2".into()],
+        };
+        let filtered = page_sql(&table, &meta, &filter, &Vec::new()).unwrap();
+        assert!(
+            filtered.ends_with(
+                "FROM [shop].[dbo].[orders] WHERE [id] = CONVERT(bigint, @P1) OR [id] = \
+                 CONVERT(bigint, @P2) ORDER BY (SELECT NULL) OFFSET @P3 ROWS FETCH NEXT @P4 ROWS ONLY"
+            ),
+            "{filtered}"
+        );
+    }
+
+    #[test]
+    fn a_filter_value_is_converted_to_a_type_that_compares_exactly() {
+        let value = |base: &str, text: &str| {
+            filter_value(&column("c", base, value_kind(base)), "@P1", text)
+        };
+        let typed = |base: &str, text: &str| value(base, text).unwrap().unwrap();
+        // Whole numbers as bigint: "less than 99999999999" on an int is not an overflow.
+        assert_eq!(typed("int", "42"), "CONVERT(bigint, @P1)");
+        assert_eq!(typed("tinyint", "-3"), "CONVERT(bigint, @P1)");
+        for bad in ["1.5", "1e5", "abc", "", "1."] {
+            assert!(value("int", bad).is_err(), "{bad}");
+        }
+        // Decimals keep every digit written: 1.555 is not rounded into a decimal(12,2).
+        assert_eq!(typed("decimal", "1.555"), "CONVERT(decimal(38,3), @P1)");
+        assert_eq!(typed("money", "12.5"), "CONVERT(decimal(38,1), @P1)");
+        assert_eq!(typed("numeric", ".5"), "CONVERT(decimal(38,1), @P1)");
+        assert_eq!(typed("numeric", "-7"), "CONVERT(decimal(38,0), @P1)");
+        assert!(value("decimal", "1e5").is_err());
+        assert!(value("decimal", &format!("0.{}", "1".repeat(39))).is_err());
+        // A real stays a real: 0.1 widened to a float is not the float 0.1.
+        assert_eq!(typed("real", "0.1"), "CONVERT(real, @P1)");
+        assert_eq!(typed("float", "1e-3"), "CONVERT(float, @P1)");
+        assert!(value("float", "nan").is_err());
+        // A bit is what the grid shows, or true and false; CONVERT would make 2 a 1.
+        assert_eq!(typed("bit", "TRUE"), "CONVERT(bit, @P1)");
+        assert!(value("bit", "2").is_err());
+        // Dates in the grid's forms, whatever the session's language.
+        assert_eq!(
+            typed("datetime", "2026-12-10 21:15:00.123"),
+            "CONVERT(datetime, @P1, 121)"
+        );
+        assert_eq!(
+            typed("datetime", "2026-12-10T21:15:00"),
+            "CONVERT(datetime, @P1, 126)"
+        );
+        assert_eq!(
+            typed("smalldatetime", "2026-12-10 21:15:00"),
+            "CONVERT(smalldatetime, @P1, 120)"
+        );
+        assert_eq!(typed("datetime2", "2026-12-10"), "CONVERT(datetime2, @P1)");
+        assert_eq!(
+            typed("uniqueidentifier", "6F9619FF-8B86-D011-B42D-00C04FC964FF"),
+            "CONVERT(uniqueidentifier, @P1)"
+        );
+        // Text is compared as itself, except the types the server compares only as text.
+        assert_eq!(typed("nvarchar", "ก"), "@P1");
+        for shown in ["text", "ntext", "xml", "geography", "sql_variant"] {
+            assert_eq!(value(shown, "x").unwrap(), None, "{shown}");
+        }
     }
 
     #[test]

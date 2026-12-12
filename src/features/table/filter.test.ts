@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import type { ColumnMeta, ValueKind } from "../../lib/types";
-import { cellExclusion, cellFilter, cellsFilter, formatValues, newDraft, opsFor, parseValues, sameFilters, toDrafts, toFilters, withColumn } from "./filter";
+import { cellExclusion, cellFilter, cellsFilter, formatValues, newDraft, opsFor, opsForColumn, parseValues, sameFilters, toDrafts, toFilters, withColumn } from "./filter";
 
 const col = (name: string, kind: ValueKind): ColumnMeta => ({
   name,
@@ -22,6 +22,26 @@ describe("filter drafts", () => {
     expect(opsFor("number")).toContain("greaterOrEqual");
     expect(opsFor("text")[0]).toBe("contains");
     expect(opsFor("temporal")[0]).toBe("equals");
+  });
+
+  it("leaves out on SQL Server what the backend refuses for a type there", () => {
+    const typed = (dataType: string, kind: ValueKind): ColumnMeta => ({ ...col("c", kind), dataType });
+    const ratio = opsForColumn(typed("float", "number"), "sqlserver");
+    expect(ratio).toEqual(expect.arrayContaining(["equals", "greater", "between"]));
+    for (const op of ["contains", "startsWith"] as const) {
+      expect(ratio).not.toContain(op);
+      expect(opsForColumn(typed("REAL", "number"), "sqlserver")).not.toContain(op);
+      // Other engines render a float for "contains" themselves.
+      expect(opsForColumn(typed("float", "number"), "mysql")).toContain(op);
+    }
+    const uid = opsForColumn(typed("uniqueidentifier", "text"), "sqlserver");
+    expect(uid).toContain("contains");
+    expect(uid).not.toContain("isEmpty");
+    expect(uid).not.toContain("isNotEmpty");
+    expect(opsForColumn(typed("nvarchar(50)", "text"), "sqlserver")).toEqual(opsFor("text"));
+    // Moving a "contains" to a float column picks what the float takes.
+    const draft = { ...newDraft(typed("note", "text"), "sqlserver"), op: "contains" as const };
+    expect(withColumn(draft, typed("float", "number"), "sqlserver").op).toBe("equals");
   });
 
   it("keeps the operator across a column change only when it still applies", () => {

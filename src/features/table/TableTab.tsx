@@ -243,7 +243,7 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
 
   const isTable = tab.objectKind === "table";
   const serverReadOnly = connected && session.info.readOnly;
-  // SQL Server is browsed and read only in this version: no edits, no filters.
+  // SQL Server is browsed and read in this version, and its rows filtered: no edits.
   const browse = !!connection && browseOnly(connection.engine);
   const readOnlyReason = browse
     ? "engine"
@@ -292,14 +292,14 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
       } else if (key === "s") {
         e.preventDefault();
         save();
-      } else if (key === "f" && !e.shiftKey && !e.altKey && !browse) {
+      } else if (key === "f" && !e.shiftKey && !e.altKey) {
         e.preventDefault();
         openFilter();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [active, connected, dirty, refresh, save, openFilter, browse]);
+  }, [active, connected, dirty, refresh, save, openFilter]);
 
   if (!connection) {
     return (
@@ -366,7 +366,7 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
           </div>
         </div>
 
-        {page && !browse && (
+        {page && (
           <Tooltip label={`${t("filter.open")} (⌘F)`}>
             <Button
               size="sm"
@@ -435,6 +435,7 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
       {filterOpen && connected && page && view === "data" && (
         <FilterBar
           columns={page.columns}
+          engine={connection?.engine}
           applied={filters}
           appliedAny={matchAny}
           onApply={changeFilters}
@@ -498,14 +499,10 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
               loadId={loadId}
               onInspect={setInspect}
               filtered={filters.map((f) => f.column)}
-              onFilter={
-                browse
-                  ? undefined
-                  : (f) => {
-                      changeFilters([...filters.filter((x) => !sameFilters([x], [f])), f]);
-                      setFilterOpen(true);
-                    }
-              }
+              onFilter={(f) => {
+                changeFilters([...filters.filter((x) => !sameFilters([x], [f])), f]);
+                setFilterOpen(true);
+              }}
               editable={editable && !saving}
               pending={pending}
               onChange={commit}

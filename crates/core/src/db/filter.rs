@@ -26,7 +26,7 @@
 
 use serde::Deserialize;
 
-use super::{write, ColumnMeta, TableMeta, ValueKind};
+use super::{sqlserver, write, ColumnMeta, TableMeta, ValueKind};
 use crate::model::Engine;
 use crate::{Error, Result};
 
@@ -92,11 +92,6 @@ pub(crate) fn where_clause(
     filters: &[Filter],
     match_any: bool,
 ) -> Result<Where> {
-    if engine == Engine::Sqlserver && !filters.is_empty() {
-        return Err(Error::Unsupported(
-            "Filters are not available for SQL Server tables yet".into(),
-        ));
-    }
     if filters.len() > MAX_FILTERS {
         return Err(Error::Invalid(format!(
             "{} filter conditions exceeds the limit of {MAX_FILTERS}",
@@ -132,6 +127,7 @@ fn bind(engine: Engine, params: &mut Vec<String>, value: String) -> String {
     params.push(value);
     match engine {
         Engine::Postgres => format!("${}", params.len()),
+        Engine::Sqlserver => format!("@P{}", params.len()),
         _ => "?".to_string(),
     }
 }
@@ -147,6 +143,9 @@ fn sides(
     equality: bool,
     params: &mut Vec<String>,
 ) -> Result<(String, String)> {
+    if engine == Engine::Sqlserver {
+        return sqlserver_sides(col, quoted, value, equality, params);
+    }
     let typed = match col.kind {
         ValueKind::Number | ValueKind::Bool | ValueKind::Temporal | ValueKind::Text => {
             // A MySQL FLOAT widened to double never equals the double parsed from the same
@@ -195,6 +194,33 @@ fn sides(
     })
 }
 
+/// [`sides`] on SQL Server, whose column types each take their own conversion
+/// ([`sqlserver::filter_value`]); a type it has none for is compared as the text the grid
+/// shows. Of those, only text (`text`, `ntext`, `xml`) has an order.
+fn sqlserver_sides(
+    col: &ColumnMeta,
+    quoted: &str,
+    value: &str,
+    equality: bool,
+    params: &mut Vec<String>,
+) -> Result<(String, String)> {
+    let ordered = matches!(
+        col.kind,
+        ValueKind::Number | ValueKind::Bool | ValueKind::Temporal | ValueKind::Text
+    );
+    if !ordered && !equality {
+        return Err(Error::Invalid(format!(
+            "Column {} ({}) can be filtered for equality, text or NULL only",
+            col.name, col.data_type
+        )));
+    }
+    let placeholder = bind(Engine::Sqlserver, params, value.to_string());
+    Ok(match sqlserver::filter_value(col, &placeholder, value)? {
+        Some(typed) => (quoted.to_string(), typed),
+        None => (sqlserver::shown_text(col)?, placeholder),
+    })
+}
+
 pub(crate) fn condition(
     engine: Engine,
     col: &ColumnMeta,
@@ -212,6 +238,9 @@ pub(crate) fn condition(
                     "Column {} ({}) does not hold text, so it has no empty text to look for",
                     col.name, col.data_type
                 )));
+            }
+            if engine == Engine::Sqlserver {
+                return sqlserver_empty(col, &quoted, filter.op == IsEmpty);
             }
             let test = if filter.op == IsEmpty { "=" } else { "<>" };
             return Ok(format!("{quoted} {test} ''"));
@@ -291,12 +320,14 @@ pub(crate) fn condition(
     if matches!(filter.op, Contains | NotContains | StartsWith | EndsWith) {
         // A text column is matched as itself, under its own collation; anything else as
         // the text the grid shows.
-        let target = if col.kind == ValueKind::Text {
+        let target = if engine == Engine::Sqlserver {
+            sqlserver_like_target(col, &quoted)?
+        } else if col.kind == ValueKind::Text {
             quoted.clone()
         } else {
             write::rendered(engine, col, &quoted)
         };
-        let escaped = like_escape(value);
+        let escaped = like_escape(engine, value);
         let pattern = match filter.op {
             StartsWith => format!("{escaped}%"),
             EndsWith => format!("%{escaped}"),
@@ -324,6 +355,10 @@ pub(crate) fn condition(
         Equals => format!("{left} = {right}"),
         NotEquals if engine == Engine::Postgres => format!("{left} IS DISTINCT FROM {right}"),
         NotEquals if engine == Engine::Sqlite => format!("{left} IS NOT {right}"),
+        // `IS DISTINCT FROM` came with SQL Server 2022; the value bound is never NULL.
+        NotEquals if engine == Engine::Sqlserver => {
+            format!("({left} <> {right} OR {quoted} IS NULL)")
+        }
         NotEquals => format!("NOT ({left} <=> {right})"),
         Greater => format!("{left} > {right}"),
         GreaterOrEqual => format!("{left} >= {right}"),
@@ -333,16 +368,56 @@ pub(crate) fn condition(
     })
 }
 
-/// Make `%`, `_` and the escape character itself literal in a LIKE pattern.
-fn like_escape(value: &str) -> String {
+/// Make `%`, `_` and the escape character itself literal in a LIKE pattern; on SQL Server
+/// also `[`, which opens a set of characters there.
+fn like_escape(engine: Engine, value: &str) -> String {
     let mut out = String::with_capacity(value.len());
     for ch in value.chars() {
-        if matches!(ch, '!' | '%' | '_') {
+        if matches!(ch, '!' | '%' | '_') || (ch == '[' && engine == Engine::Sqlserver) {
             out.push('!');
         }
         out.push(ch);
     }
     out
+}
+
+/// "Is empty" on SQL Server: no characters at all. `=` would also find text of spaces alone
+/// (the server pads the shorter side), and `text`, `ntext` and `xml` take no `=`.
+fn sqlserver_empty(col: &ColumnMeta, quoted: &str, empty: bool) -> Result<String> {
+    let text = if sqlserver::is_plain_text(&col.base_type)
+        || matches!(col.base_type.as_str(), "text" | "ntext")
+    {
+        quoted.to_string()
+    } else if col.base_type == "xml" {
+        // An empty `xml` value still takes a few bytes; its text takes none.
+        sqlserver::shown_text(col)?
+    } else {
+        return Err(Error::Invalid(format!(
+            "Column {} ({}) does not hold text, so it has no empty text to look for",
+            col.name, col.data_type
+        )));
+    };
+    let test = if empty { "= 0" } else { "> 0" };
+    Ok(format!("DATALENGTH({text}) {test}"))
+}
+
+/// What "contains", "starts with" and "ends with" look at on SQL Server: a text column as
+/// itself, under its own collation, and anything else as the text the grid shows.
+fn sqlserver_like_target(col: &ColumnMeta, quoted: &str) -> Result<String> {
+    if sqlserver::is_plain_text(&col.base_type)
+        || matches!(col.base_type.as_str(), "text" | "ntext")
+    {
+        return Ok(quoted.to_string());
+    }
+    // The grid writes these numbers itself; the server's own text of them differs
+    // (`1.23457e+006` for 1234567.891), so a part of what the grid shows cannot be found.
+    if matches!(col.base_type.as_str(), "float" | "real") {
+        return Err(Error::Invalid(format!(
+            "Column {} ({}) holds approximate numbers: compare it with =, <, > or “is between”",
+            col.name, col.data_type
+        )));
+    }
+    sqlserver::shown_text(col)
 }
 
 pub(crate) fn is_number(text: &str) -> bool {
@@ -787,5 +862,93 @@ mod tests {
         assert!(postgres(&[filter("id", Equals, Some("abc"))]).is_ok());
         let many = vec![filter("id", IsNull, None); MAX_FILTERS + 1];
         assert!(matches!(mysql(&many), Err(Error::Invalid(_))));
+    }
+
+    #[test]
+    fn sql_server_converts_each_value_and_numbers_its_parameters() {
+        use FilterOp::*;
+        let meta = TableMeta {
+            columns: vec![
+                col("id", "int", ValueKind::Number),
+                col("note", "nvarchar(50)", ValueKind::Text),
+                col("memo", "ntext", ValueKind::Text),
+                col("doc", "xml", ValueKind::Text),
+                col("uid", "uniqueidentifier", ValueKind::Text),
+                col("ratio", "float", ValueKind::Number),
+                col("at", "datetime", ValueKind::Temporal),
+                col("place", "geography", ValueKind::Other),
+                col("raw", "varbinary(64)", ValueKind::Binary),
+            ],
+            primary_key: vec!["id".into()],
+            estimated_rows: None,
+        };
+        let sqlserver = |filters: &[Filter]| where_clause(Engine::Sqlserver, &meta, filters, false);
+        let w = sqlserver(&[
+            filter("id", Greater, Some("99999999999")),
+            filter("note", NotEquals, Some("ก")),
+            filter("memo", Equals, Some("x")),
+            list("at", Between, &["2026-12-10", "2026-12-10T23:59:59"]),
+            filter("place", Equals, Some("POINT (100.5 13.75)")),
+            list("uid", NotIn, &["6F9619FF-8B86-D011-B42D-00C04FC964FF"]),
+            filter("raw", IsNull, None),
+        ])
+        .unwrap();
+        assert_eq!(
+            w.sql,
+            " WHERE [id] > CONVERT(bigint, @P1) AND ([note] <> @P2 OR [note] IS NULL) \
+             AND CONVERT(nvarchar(max), [memo]) = @P3 \
+             AND [at] BETWEEN CONVERT(datetime, @P4, 121) AND CONVERT(datetime, @P5, 126) \
+             AND [place].ToString() = @P6 \
+             AND ([uid] NOT IN (CONVERT(uniqueidentifier, @P7)) OR [uid] IS NULL) AND [raw] IS NULL"
+        );
+        assert_eq!(w.params.len(), 7);
+
+        // `[` opens a set of characters in a SQL Server pattern; text types are searched as
+        // they are, `xml` and numbers as the text the grid shows.
+        let w = sqlserver(&[
+            filter("note", Contains, Some("a[1]_%!")),
+            filter("doc", StartsWith, Some("<a")),
+            filter("id", EndsWith, Some("7")),
+            filter("memo", NotContains, Some("x")),
+        ])
+        .unwrap();
+        assert_eq!(
+            w.sql,
+            " WHERE [note] LIKE @P1 ESCAPE '!' AND CONVERT(nvarchar(max), [doc]) LIKE @P2 ESCAPE '!' \
+             AND CONVERT(nvarchar(max), [id]) LIKE @P3 ESCAPE '!' \
+             AND ([memo] NOT LIKE @P4 ESCAPE '!' OR [memo] IS NULL)"
+        );
+        assert_eq!(w.params, ["%a![1]!_!%!!%", "<a%", "%7", "%x%"]);
+
+        // Empty means no characters: `=` would also find spaces alone, and `xml` keeps a few
+        // bytes for an empty value.
+        let w = sqlserver(&[
+            filter("note", IsEmpty, None),
+            filter("doc", IsNotEmpty, None),
+        ])
+        .unwrap();
+        assert_eq!(
+            w.sql,
+            " WHERE DATALENGTH([note]) = 0 AND DATALENGTH(CONVERT(nvarchar(max), [doc])) > 0"
+        );
+
+        // Refused before anything is sent: the server's text of a float is not the grid's,
+        // a uniqueidentifier holds no text, a geography has no order, and a typed value that
+        // cannot be the column's.
+        for refused in [
+            filter("ratio", Contains, Some("1")),
+            filter("uid", IsEmpty, None),
+            filter("place", Greater, Some("x")),
+            filter("id", Equals, Some("1.5")),
+            filter("raw", Equals, Some("0x0A")),
+        ] {
+            assert!(
+                matches!(
+                    sqlserver(std::slice::from_ref(&refused)),
+                    Err(Error::Invalid(_))
+                ),
+                "{refused:?}"
+            );
+        }
     }
 }
