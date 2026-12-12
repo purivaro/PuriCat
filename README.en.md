@@ -100,6 +100,8 @@ A MySQL or PostgreSQL connection's menu also has *Users and privileges…*: the 
 
 *Export as SQL…* in a table's menu writes the table to a SQL file: its definition and its rows as `INSERT` statements, every value whole, which makes the same table when it is run in another database of the same kind (MySQL, PostgreSQL or SQLite). The file is written in the background with Stop, and only a complete file is put where you chose.
 
+*Copy table to…* makes the table again, with its rows, in another database of the same kind, on the same server or another one: what will run there is shown first, and a copy that would clash with a table there or leave a foreign key pointing at nothing is refused before anything runs.
+
 *Copy rows to…* in a table's menu copies its rows into a table on any connection — another database, another server, even MySQL to PostgreSQL. Columns pair up by name, the first rows are checked against the target, and the rows are then written a thousand at a time, with the same choice and report as a large import.
 
 ### Backups, by hand and on a schedule, and a restore into a new database
