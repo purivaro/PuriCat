@@ -575,6 +575,39 @@
     await dbMenu("Demo MySQL", "puricat_e2e_made", "Refresh");
     await waitFor(() => treeRows("e2e_scratch").length === 1, "one e2e_scratch in the explorer again", 15000);
 
+    // Copy tables to…: every table of the database made again in another one, with its rows
+    // (views left out, and said so); all made first, then the rows, then the foreign keys
+    await dbMenu("Demo MySQL", "puricat_e2e", "Copy tables to…");
+    const dbCopy = () => document.querySelector("[data-database-copy]");
+    const dbCopyInto = await waitFor(
+      () => dbCopy()?.querySelector('[data-database-copy-database] option[value="puricat_e2e_made"]') && dbCopy().querySelector("[data-database-copy-database]"),
+      "the databases to copy the tables into",
+      20000,
+    );
+    await setChoice(dbCopyInto, "puricat_e2e_made");
+    const dbCopyTables = (await waitFor(() => dbCopy()?.querySelectorAll("[data-database-copy-table]").length && all("[data-database-copy-table]"), "the tables to copy", 30000)).map(
+      (li) => li.dataset.databaseCopyTable,
+    );
+    const dbCopyLeftOut = dbCopy().querySelector("[data-database-copy-left-out]")?.textContent.trim() ?? "";
+    if (!["customers", "orders", "e2e_scratch"].every((n) => dbCopyTables.includes(n)) || !dbCopyLeftOut.includes("order_totals")) {
+      throw new Error(`the tables to copy: ${dbCopyTables} / ${dbCopyLeftOut}`);
+    }
+    await stage("database-copy-plan", { dbCopyTables, dbCopyLeftOut });
+    await click(exact("[data-database-copy] button", "Copy tables"), "copy the tables");
+    const dbCopyDone = await waitFor(() => dbCopy()?.querySelector("[data-database-copy-done]")?.textContent.trim(), "the tables copied", 120000);
+    if (!dbCopyDone.startsWith(`${dbCopyTables.length} tables are in puricat_e2e_made, with `)) throw new Error(`the copy of the tables: ${dbCopyDone}`);
+    if (dbCopy().querySelector("[data-database-copy-unapplied]")) throw new Error("a statement after the rows was refused");
+    const countIn = async (run) => Number((await run("SELECT COUNT(*) FROM orders")).statements[0].results[0].rows[0][0]);
+    const dbCopyOrders = [await countIn(scratchSql), await countIn(madeSql)];
+    if (dbCopyOrders[0] !== dbCopyOrders[1] || dbCopyOrders[0] === 0) throw new Error(`orders here and there: ${dbCopyOrders}`);
+    await stage("database-copy", { dbCopyDone, dbCopyOrders });
+    await click(exact("[data-database-copy] button", "Close"), "close the copy of the tables");
+    await waitFor(() => !dbCopy(), "the copy of the tables closed");
+    // The copies go again, so that the later stages find each table once in the explorer.
+    await madeSql(`SET FOREIGN_KEY_CHECKS = 0; DROP TABLE ${dbCopyTables.map((n) => "`" + n + "`").join(", ")}; SET FOREIGN_KEY_CHECKS = 1`);
+    await dbMenu("Demo MySQL", "puricat_e2e_made", "Refresh");
+    await waitFor(() => treeRows("e2e_scratch").length === 1, "each table once in the explorer again", 15000);
+
     // Rename: nothing to run until the name differs, then the exact statement
     await tableMenu("Demo MySQL", "e2e_scratch", "Rename…");
     await waitFor(() => tableDialog("rename") && field("New name").value === "e2e_scratch", "the rename form");
