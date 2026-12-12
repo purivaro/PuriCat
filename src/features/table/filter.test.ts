@@ -222,6 +222,15 @@ describe("conditions in brackets", () => {
     expect(sameFilters(sent, sent.map(({ group: _, ...f }) => f))).toBe(false);
   });
 
+  it("sends two runs with the same number as two groups", () => {
+    const ds = rows(4).map((d, i) => ({ ...d, group: i === 2 ? undefined : 1 }));
+    // [1, 1, -, 1]: the last row is not next to the first two.
+    expect(toFilters(ds).map((f) => f.group)).toEqual([1, 1, undefined, undefined]);
+    // A row switched off inside a group keeps its neighbours together.
+    const off = toFilters(rows(3).map((d, i) => ({ ...d, group: 5, off: i === 1 })));
+    expect(off.map((f) => f.group)).toEqual([1, 1]);
+  });
+
   it("keeps groups next to each other when a row is removed", () => {
     const ds = toggleGroup(toggleGroup(rows(3), 1), 2);
     const left = normalizeGroups(ds.filter((_, i) => i !== 1));

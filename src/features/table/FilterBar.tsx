@@ -59,7 +59,7 @@ export function FilterBar({ columns, engine, applied, appliedAny, onApply, onClo
   const { t } = useTranslation();
   const root = useRef<HTMLDivElement>(null);
   const blank = () => newDraft(columns.find((c) => c.name === suggested) ?? columns[0]!, engine);
-  const [drafts, setDrafts] = useState<Draft[]>(() => (applied.length > 0 ? toDrafts(applied) : [blank()]));
+  const [drafts, setDrafts] = useState<Draft[]>(() => (applied.length > 0 ? normalizeGroups(toDrafts(applied)) : [blank()]));
   const [any, setAny] = useState(appliedAny);
 
   // Conditions set from elsewhere (a cell's menu, "Clear filter") replace what is being
@@ -67,7 +67,9 @@ export function FilterBar({ columns, engine, applied, appliedAny, onApply, onClo
   useEffect(() => {
     if (sameFilters(applied, toFilters(drafts))) return;
     const off = drafts.filter((d) => d.off);
-    setDrafts(applied.length > 0 || off.length > 0 ? [...toDrafts(applied), ...off] : [blank()]);
+    // The applied rows are numbered again: an old number on a row switched off must not
+    // join it to a group it is not next to.
+    setDrafts(applied.length > 0 || off.length > 0 ? normalizeGroups([...toDrafts(applied), ...off]) : [blank()]);
     // Only a change of the applied conditions matters here, not every keystroke in a draft.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [applied]);

@@ -161,9 +161,18 @@ export function toDrafts(filters: RowFilter[]): Draft[] {
  * written yet: an empty value box, an empty list, a range with one end.
  */
 export function toFilters(drafts: Draft[]): RowFilter[] {
-  const sent = drafts.flatMap((d): RowFilter[] => {
+  // A group is a run of rows next to each other (rows switched off included), whatever
+  // numbers they carry: two runs with the same number are two groups.
+  let run = 0;
+  const runs = drafts.map((d, i) => {
+    if (d.group === undefined) return undefined;
+    if (i === 0 || drafts[i - 1]!.group !== d.group) run++;
+    return run;
+  });
+  const sent = drafts.flatMap((d, i): RowFilter[] => {
     const one = written(d);
-    return one ? [d.group !== undefined ? { ...one, group: d.group } : one] : [];
+    const group = runs[i];
+    return one ? [group !== undefined ? { ...one, group } : one] : [];
   });
   // A group is sent when two of its conditions are; numbered from 1 in the order of the bar.
   const sizes = new Map<number, number>();
