@@ -14,9 +14,19 @@ interface LinkState {
   refresh: () => Promise<void>;
   /** Run a command that answers with the new status. Returns the error message, if any. */
   apply: (change: () => Promise<LinkStatus>) => Promise<string | null>;
+  /**
+   * The person's decision on a proposal from the link: run it (the AI panel's approval and
+   * impact guard), run what the row limit held back, or turn it down. The backend keeps what
+   * became of it, and why an approval ran nothing; the status is read again afterwards.
+   */
+  decide: (proposalId: string, action: "approve" | "lift" | "reject") => Promise<void>;
 }
 
-export const useLink = create<LinkState>((set) => ({
+/** How many proposals wait for the person's decision. */
+export const waitingProposals = (status: LinkStatus | null) =>
+  status?.proposals.filter((p) => p.state === "pending" || p.state === "heldBack").length ?? 0;
+
+export const useLink = create<LinkState>((set, get) => ({
   status: null,
   changes: 0,
   open: false,
@@ -37,5 +47,14 @@ export const useLink = create<LinkState>((set) => ({
     } catch (e) {
       return errorMessage(e);
     }
+  },
+  decide: async (proposalId, action) => {
+    try {
+      if (action === "reject") await ipc.agentProposalReject(proposalId);
+      else await ipc.agentProposalRun(proposalId, action === "lift");
+    } catch {
+      // Nothing ran: the backend noted why on the proposal, and the card shows it.
+    }
+    await get().refresh();
   },
 }));

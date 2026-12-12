@@ -9,8 +9,9 @@ import { Button, IconButton, Input, Segmented, Switch } from "../../components/u
 import { clipboard } from "../../lib/clipboard";
 import { cn } from "../../lib/cn";
 import { ipc } from "../../lib/ipc";
-import type { LinkCall, LinkConnection, LinkLevel, LinkStatus } from "../../lib/types";
-import { useLink } from "../../stores/link";
+import type { LinkCall, LinkConnection, LinkLevel, LinkProposal, LinkProposalState, LinkStatus } from "../../lib/types";
+import { useLink, waitingProposals } from "../../stores/link";
+import { type CardProposal, ProposalCard } from "./AgentActivity";
 
 type Choice = "none" | LinkLevel;
 
@@ -204,9 +205,60 @@ function CallRow({ call }: { call: LinkCall }) {
   );
 }
 
+const CARD_STATE: Record<LinkProposalState, CardProposal["state"]> = {
+  pending: "pending",
+  running: "running",
+  heldBack: "blocked",
+  ran: "done",
+  failed: "failed",
+  rejected: "rejected",
+  withdrawn: "withdrawn",
+};
+
+function toCard(p: LinkProposal): CardProposal {
+  const withdrawn = p.state === "withdrawn";
+  return {
+    id: p.id,
+    sql: p.sql,
+    reason: p.reason,
+    statements: p.statements,
+    state: CARD_STATE[p.state],
+    outcome: p.outcome ?? undefined,
+    error: withdrawn ? undefined : (p.note ?? undefined),
+    withdrawn: withdrawn ? (p.note ?? "") : undefined,
+  };
+}
+
+/** A proposal from a Claude Code session, with where it came from and where it would run. */
+function ProposalRow({ proposal }: { proposal: LinkProposal }) {
+  const { t, i18n } = useTranslation();
+  const when = new Intl.DateTimeFormat(i18n.language, { timeStyle: "medium" });
+  return (
+    <li data-link-proposal={proposal.state} data-link-proposal-id={proposal.id} className="flex flex-col gap-1.5">
+      <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-fg-muted">
+        <span className="font-medium text-fg">{t("link.proposalFrom", { folder: folderName(proposal.folder) })}</span>
+        <span className="truncate" title={proposal.connection}>
+          {proposal.connection} · <span className="font-mono">{proposal.database}</span>
+        </span>
+        <span className="ml-auto text-fg-subtle" title={`${proposal.folder}\n${proposal.client}`}>
+          {when.format(proposal.at)}
+        </span>
+      </div>
+      <ProposalCard
+        proposal={toCard(proposal)}
+        target={{ connectionId: proposal.connectionId, database: proposal.database, schema: null }}
+        decide={(id, action) => useLink.getState().decide(id, action)}
+        source={{ client: proposal.client, folder: proposal.folder }}
+        onOpenInQuery={() => useLink.getState().setOpen(false)}
+      />
+    </li>
+  );
+}
+
 /**
  * The Claude Code link (ADR 0033): whether sessions outside PuriCat may use it, what each
- * connection shares, the folders allowed, and the calls of this run.
+ * connection shares, the folders allowed, the proposals waiting for the person, and the
+ * calls of this run.
  */
 export function LinkDialog() {
   const { t } = useTranslation();
@@ -252,6 +304,10 @@ export function LinkDialog() {
 
   const shared = status?.connections.filter((c) => c.level !== null) ?? [];
   const rows = shared.some((c) => c.level === "rows");
+  // Those still open first; the rest as they came, most recent first.
+  const stillOpen = (p: LinkProposal) => Number(p.state === "pending" || p.state === "heldBack" || p.state === "running");
+  const proposals = [...(status?.proposals ?? [])].sort((a, b) => stillOpen(b) - stillOpen(a));
+  const waiting = waitingProposals(status);
 
   return (
     <Dialog.Root open={open} onOpenChange={(next) => useLink.getState().setOpen(next)}>
@@ -294,6 +350,20 @@ export function LinkDialog() {
                     <Switch checked={!!status?.running} disabled={!status || switching} onChange={toggle} label={t("link.switch")} />
                   </span>
                 </section>
+
+                {proposals.length > 0 && (
+                  <Section
+                    title={waiting > 0 ? t("link.proposalsWaiting", { count: waiting }) : t("link.proposals")}
+                    hint={t("link.proposalsHint")}
+                    data-link-proposals
+                  >
+                    <ul className="flex flex-col gap-4">
+                      {proposals.map((p) => (
+                        <ProposalRow key={p.id} proposal={p} />
+                      ))}
+                    </ul>
+                  </Section>
+                )}
 
                 <Section title={t("link.setup")} hint={t("link.setupHint")} data-link-setup>
                   <div className="flex items-start gap-2">

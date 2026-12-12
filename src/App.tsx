@@ -31,7 +31,7 @@ import { ViewDialog } from "./features/schema/ViewDialog";
 import { UpdateDialog } from "./features/updates/UpdateDialog";
 import i18n from "./i18n";
 import { errorMessage, ipc } from "./lib/ipc";
-import type { LinkShowRequest } from "./lib/types";
+import type { LinkProposed, LinkShowRequest } from "./lib/types";
 import { newQueryTarget } from "./lib/newQuery";
 import { useConnections } from "./stores/connections";
 import { useLink } from "./stores/link";
@@ -245,9 +245,29 @@ export default function App() {
       }
       void ipc.linkShown(payload.id, title, error);
     });
+    // A proposal: the person hears of it wherever they are, and decides in the link panel.
+    // With the panel open it is already in front of them.
+    const proposed = listen<LinkProposed>("link-proposed", ({ payload }) => {
+      if (useLink.getState().open) return;
+      const folder = payload.folder.split("/").filter(Boolean).pop() ?? payload.folder;
+      toast(i18n.t("link.proposalArrived", { folder }), {
+        id: `link-proposal-${payload.id}`,
+        description: i18n.t("link.proposalArrivedWhere", { connection: payload.connection, database: payload.database }),
+        duration: 20_000,
+        action: { label: i18n.t("link.proposalReview"), onClick: () => useLink.getState().setOpen(true) },
+      });
+    });
+    // Its toast goes once the panel is open, or once the proposal no longer waits.
+    const stale = useLink.subscribe(({ open, status }) => {
+      for (const p of status?.proposals ?? []) {
+        if (open || p.state !== "pending") toast.dismiss(`link-proposal-${p.id}`);
+      }
+    });
     return () => {
       void changed.then((off) => off());
       void shown.then((off) => off());
+      void proposed.then((off) => off());
+      stale();
     };
   }, []);
 

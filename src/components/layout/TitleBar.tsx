@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 
 import { LANGUAGES } from "../../i18n";
 import { sessionOf, useConnections } from "../../stores/connections";
+import { useLink, waitingProposals } from "../../stores/link";
 import { type ThemeChoice, useSettings } from "../../stores/settings";
 import { useUi } from "../../stores/ui";
 import { useWorkspace } from "../../stores/workspace";
@@ -46,6 +47,7 @@ function ActiveConnection() {
 export function TitleBar() {
   const { t } = useTranslation();
   const { theme, language, explorerOpen, aiOpen, update } = useSettings();
+  const waiting = useLink((s) => waitingProposals(s.status));
   const setPaletteOpen = useUi((s) => s.setPaletteOpen);
   const ThemeIcon = THEMES.find((x) => x.value === theme)?.icon ?? Monitor;
 
@@ -114,9 +116,15 @@ export function TitleBar() {
         </DropdownMenu.Portal>
       </DropdownMenu.Root>
 
-      <IconButton label={t("titlebar.toggleAi")} active={aiOpen} onClick={() => update({ aiOpen: !aiOpen })}>
-        <Sparkles className="size-4" />
-      </IconButton>
+      <span className="relative">
+        <IconButton label={t("titlebar.toggleAi")} active={aiOpen} onClick={() => update({ aiOpen: !aiOpen })}>
+          <Sparkles className="size-4" />
+        </IconButton>
+        {/* A proposal from Claude Code waits in the link panel, which is in the AI panel. */}
+        {waiting > 0 && !aiOpen && (
+          <span data-titlebar-link-waiting className="pointer-events-none absolute top-1 right-1 size-2 rounded-full bg-warn ring-2 ring-surface" />
+        )}
+      </span>
     </header>
   );
 }

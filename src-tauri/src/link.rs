@@ -1,5 +1,11 @@
 //! The app's end of the Claude Code link (ADR 0033): the switch, what is shared, the folders
-//! the person allowed, the calls of this run, and the window the show tools open tabs in.
+//! the person allowed, the calls of this run, the window the show tools open tabs in, and
+//! the proposals waiting for the person.
+//!
+//! A proposal from the link is kept twice: in `AppState::proposals`, where the AI panel's
+//! approval (`agent_proposal_run`) finds what to run, and here, as a [`LinkProposal`] that
+//! the panel shows and `proposal_status` reads. One that no longer fits what is shared is
+//! withdrawn from both.
 //!
 //! What is shared and which folders are allowed live in the settings table, under `link.`.
 //! The web view changes them only through the commands here, which check what they store;
@@ -12,7 +18,9 @@ use std::time::Duration;
 
 use puricat_core::db::console::{self, ResultSet, RunOutcome};
 use puricat_core::db::{ObjectKind, TableRef};
-use puricat_core::link::{self, Level, Reply, Request, Shared, Show};
+use puricat_core::link::{
+    self, Level, LinkProposal, NewProposal, ProposalState, Reply, Request, Shared, Show,
+};
 use puricat_core::model::{Engine, Environment};
 use puricat_core::{Error, Result};
 use serde::Serialize;
@@ -24,6 +32,8 @@ use crate::state::AppState;
 pub const CHANGED_EVENT: &str = "link-changed";
 /// Sent to the web view to open a tab for a show tool; it answers with [`link_shown`].
 pub const SHOW_EVENT: &str = "link-show";
+/// Sent to the web view when a proposal arrives, so the person hears of it wherever they are.
+pub const PROPOSED_EVENT: &str = "link-proposed";
 /// How long a show tool waits for the window to say it opened the tab.
 const SHOW_TIMEOUT: Duration = Duration::from_secs(10);
 /// Results of `show_query` kept for export, the oldest forgotten first.
@@ -86,6 +96,18 @@ pub struct LinkState {
     /// What `show_query` read, by tab, so the tab can export it; until the tab runs a
     /// query of its own or closes.
     results: Mutex<VecDeque<(String, ResultSet)>>,
+    /// Proposals of this run, most recent first.
+    proposals: Mutex<VecDeque<LinkProposal>>,
+}
+
+/// What the web view hears when a proposal arrives.
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct Proposed {
+    id: String,
+    connection: String,
+    database: String,
+    folder: String,
 }
 
 /// A tab the window is asked to open, for `open_table` (`kind` "table") or `show_query`
@@ -233,6 +255,227 @@ impl link::Window for CallWindow<'_> {
         }
         shown
     }
+
+    async fn propose(&self, proposal: NewProposal) -> std::result::Result<String, String> {
+        let state = self.app.state::<AppState>();
+        let id = link::proposal_id();
+        let model = format!("{} · {}", self.client, self.folder);
+        {
+            let mut kept = state.link.proposals.lock().unwrap();
+            let waiting = kept.iter().filter(|p| p.undecided()).count();
+            if waiting >= link::MAX_WAITING_PROPOSALS {
+                return Err(format!(
+                    "{waiting} proposals are already waiting for the person in PuriCat. Wait for \
+                     their decision (proposal_status) before proposing more."
+                ));
+            }
+            // What the approval runs is this copy, kept by the backend.
+            state.proposals.lock().unwrap().insert(
+                id.clone(),
+                crate::state::Proposal {
+                    connection_id: proposal.connection_id.clone(),
+                    database: proposal.database.clone(),
+                    sql: proposal.sql.clone(),
+                    provider: "link".into(),
+                    model: Some(model.clone()),
+                    resume: None,
+                    running: false,
+                },
+            );
+            link::keep_proposal(
+                &mut kept,
+                LinkProposal::new(
+                    id.clone(),
+                    now_ms(),
+                    self.client.clone(),
+                    self.folder.clone(),
+                    proposal.clone(),
+                ),
+            );
+            // A proposal forgotten here can no longer be approved either.
+            let known: Vec<String> = kept.iter().map(|p| p.id.clone()).collect();
+            drop(kept);
+            let mut approvable = state.proposals.lock().unwrap();
+            approvable.retain(|key, p| p.provider != "link" || known.contains(key));
+        }
+        crate::commands::audit(
+            &state,
+            &proposal.connection_id,
+            &proposal.database,
+            "link",
+            Some(&model),
+            "proposed",
+            &proposal.sql,
+            proposal.reason.as_deref().unwrap_or(""),
+        )
+        .await;
+        let _ = self.app.emit(
+            PROPOSED_EVENT,
+            Proposed {
+                id: id.clone(),
+                connection: proposal.connection,
+                database: proposal.database,
+                folder: self.folder.clone(),
+            },
+        );
+        changed(self.app);
+        Ok(id)
+    }
+
+    fn proposal(&self, id: &str) -> Option<LinkProposal> {
+        let state = self.app.state::<AppState>();
+        let kept = state.link.proposals.lock().unwrap();
+        kept.iter().find(|p| p.id == id).cloned()
+    }
+}
+
+/// Why a proposal from the link may no longer run, judged on what is shared now: the link is
+/// off, the connection is gone or no longer shared, its database is no longer ticked, or the
+/// folder it came from is no longer allowed.
+fn withdrawn_because(
+    state: &AppState,
+    settings: &HashMap<String, String>,
+    profiles: &[puricat_core::model::ConnectionProfile],
+    folders: &[String],
+    proposal: &LinkProposal,
+) -> Option<&'static str> {
+    #[cfg(unix)]
+    let running = state.link.listener.lock().unwrap().is_some();
+    #[cfg(not(unix))]
+    let running = false;
+    if !running {
+        return Some("the link was turned off");
+    }
+    let Some(profile) = profiles.iter().find(|p| p.id == proposal.connection_id) else {
+        return Some("the connection was removed from PuriCat");
+    };
+    if settings
+        .get(&format!("{SHARE_PREFIX}{}", profile.id))
+        .and_then(|text| Level::parse(text))
+        .is_none()
+    {
+        return Some("the connection is no longer shared");
+    }
+    if profile.engine != Engine::Sqlite
+        && !ticked(settings, &profile.id).contains(&proposal.database)
+    {
+        return Some("its database is no longer shared");
+    }
+    if !folders.contains(&proposal.folder) {
+        return Some("the folder it came from is no longer allowed");
+    }
+    None
+}
+
+/// Withdraw the proposals waiting for the person that no longer fit what is shared. One that
+/// is running is the person's approved run and is left alone. Returns whether `id`, if given,
+/// was withdrawn now or before.
+pub async fn withdraw_stale(app: &AppHandle, state: &AppState, id: Option<&str>) -> bool {
+    let settings = state.store.settings().await.unwrap_or_default();
+    let profiles = state.store.list_connections().await.unwrap_or_default();
+    let folders = allowed_folders(state).await;
+    let mut gone = Vec::new();
+    let mut logged = Vec::new();
+    let mut hit = false;
+    {
+        let mut kept = state.link.proposals.lock().unwrap();
+        for proposal in kept.iter_mut() {
+            if !matches!(
+                proposal.state,
+                ProposalState::Pending | ProposalState::HeldBack
+            ) {
+                hit |=
+                    Some(proposal.id.as_str()) == id && proposal.state == ProposalState::Withdrawn;
+                continue;
+            }
+            if let Some(why) = withdrawn_because(state, &settings, &profiles, &folders, proposal) {
+                proposal.state = ProposalState::Withdrawn;
+                proposal.note = Some(why.into());
+                hit |= Some(proposal.id.as_str()) == id;
+                gone.push(proposal.id.clone());
+                logged.push((proposal.clone(), why));
+            }
+        }
+    }
+    if !gone.is_empty() {
+        state
+            .proposals
+            .lock()
+            .unwrap()
+            .retain(|key, _| !gone.contains(key));
+        changed(app);
+    }
+    // In the activity log, so a proposal there does not stay without an end.
+    for (proposal, why) in logged {
+        crate::commands::audit(
+            state,
+            &proposal.connection_id,
+            &proposal.database,
+            "link",
+            Some(&format!("{} · {}", proposal.client, proposal.folder)),
+            "withdrawn",
+            &proposal.sql,
+            why,
+        )
+        .await;
+    }
+    hit
+}
+
+/// The person is about to run a proposal (`lifted`: what the row limit held back). Returns
+/// the state it is approved from, or `None` when it did not come from the link.
+pub fn proposal_starts(app: &AppHandle, state: &AppState, id: &str) -> Option<ProposalState> {
+    let before = {
+        let mut kept = state.link.proposals.lock().unwrap();
+        let proposal = kept.iter_mut().find(|p| p.id == id)?;
+        let before = proposal.state;
+        proposal.state = ProposalState::Running;
+        before
+    };
+    changed(app);
+    Some(before)
+}
+
+/// What the approval of a link proposal did.
+pub fn proposal_ran(
+    app: &AppHandle,
+    state: &AppState,
+    id: &str,
+    before: ProposalState,
+    lifted: bool,
+    result: std::result::Result<&RunOutcome, &str>,
+) {
+    if let Some(proposal) = state
+        .link
+        .proposals
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p.id == id)
+    {
+        proposal.ran(before, lifted, result);
+    }
+    changed(app);
+}
+
+/// The person turned a link proposal down.
+pub fn proposal_rejected(app: &AppHandle, state: &AppState, id: &str) {
+    let mut found = false;
+    if let Some(proposal) = state
+        .link
+        .proposals
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p.id == id && p.undecided())
+    {
+        proposal.state = ProposalState::Rejected;
+        proposal.note = None;
+        found = true;
+    }
+    if found {
+        changed(app);
+    }
 }
 
 #[derive(Serialize)]
@@ -265,6 +508,8 @@ pub struct LinkStatus {
     pub declined: Vec<String>,
     /// Calls kept from this run; [`link_calls`] gives them.
     pub call_count: usize,
+    /// Proposals of this run, most recent first.
+    pub proposals: Vec<LinkProposal>,
 }
 
 fn now_ms() -> i64 {
@@ -352,6 +597,7 @@ async fn shared(state: &AppState) -> Vec<Shared> {
             engine: profile.engine,
             environment: profile.environment,
             level,
+            read_only: profile.read_only,
             session,
         });
     }
@@ -399,6 +645,7 @@ pub async fn status(state: &AppState) -> LinkStatus {
         asking: link.asking.lock().unwrap().clone(),
         declined: link.declined.lock().unwrap().clone(),
         call_count: link.calls.lock().unwrap().len(),
+        proposals: link.proposals.lock().unwrap().iter().cloned().collect(),
     }
 }
 
@@ -592,6 +839,7 @@ pub async fn link_set_enabled(
         stop(&state);
         state.store.set_setting(ENABLED_KEY, "false").await?;
         *state.link.error.lock().unwrap() = None;
+        withdraw_stale(&app, &state, None).await;
     }
     changed(&app);
     Ok(status(&state).await)
@@ -628,6 +876,7 @@ pub async fn link_set_share(
         }
         Some(level) => state.store.set_setting(&key, level.as_str()).await?,
     }
+    withdraw_stale(&app, &state, None).await;
     changed(&app);
     Ok(status(&state).await)
 }
@@ -677,6 +926,7 @@ pub async fn link_tick_database(
         .store
         .set_setting(&format!("{DATABASES_PREFIX}{}", profile.id), &text)
         .await?;
+    withdraw_stale(&app, &state, None).await;
     changed(&app);
     Ok(status(&state).await)
 }
@@ -743,6 +993,7 @@ pub async fn link_forget_folder(
     folders.retain(|f| *f != folder);
     save_folders(&state, &folders).await?;
     state.link.declined.lock().unwrap().retain(|f| *f != folder);
+    withdraw_stale(&app, &state, None).await;
     changed(&app);
     Ok(status(&state).await)
 }

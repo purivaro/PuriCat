@@ -8,9 +8,11 @@
 //!
 //! Reading (slice 1): the catalogue and `run_select`. Showing (slice 2): `open_table` and
 //! `show_query` put a table or a query and its result in front of the person, through the
-//! app's [`Window`]; the rows stay there. `propose_sql` of [`DbTools`] is never reachable
-//! through the link.
+//! app's [`Window`]; the rows stay there. Proposing (slice 3): `propose_sql` hands SQL to the
+//! app, where it waits for the person, and `proposal_status` says what became of it. The
+//! app runs a proposal only when the person approves it there.
 
+use std::collections::VecDeque;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
@@ -21,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::agent_tools::{read_rows, DbTools, MAX_ROWS};
-use crate::db::console::ResultSet;
+use crate::db::console::{ResultSet, RunOutcome, Status};
 use crate::db::{script, ObjectKind, Session, TableRef};
 use crate::mcp::{ToolHost, ToolOutput, ToolSpec};
 use crate::model::{Engine, Environment};
@@ -49,6 +51,13 @@ const MAX_SHOW_CHARS: usize = 50_000;
 /// What a client claims about itself is cut to this before it is kept or shown.
 pub const MAX_CLIENT_CHARS: usize = 100;
 pub const MAX_FOLDER_CHARS: usize = 500;
+/// The longest script `propose_sql` takes, as in the AI panel.
+const MAX_PROPOSAL_CHARS: usize = 100_000;
+/// Proposals from the link waiting for the person at once. Any process of this user can
+/// propose; it cannot bury the person in them.
+pub const MAX_WAITING_PROPOSALS: usize = 5;
+/// Proposals kept for `proposal_status`; the oldest decided ones are forgotten first.
+pub const MAX_PROPOSALS_KEPT: usize = 50;
 
 /// What the person shares of one connection.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +106,8 @@ pub struct Shared {
     pub databases: Vec<String>,
     /// What the person chose; [`cap`] is applied on top at every call.
     pub level: Level,
+    /// The connection is set to read-only in PuriCat: it takes no proposal.
+    pub read_only: bool,
     /// The session PuriCat holds, if the connection is open.
     pub session: Option<Arc<Session>>,
 }
@@ -162,18 +173,298 @@ pub struct Ran {
     pub elapsed_ms: u64,
 }
 
-/// PuriCat's window, as the show tools reach it.
+/// PuriCat's window, as the show and propose tools reach it.
 pub trait Window: Send + Sync {
     /// Put `show` in front of the person. Returns the tab's title, or why it was not shown.
     fn show(&self, show: Show) -> impl Future<Output = std::result::Result<String, String>> + Send;
+    /// Keep a proposal for the person to decide on. Returns its id once it is kept, or why
+    /// it was not.
+    fn propose(
+        &self,
+        proposal: NewProposal,
+    ) -> impl Future<Output = std::result::Result<String, String>> + Send;
+    /// A proposal PuriCat still keeps, as it is now.
+    fn proposal(&self, id: &str) -> Option<LinkProposal>;
 }
 
-/// No window: the show tools are refused. For callers that have none.
+/// No window: the show and propose tools are refused. For callers that have none.
 pub struct NoWindow;
 
 impl Window for NoWindow {
     async fn show(&self, _show: Show) -> std::result::Result<String, String> {
         Err("PuriCat has no window to show it in".into())
+    }
+
+    async fn propose(&self, _proposal: NewProposal) -> std::result::Result<String, String> {
+        Err("PuriCat has no window to show it in".into())
+    }
+
+    fn proposal(&self, _id: &str) -> Option<LinkProposal> {
+        None
+    }
+}
+
+/// What `propose_sql` hands to the app, once every check has passed.
+#[derive(Debug, Clone)]
+pub struct NewProposal {
+    pub connection_id: String,
+    /// The connection's name at the time, to say so in the answers.
+    pub connection: String,
+    pub database: String,
+    pub sql: String,
+    pub reason: Option<String>,
+    pub statements: Vec<script::Statement>,
+}
+
+/// Where a proposal from the link is.
+#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub enum ProposalState {
+    /// Waiting for the person.
+    Pending,
+    /// The person approved it; it is running.
+    Running,
+    /// Approved, then rolled back by the row limit: the person has not decided whether to
+    /// run the rest without it.
+    HeldBack,
+    /// Approved and run to the end.
+    Ran,
+    /// Approved; a statement failed or the person stopped it.
+    Failed,
+    /// The person turned it down.
+    Rejected,
+    /// Taken back before it ran: the link was turned off, or what it needs is no longer
+    /// shared.
+    Withdrawn,
+}
+
+/// A proposal from the link, kept by the app for the person and for `proposal_status`.
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct LinkProposal {
+    pub id: String,
+    pub at: i64,
+    /// Who proposed it, as the client said: a label, not a proof.
+    pub client: String,
+    pub folder: String,
+    pub connection_id: String,
+    pub connection: String,
+    pub database: String,
+    pub sql: String,
+    pub reason: Option<String>,
+    pub statements: Vec<script::Statement>,
+    pub state: ProposalState,
+    /// What running it did, the statements that ran before a held-back one included.
+    pub outcome: Option<RunOutcome>,
+    /// Why an approval ran nothing (the connection was closed, or is read-only), or why it
+    /// was withdrawn.
+    pub note: Option<String>,
+}
+
+impl LinkProposal {
+    pub fn new(id: String, at: i64, client: String, folder: String, new: NewProposal) -> Self {
+        LinkProposal {
+            id,
+            at,
+            client,
+            folder,
+            connection_id: new.connection_id,
+            connection: new.connection,
+            database: new.database,
+            sql: new.sql,
+            reason: new.reason,
+            statements: new.statements,
+            state: ProposalState::Pending,
+            outcome: None,
+            note: None,
+        }
+    }
+
+    /// The person still has a decision to make about it.
+    pub fn undecided(&self) -> bool {
+        matches!(
+            self.state,
+            ProposalState::Pending | ProposalState::Running | ProposalState::HeldBack
+        )
+    }
+
+    /// Record what an approval did. `before` is the state it was approved from; `lifted`
+    /// when the person ran what the row limit held back. An error means nothing ran: it
+    /// goes back to `before`, with the reason.
+    pub fn ran(
+        &mut self,
+        before: ProposalState,
+        lifted: bool,
+        result: std::result::Result<&RunOutcome, &str>,
+    ) {
+        match result {
+            Ok(run) => {
+                // What ran before the held statement stays on record; the rest replaces it.
+                let mut statements = match (lifted, &self.outcome) {
+                    (true, Some(earlier)) => {
+                        let mut kept = earlier.statements.clone();
+                        kept.pop();
+                        kept
+                    }
+                    _ => Vec::new(),
+                };
+                statements.extend(run.statements.iter().cloned());
+                self.state = match statements.last().map(|s| s.status) {
+                    Some(Status::Blocked) => ProposalState::HeldBack,
+                    Some(Status::Error | Status::Cancelled) => ProposalState::Failed,
+                    Some(Status::Ok) | None => ProposalState::Ran,
+                };
+                self.outcome = Some(RunOutcome {
+                    statements,
+                    ..run.clone()
+                });
+                self.note = None;
+            }
+            Err(why) => {
+                self.state = before;
+                self.note = Some(why.to_string());
+            }
+        }
+    }
+}
+
+/// A new proposal's id: random, so one client cannot guess another's.
+pub fn proposal_id() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
+/// Keep a new proposal. The oldest decided ones are forgotten beyond
+/// [`MAX_PROPOSALS_KEPT`]; one that waits for the person never is.
+pub fn keep_proposal(list: &mut VecDeque<LinkProposal>, proposal: LinkProposal) {
+    list.push_front(proposal);
+    while list.len() > MAX_PROPOSALS_KEPT {
+        match list.iter().rposition(|p| !p.undecided()) {
+            Some(at) => {
+                list.remove(at);
+            }
+            None => break,
+        }
+    }
+}
+
+/// One line of what a statement of a proposal did. Counts and the server's messages are
+/// information about the rows, given only where the rows are shared.
+fn statement_line(
+    n: usize,
+    statement: &crate::db::console::StatementOutcome,
+    rows: bool,
+) -> String {
+    let sql = cut(
+        statement
+            .sql
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .as_str(),
+        80,
+    );
+    let what = match (statement.status, rows) {
+        (Status::Ok, true) => match statement.rows_affected {
+            Some(1) => "1 row changed".to_string(),
+            Some(n) => format!("{n} rows changed"),
+            None => {
+                let returned: usize = statement.results.iter().map(|r| r.rows.len()).sum();
+                if statement.results.is_empty() {
+                    "ran".to_string()
+                } else {
+                    format!("returned {returned} rows, shown to the person")
+                }
+            }
+        },
+        (Status::Ok, false) => "ran".to_string(),
+        (Status::Error, true) => format!(
+            "failed: {}",
+            statement
+                .message
+                .as_deref()
+                .unwrap_or("the server gave no message")
+        ),
+        (Status::Error, false) => "failed".to_string(),
+        (Status::Blocked, true) => format!(
+            "held back by the row limit: it would have changed {} rows, and was rolled back",
+            statement.rows_affected.unwrap_or(0)
+        ),
+        (Status::Blocked, false) => "held back by the row limit, and rolled back".to_string(),
+        (Status::Cancelled, _) => "stopped by the person".to_string(),
+    };
+    format!("{n}. {sql} — {what}")
+}
+
+/// What `proposal_status` answers. `rows`: the proposal's connection is shared with its
+/// rows now; otherwise no count and no message of the server is given.
+pub fn status_text(proposal: &LinkProposal, rows: bool) -> String {
+    let head = format!(
+        "Proposal {} on database {} of \"{}\"",
+        proposal.id, proposal.database, proposal.connection
+    );
+    let mut details = String::new();
+    if let Some(run) = &proposal.outcome {
+        for (i, statement) in run.statements.iter().enumerate() {
+            details.push('\n');
+            details.push_str(&statement_line(i + 1, statement, rows));
+        }
+        if run.skipped > 0 {
+            details.push_str(&format!(
+                "\n{} later statement{} did not run.",
+                run.skipped,
+                if run.skipped == 1 { "" } else { "s" }
+            ));
+        }
+        if run.in_transaction {
+            details.push_str(
+                "\nIt left a transaction open, which PuriCat rolled back: what ran inside it is \
+                 undone.",
+            );
+        }
+        if !rows && !run.statements.is_empty() {
+            details.push_str(
+                "\nRow counts and the server's messages are shown to the person in PuriCat, \
+                 not here: the rows of this connection are not shared.",
+            );
+        }
+    }
+    // Why an approval ran nothing can be the server's or the driver's own message.
+    let note = match proposal.note.as_deref() {
+        Some(why) if rows => format!(" An approval ran nothing: {why}."),
+        Some(_) => " An approval ran nothing; why is shown to the person in PuriCat, not here: \
+                    the rows of this connection are not shared."
+            .to_string(),
+        None => String::new(),
+    };
+    match proposal.state {
+        ProposalState::Pending => format!(
+            "{head}: waiting for the person to review it in PuriCat. Nothing has run.{note}"
+        ),
+        ProposalState::Running => {
+            format!("{head}: approved by the person, and running now.{details}")
+        }
+        ProposalState::HeldBack => format!(
+            "{head}: approved by the person, then held back: a statement would have changed \
+             more rows than PuriCat allows at once on this connection, so it was rolled back \
+             and nothing after it ran. The person has not decided whether to run the rest \
+             without the limit.{note}{details}"
+        ),
+        ProposalState::Ran => format!("{head}: approved by the person and run.{details}"),
+        ProposalState::Failed => {
+            format!("{head}: approved by the person; it did not run to the end.{details}")
+        }
+        ProposalState::Rejected if proposal.outcome.is_some() => format!(
+            "{head}: approved by the person, held back by the row limit, and then the person \
+             decided not to run the rest. The statements before the held one stay applied.\
+             {details}"
+        ),
+        ProposalState::Rejected => {
+            format!("{head}: the person turned it down. Nothing ran.")
+        }
+        ProposalState::Withdrawn => format!(
+            "{head}: withdrawn before it ran ({}). Nothing ran.",
+            proposal.note.as_deref().unwrap_or("it is no longer shared")
+        ),
     }
 }
 
@@ -324,8 +615,8 @@ pub fn tools() -> Vec<ToolSpec> {
                  PuriCat app, for the person to look at. On a connection shared with rows it \
                  also runs there, read-only, and the person sees up to {SHOW_ROWS} rows; you get \
                  only whether it ran, the row count and any error. Use run_select to read rows \
-                 yourself. Anything that writes is refused. The same rules as run_select apply \
-                 to the names it uses."
+                 yourself. Anything that writes is refused; use propose_sql for a change. The \
+                 same rules as run_select apply to the names it uses."
             ),
             input_schema: json!({
                 "type": "object",
@@ -334,6 +625,45 @@ pub fn tools() -> Vec<ToolSpec> {
                     "sql": { "type": "string" },
                 },
                 "required": ["connection", "database", "sql"],
+            }),
+            read_only: true,
+        },
+        ToolSpec {
+            name: "propose_sql",
+            description: "Propose SQL that changes data or structure on a shared database. \
+                          Nothing runs now: the proposal waits in the PuriCat app, where the \
+                          person reads it and decides whether PuriCat runs it. Returns the \
+                          proposal's id at once; call proposal_status with it later to learn \
+                          what became of it, and do not propose the same SQL again meanwhile. \
+                          Give the complete, exact SQL, names qualified with the schema on \
+                          PostgreSQL, and in \"reason\" one sentence on what it does. It runs \
+                          on the database you name; it cannot switch to, create or drop a \
+                          database."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "connection": connection, "database": database,
+                    "sql": { "type": "string" },
+                    "reason": { "type": "string" },
+                },
+                "required": ["connection", "database", "sql"],
+            }),
+            read_only: false,
+        },
+        ToolSpec {
+            name: "proposal_status",
+            description: "What became of a proposal made with propose_sql: waiting for the \
+                          person, turned down, run (with what each statement did) or failed. \
+                          Row counts and the server's messages are given only for a connection \
+                          shared with its rows."
+                .into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "The id propose_sql returned." },
+                },
+                "required": ["id"],
             }),
             read_only: true,
         },
@@ -503,15 +833,7 @@ fn mysql_tokens(sql: &str) -> Vec<MyToken> {
 /// the person did not share is refused. `server` is the server's list of databases, read at
 /// the time of the call. This is a filter on the text: the server is not asked to confine it.
 fn mysql_scope(sql: &str, shared: &[String], server: &[String]) -> std::result::Result<(), String> {
-    // With NO_BACKSLASH_ESCAPES the server would end a string where this reading does not.
-    if sql.contains('\\') {
-        return Err("A backslash is not accepted in a query through the link on MySQL".into());
-    }
-    // The server runs what is inside these comments; this reading skips it.
-    if sql.contains("/*!") || sql.contains("/*M!") {
-        return Err("Version comments (/*! ... */) are not accepted here".into());
-    }
-    let tokens = mysql_tokens(sql);
+    let tokens = mysql_readable(sql)?;
     let word = |token: &MyToken, expected: &str| matches!(token, MyToken::Word(w) if w.eq_ignore_ascii_case(expected));
     // SHOW names a database without a dot; SHOW PROCESSLIST and EXPLAIN FOR CONNECTION show
     // the SQL of other sessions.
@@ -534,6 +856,29 @@ fn mysql_scope(sql: &str, shared: &[String], server: &[String]) -> std::result::
     {
         return Err("EXPLAIN FOR CONNECTION is not accepted here".into());
     }
+    mysql_names(&tokens, shared, server)
+}
+
+/// The text of a MySQL statement as [`mysql_tokens`] reads it, or why it cannot be read
+/// reliably enough to tell which databases it names.
+fn mysql_readable(sql: &str) -> std::result::Result<Vec<MyToken>, String> {
+    // With NO_BACKSLASH_ESCAPES the server would end a string where this reading does not.
+    if sql.contains('\\') {
+        return Err("A backslash is not accepted in SQL through the link on MySQL".into());
+    }
+    // The server runs what is inside these comments; this reading skips it.
+    if sql.contains("/*!") || sql.contains("/*M!") {
+        return Err("Version comments (/*! ... */) are not accepted here".into());
+    }
+    Ok(mysql_tokens(sql))
+}
+
+/// A name before a dot that is a database the person did not share is refused.
+fn mysql_names(
+    tokens: &[MyToken],
+    shared: &[String],
+    server: &[String],
+) -> std::result::Result<(), String> {
     let not_shared: Vec<String> = server
         .iter()
         .map(String::as_str)
@@ -545,10 +890,49 @@ fn mysql_scope(sql: &str, shared: &[String], server: &[String]) -> std::result::
         if let [MyToken::Word(name) | MyToken::Quoted(name), MyToken::Dot] = pair {
             if not_shared.contains(&name.trim().to_lowercase()) {
                 return Err(format!(
-                    "The query names database \"{name}\", which is not shared. Only the shared \
-                     databases can be read; list_databases lists them."
+                    "The SQL names database \"{name}\", which is not shared. Only the shared \
+                     databases can be reached; list_databases lists them."
                 ));
             }
+        }
+    }
+    Ok(())
+}
+
+/// What a proposal may not do through the link, judged from its text: leave the database it
+/// names. It may not switch to another database, or create, change or drop one; on MySQL
+/// it may not run SQL held in a string either (PREPARE and EXECUTE), which this reading
+/// cannot see into, nor SHOW, which names a database without a dot. The names it qualifies
+/// are checked by [`mysql_names`] on MySQL; on PostgreSQL a session is in one database.
+fn proposal_scope(
+    engine: Engine,
+    statements: &[script::Statement],
+) -> std::result::Result<(), String> {
+    for statement in statements {
+        let words = script::leading_words(engine, &statement.text, 2);
+        let first = words.first().map(String::as_str).unwrap_or("");
+        let second = words.get(1).map(String::as_str).unwrap_or("");
+        let mysql = engine == Engine::Mysql;
+        if matches!(first, "CREATE" | "ALTER" | "DROP")
+            && (second == "DATABASE" || (mysql && second == "SCHEMA"))
+        {
+            return Err(
+                "A proposal through the link cannot create, change or drop a database. The \
+                 person can do that in PuriCat themselves."
+                    .into(),
+            );
+        }
+        if mysql && first == "USE" {
+            return Err(
+                "A proposal through the link runs on the database it names: it cannot switch to \
+                 another one with USE"
+                    .into(),
+            );
+        }
+        if mysql && matches!(first, "PREPARE" | "EXECUTE" | "DEALLOCATE" | "SHOW") {
+            return Err(format!(
+                "{first} is not accepted in a proposal through the link on MySQL"
+            ));
         }
     }
     Ok(())
@@ -620,7 +1004,10 @@ async fn dispatch<W: Window>(
             is_error: false,
         });
     }
-    // Only these reach a connection. Anything else, propose_sql included, does not exist here.
+    if tool == "proposal_status" {
+        return proposal_status(shared, arguments, window);
+    }
+    // Only these reach a connection. Anything else does not exist here.
     if !matches!(
         tool,
         "list_databases"
@@ -630,6 +1017,7 @@ async fn dispatch<W: Window>(
             | "run_select"
             | "open_table"
             | "show_query"
+            | "propose_sql"
     ) {
         return Err(Error::Invalid("That tool is not available".into()));
     }
@@ -667,6 +1055,9 @@ async fn dispatch<W: Window>(
         Error::Invalid("Give the database's name in \"database\"; list_databases lists them".into())
     })?;
     check_database(connection, database)?;
+    if tool == "propose_sql" {
+        return propose(connection, &session, database, arguments, window).await;
+    }
     let reads = matches!(tool, "run_select" | "show_query");
     if tool == "show_query" {
         // The text alone decides: refused before anything reaches the server.
@@ -679,26 +1070,14 @@ async fn dispatch<W: Window>(
         }
         script::single_read(connection.engine, sql).map_err(|why| {
             Error::Invalid(format!(
-                "{why}. show_query shows reading statements only; PuriCat takes no changes \
-                 from here."
+                "{why}. show_query shows reading statements only; propose_sql proposes a \
+                 change for the person to approve in PuriCat."
             ))
         })?;
     }
     if reads && connection.engine == Engine::Mysql {
         let sql = text_arg(arguments, "sql").unwrap_or_default();
-        // Read now: a database created since the person ticked theirs is not shared either.
-        let server: Vec<String> = session
-            .list_databases()
-            .await
-            .map_err(|e| {
-                Error::Unsupported(format!(
-                    "The query could not be checked, because the list of databases could not \
-                     be read: {e}"
-                ))
-            })?
-            .into_iter()
-            .map(|d| d.name)
-            .collect();
+        let server = mysql_databases(session.as_ref()).await?;
         mysql_scope(sql, &connection.databases, &server).map_err(Error::Invalid)?;
     }
     match tool {
@@ -876,6 +1255,107 @@ async fn show_query<W: Window>(
             place(connection, database, None)
         ),
         is_error,
+    })
+}
+
+/// The databases of a MySQL server, read at the time of the call: a database created since
+/// the person ticked theirs is not shared either.
+async fn mysql_databases(session: &Session) -> Result<Vec<String>> {
+    Ok(session
+        .list_databases()
+        .await
+        .map_err(|e| {
+            Error::Unsupported(format!(
+                "The SQL could not be checked, because the list of databases could not be \
+                 read: {e}"
+            ))
+        })?
+        .into_iter()
+        .map(|d| d.name)
+        .collect())
+}
+
+/// `propose_sql`: the text is checked here; the app keeps it for the person, who decides.
+async fn propose<W: Window>(
+    connection: &Shared,
+    session: &Session,
+    database: &str,
+    arguments: &Value,
+    window: &W,
+) -> Result<ToolOutput> {
+    if connection.read_only {
+        return Err(Error::Invalid(format!(
+            "\"{}\" is read-only in PuriCat: it takes no changes. The person can change that in \
+             the connection's settings.",
+            connection.name
+        )));
+    }
+    let sql = text_arg(arguments, "sql")
+        .ok_or_else(|| Error::Invalid("Give the SQL in \"sql\"".into()))?;
+    if sql.chars().count() > MAX_PROPOSAL_CHARS {
+        return Err(Error::Invalid(format!(
+            "That SQL is longer than {MAX_PROPOSAL_CHARS} characters"
+        )));
+    }
+    let statements = script::split(connection.engine, sql);
+    if statements.is_empty() {
+        return Err(Error::Invalid("There is no statement in that SQL".into()));
+    }
+    proposal_scope(connection.engine, &statements).map_err(Error::Invalid)?;
+    if connection.engine == Engine::Mysql {
+        let tokens = mysql_readable(sql).map_err(Error::Invalid)?;
+        let server = mysql_databases(session).await?;
+        mysql_names(&tokens, &connection.databases, &server).map_err(Error::Invalid)?;
+    }
+    let count = statements.len();
+    let id = window
+        .propose(NewProposal {
+            connection_id: connection.id.clone(),
+            connection: connection.name.clone(),
+            database: database.to_string(),
+            sql: sql.to_string(),
+            reason: text_arg(arguments, "reason").map(|reason| cut(reason, 500)),
+            statements,
+        })
+        .await
+        .map_err(Error::Unsupported)?;
+    Ok(ToolOutput {
+        text: format!(
+            "Proposal {id} ({count} statement{}) for {} is waiting for the person in PuriCat. \
+             It has NOT run: PuriCat runs it only if the person approves it there. Do not \
+             assume an outcome and do not propose it again; call proposal_status with id \
+             \"{id}\" to learn what became of it.",
+            if count == 1 { "" } else { "s" },
+            place(connection, database, None)
+        ),
+        is_error: false,
+    })
+}
+
+/// `proposal_status`: what the app keeps of a proposal. Counts and messages only for a
+/// connection whose rows are shared now.
+fn proposal_status<W: Window>(
+    shared: &[Shared],
+    arguments: &Value,
+    window: &W,
+) -> Result<ToolOutput> {
+    let id = text_arg(arguments, "id")
+        .ok_or_else(|| Error::Invalid("Give the id propose_sql returned in \"id\"".into()))?;
+    let proposal = window.proposal(id).ok_or_else(|| {
+        Error::Invalid(format!(
+            "PuriCat does not know a proposal \"{}\". It keeps proposals only while it runs \
+             (the last {MAX_PROPOSALS_KEPT}); if it was restarted, whether the proposal ran is \
+             not known here. Ask the person.",
+            cut(id, 100)
+        ))
+    })?;
+    let rows = shared
+        .iter()
+        .find(|c| c.id == proposal.connection_id)
+        .is_some_and(|c| c.effective_level() == Level::Rows);
+    Ok(ToolOutput {
+        text: status_text(&proposal, rows),
+        is_error: false,
     })
 }
 
@@ -1168,6 +1648,7 @@ mod tests {
             environment,
             databases: Vec::new(),
             level,
+            read_only: false,
             session: None,
         }
     }
@@ -1224,7 +1705,7 @@ mod tests {
     }
 
     #[test]
-    fn the_tool_list_is_fixed_and_reads_only() {
+    fn the_tool_list_is_fixed() {
         let names: Vec<&str> = tools().iter().map(|t| t.name).collect();
         assert_eq!(
             names,
@@ -1236,10 +1717,15 @@ mod tests {
                 "describe_table",
                 "run_select",
                 "open_table",
-                "show_query"
+                "show_query",
+                "propose_sql",
+                "proposal_status"
             ]
         );
-        assert!(tools().iter().all(|t| t.read_only));
+        // Only the proposal is not marked as reading, though it runs nothing by itself.
+        assert!(tools()
+            .iter()
+            .all(|t| t.read_only == (t.name != "propose_sql")));
     }
 
     #[test]
@@ -1423,15 +1909,45 @@ mod tests {
             assert!(output.is_error, "{}", output.text);
             assert!(output.text.contains(part), "{}", output.text);
         };
-        // A proposal can never go through the link, whatever is shared.
+        // A proposal needs what any tool needs: a shared connection, open in PuriCat.
+        refused(
+            call(&list, "drop_everything", json!({ "connection": "Closed" })).await,
+            "That tool is not available",
+        );
         refused(
             call(
                 &list,
                 "propose_sql",
-                json!({ "connection": "Closed", "sql": "DROP TABLE t" }),
+                json!({ "connection": "Closed", "database": "x", "sql": "DROP TABLE t" }),
             )
             .await,
-            "That tool is not available",
+            "\"Closed\" is not open in PuriCat",
+        );
+        refused(
+            call(
+                &list,
+                "propose_sql",
+                json!({ "connection": "Old", "database": "x", "sql": "DELETE FROM t" }),
+            )
+            .await,
+            "SQL Server connections cannot be used",
+        );
+        refused(
+            call(
+                &list,
+                "propose_sql",
+                json!({ "connection": "Nobody", "database": "x", "sql": "DELETE FROM t" }),
+            )
+            .await,
+            "No shared connection is named \"Nobody\"",
+        );
+        refused(
+            call(&list, "proposal_status", json!({})).await,
+            "Give the id",
+        );
+        refused(
+            call(&list, "proposal_status", json!({ "id": "nope" })).await,
+            "PuriCat does not know a proposal \"nope\"",
         );
         refused(
             call(&list, "list_tables", json!({})).await,
@@ -1562,6 +2078,442 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    /// A window that keeps what is proposed, as the app does, and shows nothing.
+    #[derive(Default)]
+    struct Keeper {
+        kept: std::sync::Mutex<VecDeque<LinkProposal>>,
+    }
+
+    impl Window for Keeper {
+        async fn show(&self, _show: Show) -> std::result::Result<String, String> {
+            Err("not here".into())
+        }
+
+        async fn propose(&self, proposal: NewProposal) -> std::result::Result<String, String> {
+            let id = format!("p{}", self.kept.lock().unwrap().len() + 1);
+            let kept = LinkProposal::new(id.clone(), 0, "test".into(), "/work".into(), proposal);
+            keep_proposal(&mut self.kept.lock().unwrap(), kept);
+            Ok(id)
+        }
+
+        fn proposal(&self, id: &str) -> Option<LinkProposal> {
+            self.kept
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|p| p.id == id)
+                .cloned()
+        }
+    }
+
+    #[test]
+    fn proposals_stay_in_the_database_they_name() {
+        let scope = |engine: Engine, sql: &str| proposal_scope(engine, &script::split(engine, sql));
+        for sql in [
+            "UPDATE orders SET total = 0 WHERE id = 7",
+            "INSERT INTO orders (id) VALUES (3); DELETE FROM orders WHERE id = 4",
+            "CREATE TABLE notes (id INT PRIMARY KEY)",
+            "ALTER TABLE orders ADD COLUMN note TEXT",
+            "DROP TABLE old_orders",
+            "SELECT DATABASE()",
+            "UPDATE `schema` SET `database` = 1",
+        ] {
+            assert_eq!(scope(Engine::Mysql, sql), Ok(()), "{sql}");
+        }
+        for sql in [
+            "USE payroll",
+            "use payroll; DELETE FROM salaries",
+            "/* x */ USE payroll",
+            "CREATE DATABASE spare",
+            "DROP DATABASE payroll",
+            "drop schema payroll",
+            "ALTER DATABASE shop CHARACTER SET utf8mb4",
+            "UPDATE orders SET total = 0 WHERE id = 1; DROP DATABASE IF EXISTS payroll",
+            "PREPARE s FROM 'DELETE FROM payroll.salaries'",
+            "EXECUTE s",
+            "SHOW TABLES FROM payroll",
+        ] {
+            assert!(scope(Engine::Mysql, sql).is_err(), "{sql}");
+        }
+        // On PostgreSQL a schema is inside the database; a database is not.
+        assert_eq!(scope(Engine::Postgres, "CREATE SCHEMA audit"), Ok(()));
+        assert_eq!(
+            scope(
+                Engine::Postgres,
+                "UPDATE shop.orders SET total = 0 WHERE id = 1"
+            ),
+            Ok(())
+        );
+        for sql in [
+            "DROP DATABASE payroll",
+            "CREATE DATABASE spare",
+            "ALTER DATABASE payroll OWNER TO me",
+        ] {
+            assert!(scope(Engine::Postgres, sql).is_err(), "{sql}");
+        }
+
+        // MySQL: a name qualified with a database that is not ticked.
+        let shared = vec!["shop".to_string()];
+        let server: Vec<String> = ["shop", "payroll"].map(String::from).to_vec();
+        let names = |sql: &str| {
+            mysql_readable(sql).and_then(|tokens| mysql_names(&tokens, &shared, &server))
+        };
+        assert_eq!(
+            names("UPDATE shop.orders SET total = 0 WHERE id = 1"),
+            Ok(())
+        );
+        assert_eq!(names("UPDATE orders SET note = 'payroll.x'"), Ok(()));
+        for sql in [
+            "UPDATE payroll.salaries SET pay = 0",
+            "INSERT INTO orders SELECT * FROM payroll.salaries",
+            "RENAME TABLE orders TO payroll.orders",
+            "GRANT ALL ON payroll.* TO 'x'@'%'",
+            "DELETE FROM mysql.user",
+            "UPDATE orders SET note = 'a\\' WHERE 1",
+            "UPDATE orders SET total = 1 /*! , payroll.x */",
+        ] {
+            assert!(names(sql).is_err(), "{sql}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_proposal_waits_for_the_person() {
+        let (path, session) = sqlite().await;
+        let mut shop = shared(
+            "Shop",
+            Engine::Sqlite,
+            Environment::Production,
+            Level::Structure,
+        );
+        shop.session = Some(session.clone());
+        let mut locked = shared(
+            "Locked",
+            Engine::Sqlite,
+            Environment::Development,
+            Level::Rows,
+        );
+        locked.session = Some(session.clone());
+        locked.read_only = true;
+        let list = [shop, locked];
+        let window = Keeper::default();
+        let call = |tool: &'static str, arguments: Value| {
+            let list = &list;
+            let window = &window;
+            async move {
+                run_tool(
+                    list,
+                    tool,
+                    &arguments,
+                    Arc::new(AtomicBool::new(false)),
+                    window,
+                )
+                .await
+            }
+        };
+
+        // Structure is enough, on a Production connection too: nothing runs until approved.
+        let output = call(
+            "propose_sql",
+            json!({
+                "connection": "Shop", "database": "main",
+                "sql": "UPDATE orders SET total = 0 WHERE id = 2; DELETE FROM orders WHERE id = 1",
+                "reason": "Clear the test order",
+            }),
+        )
+        .await;
+        assert!(!output.is_error, "{}", output.text);
+        assert!(
+            output.text.starts_with("Proposal p1 (2 statements) for database main on \"Shop\" is waiting for the person in PuriCat. It has NOT run"),
+            "{}",
+            output.text
+        );
+        let kept = window.proposal("p1").unwrap();
+        assert_eq!(kept.state, ProposalState::Pending);
+        assert_eq!(kept.statements.len(), 2);
+        assert_eq!(kept.reason.as_deref(), Some("Clear the test order"));
+        assert_eq!(kept.connection_id, "shop");
+        let status = call("proposal_status", json!({ "id": "p1" })).await;
+        assert!(!status.is_error);
+        assert_eq!(
+            status.text,
+            "Proposal p1 on database main of \"Shop\": waiting for the person to review it in \
+             PuriCat. Nothing has run."
+        );
+        // Nothing ran.
+        let count = run_tool(
+            &[{
+                let mut s = shared("Shop", Engine::Sqlite, Environment::Development, Level::Rows);
+                s.session = Some(session.clone());
+                s
+            }],
+            "run_select",
+            &json!({ "connection": "Shop", "database": "main", "sql": "SELECT count(*) AS n FROM orders WHERE total > 0" }),
+            Arc::new(AtomicBool::new(false)),
+            &NoWindow,
+        )
+        .await;
+        assert!(count.text.contains("n\n2\n"), "{}", count.text);
+
+        let refused = |output: ToolOutput, part: &str| {
+            assert!(output.is_error, "{}", output.text);
+            assert!(output.text.contains(part), "{}", output.text);
+        };
+        refused(
+            call(
+                "propose_sql",
+                json!({ "connection": "Locked", "database": "main", "sql": "DELETE FROM orders" }),
+            )
+            .await,
+            "\"Locked\" is read-only in PuriCat",
+        );
+        refused(
+            call(
+                "propose_sql",
+                json!({ "connection": "Shop", "database": "main" }),
+            )
+            .await,
+            "Give the SQL",
+        );
+        refused(
+            call(
+                "propose_sql",
+                json!({ "connection": "Shop", "database": "main", "sql": "-- nothing\n" }),
+            )
+            .await,
+            "There is no statement",
+        );
+        refused(
+            call(
+                "propose_sql",
+                json!({ "connection": "Shop", "database": "main", "sql": "x".repeat(MAX_PROPOSAL_CHARS + 1) }),
+            )
+            .await,
+            "longer than 100000 characters",
+        );
+        // Refused before it reaches the window: only the first one was kept.
+        assert_eq!(window.kept.lock().unwrap().len(), 1);
+        // Without a window, nothing is proposed.
+        let output = run_tool(
+            &list,
+            "propose_sql",
+            &json!({ "connection": "Shop", "database": "main", "sql": "DELETE FROM orders" }),
+            Arc::new(AtomicBool::new(false)),
+            &NoWindow,
+        )
+        .await;
+        refused(output, "PuriCat has no window");
+
+        session.close().await;
+        let _ = std::fs::remove_file(path);
+    }
+
+    fn statement(
+        sql: &str,
+        status: Status,
+        rows: Option<u64>,
+        message: Option<&str>,
+    ) -> crate::db::console::StatementOutcome {
+        crate::db::console::StatementOutcome {
+            sql: sql.into(),
+            kind: script::Kind::Dml,
+            status,
+            results: Vec::new(),
+            rows_affected: rows,
+            message: message.map(str::to_string),
+            notices: Vec::new(),
+            elapsed_ms: 3,
+        }
+    }
+
+    fn run(
+        statements: Vec<crate::db::console::StatementOutcome>,
+        skipped: usize,
+        resume: Option<&str>,
+    ) -> RunOutcome {
+        RunOutcome {
+            statements,
+            skipped,
+            resume: resume.map(str::to_string),
+            in_transaction: false,
+            connection_lost: false,
+            elapsed_ms: 9,
+        }
+    }
+
+    fn proposal(sql: &str) -> LinkProposal {
+        LinkProposal::new(
+            "p1".into(),
+            0,
+            "claude-code 2.1.332".into(),
+            "/work/site".into(),
+            NewProposal {
+                connection_id: "shop".into(),
+                connection: "Shop".into(),
+                database: "shop".into(),
+                sql: sql.into(),
+                reason: None,
+                statements: script::split(Engine::Mysql, sql),
+            },
+        )
+    }
+
+    #[test]
+    fn what_became_of_a_proposal_is_told_without_rows_unless_they_are_shared() {
+        let mut p = proposal("UPDATE a SET x = 1; UPDATE b SET y = 2 WHERE id = 'ส้ม'");
+        // An approval that ran nothing keeps it waiting, with the reason.
+        p.ran(
+            ProposalState::Pending,
+            false,
+            Err("The connection is closed"),
+        );
+        assert_eq!(p.state, ProposalState::Pending);
+        assert!(status_text(&p, true)
+            .ends_with("Nothing has run. An approval ran nothing: The connection is closed."));
+        // Without rows, not the message: it can be the server's own.
+        let structure = status_text(&p, false);
+        assert!(
+            structure.contains("An approval ran nothing; why is shown to the person in PuriCat")
+                && !structure.contains("closed"),
+            "{structure}"
+        );
+
+        // Held back by the row limit.
+        let held = run(
+            vec![
+                statement("UPDATE a SET x = 1", Status::Ok, Some(3), None),
+                statement(
+                    "UPDATE b SET y = 2 WHERE id = 'ส้ม'",
+                    Status::Blocked,
+                    Some(40),
+                    None,
+                ),
+            ],
+            0,
+            Some("UPDATE b SET y = 2 WHERE id = 'ส้ม'"),
+        );
+        p.ran(ProposalState::Pending, false, Ok(&held));
+        assert_eq!(p.state, ProposalState::HeldBack);
+        assert!(p.undecided());
+        let rows = status_text(&p, true);
+        assert!(
+            rows.contains("1. UPDATE a SET x = 1 — 3 rows changed"),
+            "{rows}"
+        );
+        assert!(rows.contains("2. UPDATE b SET y = 2 WHERE id = 'ส้ม' — held back by the row limit: it would have changed 40 rows"), "{rows}");
+        let structure = status_text(&p, false);
+        assert!(
+            structure.contains("1. UPDATE a SET x = 1 — ran"),
+            "{structure}"
+        );
+        assert!(
+            !structure.contains('3') && !structure.contains("40"),
+            "{structure}"
+        );
+        assert!(structure.contains("not here: the rows of this connection are not shared"));
+
+        // The rest, run without the limit, fails: the earlier statement stays on record.
+        let rest = run(
+            vec![statement(
+                "UPDATE b SET y = 2 WHERE id = 'ส้ม'",
+                Status::Error,
+                None,
+                Some("Duplicate entry 'ส้ม-2' for key 'PRIMARY'"),
+            )],
+            0,
+            None,
+        );
+        p.ran(ProposalState::HeldBack, true, Ok(&rest));
+        assert_eq!(p.state, ProposalState::Failed);
+        assert!(!p.undecided());
+        assert_eq!(p.outcome.as_ref().unwrap().statements.len(), 2);
+        let rows = status_text(&p, true);
+        assert!(rows.contains("did not run to the end"), "{rows}");
+        assert!(
+            rows.contains("2. UPDATE b SET y = 2 WHERE id = 'ส้ม' — failed: Duplicate entry 'ส้ม-2'"),
+            "{rows}"
+        );
+        let structure = status_text(&p, false);
+        assert!(
+            !structure.contains("Duplicate") && !structure.contains("ส้ม-2"),
+            "{structure}"
+        );
+        assert!(
+            structure.contains("2. UPDATE b SET y = 2 WHERE id = 'ส้ม' — failed\n"),
+            "{structure}"
+        );
+
+        // Run to the end, with a statement that was never reached after an error.
+        let mut q = proposal("DELETE FROM a WHERE id = 1");
+        q.ran(
+            ProposalState::Pending,
+            false,
+            Ok(&run(
+                vec![statement(
+                    "DELETE FROM a WHERE id = 1",
+                    Status::Ok,
+                    Some(1),
+                    None,
+                )],
+                0,
+                None,
+            )),
+        );
+        assert_eq!(q.state, ProposalState::Ran);
+        assert!(status_text(&q, true).ends_with(
+            "approved by the person and run.\n1. DELETE FROM a WHERE id = 1 — 1 row changed"
+        ));
+        let mut r = proposal("UPDATE a SET x = 1; UPDATE b SET y = 2");
+        let mut stopped = run(
+            vec![statement(
+                "UPDATE a SET x = 1",
+                Status::Cancelled,
+                None,
+                None,
+            )],
+            1,
+            None,
+        );
+        stopped.in_transaction = true;
+        r.ran(ProposalState::Pending, false, Ok(&stopped));
+        assert_eq!(r.state, ProposalState::Failed);
+        let text = status_text(&r, false);
+        assert!(text.contains("— stopped by the person"), "{text}");
+        assert!(text.contains("1 later statement did not run."), "{text}");
+        assert!(text.contains("which PuriCat rolled back"), "{text}");
+
+        // Turned down, after the limit held part of it back, or before anything ran.
+        p.state = ProposalState::Rejected;
+        assert!(status_text(&p, false).contains("decided not to run the rest"));
+        let mut s = proposal("DELETE FROM a");
+        s.state = ProposalState::Rejected;
+        assert!(status_text(&s, true).ends_with("the person turned it down. Nothing ran."));
+        s.state = ProposalState::Withdrawn;
+        s.note = Some("the link was turned off".into());
+        assert!(status_text(&s, true)
+            .ends_with("withdrawn before it ran (the link was turned off). Nothing ran."));
+    }
+
+    #[test]
+    fn proposals_kept_are_bounded_and_waiting_ones_stay() {
+        let mut list = VecDeque::new();
+        let mut waiting = proposal("DELETE FROM a");
+        waiting.id = "waiting".into();
+        keep_proposal(&mut list, waiting);
+        for i in 0..MAX_PROPOSALS_KEPT + 5 {
+            let mut done = proposal("DELETE FROM a");
+            done.id = format!("done{i}");
+            done.state = ProposalState::Ran;
+            keep_proposal(&mut list, done);
+        }
+        assert_eq!(list.len(), MAX_PROPOSALS_KEPT);
+        assert!(list.iter().any(|p| p.id == "waiting"));
+        assert_eq!(
+            list.front().unwrap().id,
+            format!("done{}", MAX_PROPOSALS_KEPT + 4)
+        );
+        assert!(!list.iter().any(|p| p.id == "done0"));
+    }
+
     #[cfg(unix)]
     mod socket {
         use super::*;
@@ -1640,7 +2592,7 @@ mod tests {
             "\n",
             r#"{"method":"tools/call","params":{"name":"list_tables","arguments":{"connection":"Shop"}},"jsonrpc":"2.0","id":2}"#,
             "\n",
-            r#"{"method":"tools/call","params":{"name":"propose_sql","arguments":{}},"jsonrpc":"2.0","id":3}"#,
+            r#"{"method":"tools/call","params":{"name":"drop_everything","arguments":{}},"jsonrpc":"2.0","id":3}"#,
             "\n",
         );
 
@@ -1650,7 +2602,7 @@ mod tests {
             let replies = exchange(&socket, SESSION).await;
             assert_eq!(replies.len(), 4);
             assert_eq!(replies[0]["result"]["serverInfo"]["name"], "puricat");
-            assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 8);
+            assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 10);
             assert_eq!(replies[2]["result"]["isError"], true);
             assert!(replies[2]["result"]["content"][0]["text"]
                 .as_str()

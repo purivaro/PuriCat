@@ -8,7 +8,7 @@ import { Button, Spinner } from "../../components/ui/primitives";
 import { cn } from "../../lib/cn";
 import { ipc } from "../../lib/ipc";
 import type { RunOutcome } from "../../lib/types";
-import { type ChatProposal, type ChatTarget, type ToolStep, useAgent } from "../../stores/agent";
+import type { ChatProposal, ChatTarget, ToolStep } from "../../stores/agent";
 import { sessionOf, useConnections } from "../../stores/connections";
 import { useWorkspace } from "../../stores/workspace";
 
@@ -78,13 +78,40 @@ export function ToolSteps({ steps }: { steps: ToolStep[] }) {
 
 // ---- what the model wants to change -----------------------------------------------------
 
-const STATE_TONE: Record<ChatProposal["state"], string> = {
+/**
+ * A proposal as the card shows it: one of the AI panel's, or one from the Claude Code link,
+ * which can also be withdrawn (with the reason) when what it needs is no longer shared.
+ */
+export type CardProposal = Omit<ChatProposal, "state" | "at"> & {
+  state: ChatProposal["state"] | "withdrawn";
+  withdrawn?: string;
+};
+
+/** Who proposed it, for a proposal from the Claude Code link: what the client says about itself. */
+export interface ProposalSource {
+  client: string;
+  folder: string;
+}
+
+export type Decide = (proposalId: string, action: "approve" | "lift" | "reject") => unknown;
+
+const STATE_TONE: Record<CardProposal["state"], string> = {
   pending: "bg-warn-soft text-warn",
   running: "bg-accent-soft text-accent-text",
   done: "bg-ok-soft text-ok",
   blocked: "bg-warn-soft text-warn",
   failed: "bg-danger-soft text-danger",
   rejected: "bg-sunken text-fg-muted",
+  withdrawn: "bg-sunken text-fg-muted",
+};
+
+/** The reasons the backend gives for a withdrawn proposal, in the person's language. */
+const WITHDRAWN: Record<string, string> = {
+  "the link was turned off": "linkOff",
+  "the connection was removed from PuriCat": "connectionRemoved",
+  "the connection is no longer shared": "connectionUnshared",
+  "its database is no longer shared": "databaseUnshared",
+  "the folder it came from is no longer allowed": "folderForgotten",
 };
 
 /** What running a proposal did, statement by statement. */
@@ -119,13 +146,28 @@ function Outcome({ outcome }: { outcome: RunOutcome }) {
   );
 }
 
-/** SQL the model proposed. Nothing runs until the user has read it in the review dialog and approved. */
-export function ProposalCard({ proposal, target }: { proposal: ChatProposal; target: ChatTarget | null }) {
+/**
+ * SQL the model proposed, in the AI panel or through the Claude Code link (`source`). Nothing
+ * runs until the user has read it in the review dialog and approved.
+ */
+export function ProposalCard({
+  proposal,
+  target,
+  decide,
+  source,
+  onOpenInQuery,
+}: {
+  proposal: CardProposal;
+  target: ChatTarget | null;
+  decide: Decide;
+  source?: ProposalSource;
+  /** Called after "Open in query tab", for a dialog to step aside. */
+  onOpenInQuery?: () => void;
+}) {
   const { t } = useTranslation();
   const connection = useConnections((s) => (target ? s.connections.find((c) => c.id === target.connectionId) : undefined));
   const connected = useConnections((s) => !!target && sessionOf(s.sessions, target.connectionId).status === "connected");
   const [review, setReview] = useState<"approve" | "lift" | null>(null);
-  const decide = useAgent((s) => s.decide);
   const dangers = proposal.statements.filter((s) => s.danger !== null);
   const held = proposal.outcome?.statements.at(-1);
   const open = proposal.state === "pending" || proposal.state === "blocked";
@@ -162,6 +204,13 @@ export function ProposalCard({ proposal, target }: { proposal: ChatProposal; tar
           </div>
         )}
         {proposal.state === "rejected" && !proposal.outcome && <div className="text-xs text-fg-subtle">{t("ai.proposal.rejectedNote")}</div>}
+        {proposal.state === "withdrawn" && (
+          <div data-agent-proposal-withdrawn className="text-xs text-fg-subtle">
+            {t("ai.proposal.withdrawnNote", {
+              reason: proposal.withdrawn && WITHDRAWN[proposal.withdrawn] ? t(`ai.proposal.withdrawn.${WITHDRAWN[proposal.withdrawn]}`) : (proposal.withdrawn ?? ""),
+            })}
+          </div>
+        )}
 
         {open && !target && <div className="text-xs text-fg-subtle">{t("ai.proposal.noTarget")}</div>}
         {open && target && !connected && <div className="text-xs text-fg-subtle">{t("ai.proposal.closed", { name: connection?.name ?? "" })}</div>}
@@ -185,7 +234,10 @@ export function ProposalCard({ proposal, target }: { proposal: ChatProposal; tar
                 variant="ghost"
                 className="ml-auto"
                 title={t("ai.openInQueryHint")}
-                onClick={() => useWorkspace.getState().openSql(target.connectionId, target.database, proposal.sql)}
+                onClick={() => {
+                  useWorkspace.getState().openSql(target.connectionId, target.database, proposal.sql);
+                  onOpenInQuery?.();
+                }}
               >
                 {t("ai.openInQuery")}
               </Button>
@@ -214,13 +266,24 @@ export function ProposalCard({ proposal, target }: { proposal: ChatProposal; tar
                 <OctagonX className="size-5" />
               </div>
               <div className="min-w-0 flex-1">
-                <AlertDialog.Title className="text-[15px] font-semibold">{t(review === "lift" ? "ai.proposal.liftTitle" : "ai.proposal.reviewTitle")}</AlertDialog.Title>
+                <AlertDialog.Title className="text-[15px] font-semibold">
+                  {t(review === "lift" ? "ai.proposal.liftTitle" : source ? "ai.proposal.reviewTitleLink" : "ai.proposal.reviewTitle")}
+                </AlertDialog.Title>
                 <AlertDialog.Description className="mt-1 text-[13px] leading-relaxed text-fg-muted">
-                  {review === "lift" ? t("ai.proposal.liftBody", { count: held?.rowsAffected ?? 0 }) : t("ai.proposal.reviewBody")}
+                  {review === "lift" ? t("ai.proposal.liftBody", { count: held?.rowsAffected ?? 0 }) : t(source ? "ai.proposal.reviewBodyLink" : "ai.proposal.reviewBody")}
                 </AlertDialog.Description>
               </div>
             </div>
-            <div className="mt-4 flex flex-wrap items-center gap-2 rounded-lg bg-sunken px-3 py-2 text-xs">
+            {source && (
+              <div data-agent-review-source data-selectable className="mt-4 rounded-lg bg-sunken px-3 py-2 text-xs leading-relaxed">
+                <div>
+                  <span className="text-fg-subtle">{t("ai.proposal.proposedBy")}</span> <span className="font-semibold">{source.client}</span>
+                </div>
+                <div className="font-mono text-[11px] break-all text-fg-muted">{source.folder}</div>
+                <div className="mt-0.5 text-[11px] text-fg-subtle">{t("ai.proposal.sourceClaim")}</div>
+              </div>
+            )}
+            <div className={cn("flex flex-wrap items-center gap-2 rounded-lg bg-sunken px-3 py-2 text-xs", source ? "mt-2" : "mt-4")}>
               <span className="text-fg-subtle">{t("ai.proposal.runsOn")}</span>
               <span className="font-semibold">{connection?.name}</span>
               {connection && <EnvBadge environment={connection.environment} long />}
