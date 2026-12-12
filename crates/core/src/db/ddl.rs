@@ -328,6 +328,11 @@ pub enum DefinitionSource {
     Catalogue,
     /// The text SQLite keeps in the file.
     File,
+    /// The text SQL Server keeps for a view (`sys.sql_modules`), with its indexes and triggers.
+    Module,
+    /// Put together from SQL Server's catalogue: it has no statement that prints a table.
+    #[serde(rename = "sqlserver")]
+    SqlServer,
 }
 
 /// The statements that would create a table or a view as it is now. Read, never run.

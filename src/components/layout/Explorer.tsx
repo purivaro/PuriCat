@@ -264,11 +264,9 @@ function Objects({ connection, database, schema, depth, query }: ObjectsProps) {
                         <ContextMenu.Item className={menuItemClass} onSelect={() => openTable(connection.id, table, o.kind)}>
                           <Table2 className="size-3.5" /> {t("explorer.openData")}
                         </ContextMenu.Item>
-                        {!browse && (
-                          <ContextMenu.Item className={menuItemClass} onSelect={() => ask("definition")}>
-                            <FileCode2 className="size-3.5" /> {t("schema.definition")}
-                          </ContextMenu.Item>
-                        )}
+                        <ContextMenu.Item className={menuItemClass} onSelect={() => ask("definition")}>
+                          <FileCode2 className="size-3.5" /> {t("schema.definition")}
+                        </ContextMenu.Item>
                         <ContextMenu.Item
                           className={menuItemClass}
                           onSelect={() => void clipboard.write(o.name).then(() => toast.success(t("common.copied")))}

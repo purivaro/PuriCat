@@ -1306,7 +1306,9 @@
     "definitionFrom": {
       "server": "คำสั่งจากเซิร์ฟเวอร์เอง (SHOW CREATE)",
       "file": "ข้อความที่ SQLite เก็บไว้ในไฟล์ ตามด้วย index และ trigger ของตาราง",
-      "catalogue": "PuriCat ประกอบขึ้นจาก catalogue เพราะ PostgreSQL ไม่มีคำสั่งสำหรับเรื่องนี้ ไม่รวมเจ้าของ สิทธิ์ (grants) นโยบาย row-level security ค่า storage และการสืบทอดตาราง ถ้าต้องการฉบับที่ครบถ้วนให้ใช้ pg_dump"
+      "catalogue": "PuriCat ประกอบขึ้นจาก catalogue เพราะ PostgreSQL ไม่มีคำสั่งสำหรับเรื่องนี้ ไม่รวมเจ้าของ สิทธิ์ (grants) นโยบาย row-level security ค่า storage และการสืบทอดตาราง ถ้าต้องการฉบับที่ครบถ้วนให้ใช้ pg_dump",
+      "module": "ข้อความของวิวตามที่ SQL Server เก็บไว้เอง ตามด้วย index และ trigger ของวิว ถ้าวิวเคยถูกเปลี่ยนชื่อ ข้อความอาจยังเป็นชื่อเดิม",
+      "sqlserver": "PuriCat ประกอบขึ้นจาก catalogue เพราะ SQL Server ไม่มีคำสั่งสำหรับเรื่องนี้ ไม่รวม partition, filegroup, การบีบอัดและตัวเลือกอื่นของ index, ตาราง temporal และ memory-optimized, รายละเอียดของ index แบบ XML, spatial และ columnstore (บอกแค่ชื่อ), สิทธิ์ และ extended property ถ้าต้องการฉบับที่ครบถ้วนให้ใช้ “Script Table as” ของ Management Studio"
     },
     "openInQueryTab": "เปิดในแท็บคิวรี",
     "renameTable": "เปลี่ยนชื่อ…",

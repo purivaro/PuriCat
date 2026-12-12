@@ -1344,7 +1344,9 @@
     "definitionFrom": {
       "server": "The server's own statement, from SHOW CREATE.",
       "file": "The text SQLite keeps in the file, followed by the table's indexes and triggers.",
-      "catalogue": "Put together by PuriCat from the catalogue — PostgreSQL has no statement for this. Owner, grants, row-level-security policies, storage parameters and inheritance are not included; pg_dump is the authority."
+      "catalogue": "Put together by PuriCat from the catalogue — PostgreSQL has no statement for this. Owner, grants, row-level-security policies, storage parameters and inheritance are not included; pg_dump is the authority.",
+      "module": "The view's own text, as SQL Server keeps it, followed by its indexes and triggers. After a rename the text may still show the old name.",
+      "sqlserver": "Put together by PuriCat from the catalogue — SQL Server has no statement for this. Not included: partitioning, filegroups, compression and other index options, temporal and memory-optimized tables, the definitions of XML, spatial and columnstore indexes (named only), permissions and extended properties. Management Studio's “Script Table as” is the authority."
     },
     "openInQueryTab": "Open in query tab",
     "renameTable": "Rename…",
