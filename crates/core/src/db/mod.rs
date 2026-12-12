@@ -1172,6 +1172,7 @@ impl Session {
         self.refuse_sqlserver()?;
         match self {
             Session::Postgres(s) => s.query_text_portable(database, sql).await,
+            Session::MySql(s) => s.query_text_settled(sql).await,
             _ => self.query_text(database, sql, &[]).await,
         }
     }

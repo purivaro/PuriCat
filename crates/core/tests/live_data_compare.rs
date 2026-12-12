@@ -107,6 +107,9 @@ async fn mysql_rows_compared_and_synced() {
                 .await
                 .unwrap();
         }
+        // The row the target lacks has a backslash and a line break: the script writes it in a
+        // form no session setting reads otherwise.
+        conn.execute("UPDATE items SET name = CONCAT('back\\\\slash', CHAR(10), 'line') WHERE id = 7").await.unwrap();
         // The target: the same rows but one missing, one changed (a quote, a backslash, NULL),
         // and one of its own.
         let mut there = sqlx::MySqlConnection::connect_with(&opts.clone().database(&db_)).await.unwrap();
@@ -133,6 +136,7 @@ async fn mysql_rows_compared_and_synced() {
         let script = found.script.unwrap();
         assert!(script.contains("UPDATE `items` SET `name` = 'n1100', `raw` = X'00FF' WHERE `id` = 1100;"), "{script}");
         assert!(script.contains("-- DELETE FROM `items` WHERE `id` = 5000;"), "{script}");
+        assert!(!script.contains("SET SESSION") && script.contains("_utf8mb4 X'"), "no session settings; the name in hex: {script}");
         // The extra row stays (its delete is a comment); every other row is the same now.
         let (rows_a, mut rows_b) = (all_rows(&session, &from).await, all_rows(&session, &to).await);
         rows_b.retain(|r| r[0].as_deref() != Some("5000"));
@@ -202,6 +206,8 @@ async fn postgres_rows_compared_and_synced() {
         )
         .await
         .unwrap();
+        // The changed row's source text has a backslash: an E'' string in the script.
+        ca.execute("UPDATE app.lines SET note = $$back\\slash$$ WHERE region = 'north' AND n = 650").await.unwrap();
         let session = Session::connect(&p, pw.as_deref()).await.unwrap();
         let from = TableRef { database: da.clone(), schema: Some("app".into()), name: "lines".into() };
         let to = TableRef { database: db_.clone(), ..from.clone() };
@@ -264,7 +270,9 @@ async fn sqlite_rows_compared_and_synced() {
         ca.execute("INSERT INTO kv VALUES ('a', 1, 0.1 + 0.2), ('b''q', x'00', 1e300), ('c', 'text', NULL)").await.unwrap();
         // The same value in another storage class is a difference: 1 is not '1'.
         cb.execute(
-            "INSERT INTO kv VALUES ('a', '1', 0.1 + 0.2), ('c', 'text', NULL), ('d', 4, NULL)",
+            // The row only the target has holds a line break in its key, then a statement: its
+            // delete, written as a comment, must stay one on every line.
+            "INSERT INTO kv VALUES ('a', '1', 0.1 + 0.2), ('c', 'text', NULL), ('d' || char(10) || 'DROP TABLE kv; --', 4, NULL)",
         )
         .await
         .unwrap();
@@ -306,6 +314,13 @@ async fn sqlite_rows_compared_and_synced() {
             script.contains("UPDATE \"kv\" SET \"v\" = 1 WHERE \"k\" = 'a';")
                 && script.starts_with("-- Make main.kv like main.kv"),
             "{script}"
+        );
+        assert!(
+            script
+                .lines()
+                .filter(|l| l.contains("DROP TABLE"))
+                .all(|l| l.starts_with("-- ")),
+            "a key's line break ended the comment: {script}"
         );
         from_session.close().await;
         to_session.close().await;
