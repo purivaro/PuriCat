@@ -18,15 +18,19 @@ PuriCat already has both halves: a table's definition (the table menu's "Definit
    1. a comment naming the table, PuriCat's version and the time;
    2. the session settings it loads under (point 5);
    3. on PostgreSQL, the sequences the columns' defaults draw from (`CREATE SEQUENCE IF NOT EXISTS`), since the definition names them without making them;
-   4. the definition, the same text as the Definition dialog gives (the "Structure" switch);
+   4. the table with its keys, checks and comments (the "Structure" switch);
    5. the rows as `INSERT` statements of 1, 100 (the default) or 1,000 rows each (the "Data" switch);
-   6. the closing settings.
+   6. what must come after the rows: on PostgreSQL the foreign keys (as `ALTER TABLE … ADD CONSTRAINT`), and on PostgreSQL and SQLite the indexes and triggers;
+   7. the closing settings.
+
+   Foreign keys and triggers come after the rows for two reasons. A foreign key would check each row against rows not loaded yet, and PostgreSQL has no switch to turn that off. A trigger would change the rows a second time. The text is the Definition dialog's own, split by its parts; the dialog still shows it whole. MySQL's `SHOW CREATE TABLE` keeps its foreign keys inside (the file turns their checks off) and has no triggers.
 
 3. **The table under its own name.** On MySQL and SQLite the name has no database in front, so the file loads into whichever database it is run in. On PostgreSQL the name keeps its schema, as the definition writes it, so the schema must exist where it is loaded.
 
 4. **Every value whole**, read a page at a time on the server as text, with no preview cut:
    - binary values as hex (`X'…'`, on PostgreSQL `'\x…'`), MySQL's spatial values as hex of their stored form, `BIT` as a number;
    - on SQLite every value through `quote()`, which keeps each value's own storage class (an integer in a column without a type stays an integer). For a REAL it checks that its text reads back as the same number and writes more digits when it would not. `printf('%.17g')`, tried first, changed `1e300`;
+   - on PostgreSQL each page read with `DateStyle` ISO, `IntervalStyle` postgres and `extra_float_digits` 3, as `pg_dump` reads. These are set for that read only (`SET LOCAL`), so a database set to other styles writes a file every server reads back the same;
    - MySQL's `TIMESTAMP` in UTC, computed from the stored seconds so that no time zone or change of the clocks is involved; the zero value is kept as it is. The grid's own rendering is in the reading session's zone, and a file loaded where another zone is set would move every value;
    - text with its quotes doubled, and on MySQL its backslashes escaped, for the settings the file sets.
 
@@ -57,6 +61,7 @@ PuriCat already has both halves: a table's definition (the table menu's "Definit
 - The file loads into the same kind of database. Across engines the definition and some literals would not read.
 - On PostgreSQL the definition is PuriCat's own reconstruction, with its known gaps (ROADMAP, "Table menu: follow-ups and gaps"). The file makes a serial column's sequence, but the sequence is not owned by the column.
 - The pages are separate reads, not one snapshot: rows written by others during the export may be missed or repeated. A backup is the consistent copy.
+- MySQL triggers are not written: `SHOW CREATE TABLE` has none, and a trigger's body would need a statement delimiter the file cannot assume. On PostgreSQL a trigger names its function, which belongs to the schema and is not written: where the file is loaded it must exist, or the trigger's statement at the end fails after the rows are in.
 - The next key after loading follows the largest one loaded on PostgreSQL and SQLite. On MySQL the definition carries the table's own `AUTO_INCREMENT` counter.
 
 ## Licensing
