@@ -39,7 +39,7 @@ async fn dump_text(session: &Session, table: &TableRef, page: usize, per_insert:
         .table_definition_around_rows(table, ObjectKind::Table)
         .await
         .unwrap();
-    text.push_str(&dump::statement(&definition.before_rows));
+    text.push_str(&dump::statements(&definition.before_rows));
     let mut offset = 0u64;
     loop {
         let rows = session

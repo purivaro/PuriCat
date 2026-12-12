@@ -1648,7 +1648,7 @@ pub async fn dump_start(
     );
     if let Some(definition) = &definition {
         text.push_str(&dump::sequences(engine, &meta));
-        text.push_str(&dump::statement(&definition.before_rows));
+        text.push_str(&dump::statements(&definition.before_rows));
     }
     tokio::fs::write(&partial, text)
         .await

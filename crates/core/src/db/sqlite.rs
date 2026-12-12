@@ -359,8 +359,8 @@ impl SqliteSession {
     ) -> Result<super::dump::Definition> {
         let (own, around) = self.definition_parts(table, kind).await?;
         Ok(super::dump::Definition {
-            before_rows: own,
-            after_rows: around.join("\n\n"),
+            before_rows: vec![own],
+            after_rows: around,
         })
     }
 
@@ -428,6 +428,29 @@ impl SqliteSession {
             ));
         }
         self.execute_statement(database, sql).await
+    }
+
+    /// Rows loaded as a SQL export loads them ([`super::dump`]): foreign keys not checked
+    /// (rows may refer to rows of a later page), in one transaction. On a connection of its
+    /// own that is closed afterwards, so the setting does not stay behind in the pool.
+    pub async fn load_rows(&self, database: &str, sql: &str) -> Result<()> {
+        only_main(database)?;
+        if self.read_only {
+            return Err(Error::Invalid(
+                "This file is opened read-only. Turn off the read-only session in the connection's settings to change it.".into(),
+            ));
+        }
+        let mut conn = self.pool.acquire().await.map_err(Error::database)?.detach();
+        // Closed without a COMMIT, the transaction is rolled back.
+        let mut result = Ok(());
+        for step in ["PRAGMA foreign_keys = OFF", "BEGIN", sql, "COMMIT"] {
+            if let Err(e) = sqlx::Executor::execute(&mut conn, step).await {
+                result = Err(Error::database(e));
+                break;
+            }
+        }
+        let _ = sqlx::Connection::close(conn).await;
+        result
     }
 
     /// Run several such statements as one: all of them, or none.

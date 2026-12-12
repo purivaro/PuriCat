@@ -438,6 +438,31 @@ impl MySqlSession {
         result.map_err(Error::database)
     }
 
+    /// Rows loaded as a SQL export loads them ([`super::dump`]): in `database`, under the
+    /// export's session settings ([`super::dump::MYSQL_LOAD_SETTINGS`]), in one transaction.
+    /// On a connection of its own that is closed afterwards, so that neither the settings nor
+    /// the default database stay behind in the pool.
+    pub async fn load_rows(&self, database: &str, sql: &str) -> Result<()> {
+        let use_database = format!("USE {}", ident::mysql(database)?);
+        let mut conn = self.pool.acquire().await.map_err(Error::database)?.detach();
+        // Closed without a COMMIT, the transaction is rolled back by the server.
+        let mut result = Ok(());
+        for step in [
+            use_database.as_str(),
+            super::dump::MYSQL_LOAD_SETTINGS,
+            "START TRANSACTION",
+            sql,
+            "COMMIT",
+        ] {
+            if let Err(e) = conn.execute(step).await {
+                result = Err(Error::database(e));
+                break;
+            }
+        }
+        let _ = sqlx::Connection::close(conn).await;
+        result
+    }
+
     /// What the statements of the user forms depend on, as one connection of the pool has
     /// it. For a preview: a statement that runs asks the connection it runs on (see
     /// `account_connection`).

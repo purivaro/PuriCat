@@ -153,6 +153,25 @@ pub fn inserts(
     rows: &[Vec<Option<String>>],
     per_insert: usize,
 ) -> Result<String> {
+    inserts_into(
+        engine,
+        &local_name(engine, table)?,
+        meta,
+        computed,
+        rows,
+        per_insert,
+    )
+}
+
+/// [`inserts`] into `target`, a name already quoted (a copy writes MySQL's with its database).
+pub fn inserts_into(
+    engine: Engine,
+    target: &str,
+    meta: &TableMeta,
+    computed: &[String],
+    rows: &[Vec<Option<String>>],
+    per_insert: usize,
+) -> Result<String> {
     if per_insert == 0 || per_insert > MAX_ROWS_PER_INSERT {
         return Err(Error::Invalid(format!(
             "An INSERT of a dump holds 1 to {MAX_ROWS_PER_INSERT} rows"
@@ -164,7 +183,6 @@ pub fn inserts(
         .map(|c| write::quote(engine, &c.name))
         .collect::<Result<Vec<_>>>()?
         .join(", ");
-    let target = local_name(engine, table)?;
     // An identity column (GENERATED ALWAYS) refuses a value unless the INSERT says so.
     let overriding = if engine == Engine::Postgres && columns.iter().any(|c| c.generated) {
         " OVERRIDING SYSTEM VALUE"
@@ -212,8 +230,31 @@ pub fn local_name(engine: Engine, table: &TableRef) -> Result<String> {
 /// switch to turn that off), and a trigger would change the rows a second time.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Definition {
-    pub before_rows: String,
-    pub after_rows: String,
+    /// Statements, each ending with `;`.
+    pub before_rows: Vec<String>,
+    pub after_rows: Vec<String>,
+}
+
+/// MySQL's session while rows load, as mysqldump sets it: a key of 0 stays 0 (not the next
+/// number), backslashes escape whatever the server's default, TIMESTAMP values are in UTC as
+/// written, foreign keys are not checked. The session's own settings are saved first.
+pub(crate) const MYSQL_LOAD_SETTINGS: &str =
+    "SET @puricat_sql_mode = @@SESSION.sql_mode, @puricat_foreign_key_checks = @@SESSION.foreign_key_checks, \
+     @puricat_time_zone = @@SESSION.time_zone;\n\
+     SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO,STRICT_ALL_TABLES', SESSION foreign_key_checks = 0, \
+     SESSION time_zone = '+00:00';\n";
+
+/// The session's own settings, saved by [`MYSQL_LOAD_SETTINGS`], put back.
+pub(crate) const MYSQL_OWN_SETTINGS: &str =
+    "SET SESSION sql_mode = @puricat_sql_mode, SESSION foreign_key_checks = @puricat_foreign_key_checks, \
+     SESSION time_zone = @puricat_time_zone;\n";
+
+/// Statements as a file holds them: one per line, then a blank line.
+pub fn statements(list: &[String]) -> String {
+    if list.is_empty() {
+        return String::new();
+    }
+    format!("{}\n\n", list.join("\n"))
 }
 
 /// What a dump starts with: what it is, and the session settings that make it read back as
@@ -225,16 +266,12 @@ pub fn header(engine: Engine, table: &TableRef, written_at: &str, version: &str)
         table.name.replace('\n', " ")
     );
     match engine {
-        // As mysqldump does: a key of 0 stays 0 (not the next number), backslashes escape
-        // whatever the server's default, TIMESTAMP values are in UTC as written, and the
-        // session's own settings are put back at the end.
-        Engine::Mysql => out.push_str(
-            "SET NAMES utf8mb4;\n\
-             SET @puricat_sql_mode = @@SESSION.sql_mode, @puricat_foreign_key_checks = @@SESSION.foreign_key_checks, \
-             @puricat_time_zone = @@SESSION.time_zone;\n\
-             SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO,STRICT_ALL_TABLES', SESSION foreign_key_checks = 0, \
-             SESSION time_zone = '+00:00';\n\n",
-        ),
+        // The session's own settings are put back at the end.
+        Engine::Mysql => {
+            out.push_str("SET NAMES utf8mb4;\n");
+            out.push_str(MYSQL_LOAD_SETTINGS);
+            out.push('\n');
+        }
         Engine::Postgres => {
             out.push_str("SET client_encoding = 'UTF8';\nSET standard_conforming_strings = on;\n\n")
         }
@@ -248,19 +285,19 @@ pub fn header(engine: Engine, table: &TableRef, written_at: &str, version: &str)
 /// names them in `DEFAULT nextval('…')` without making them, so the file makes them first.
 /// An identity column makes its own.
 pub fn sequences(engine: Engine, meta: &TableMeta) -> String {
+    statements(&sequence_statements(engine, meta))
+}
+
+/// [`sequences`], each statement.
+pub fn sequence_statements(engine: Engine, meta: &TableMeta) -> Vec<String> {
     if engine != Engine::Postgres {
-        return String::new();
+        return Vec::new();
     }
-    let mut out = String::new();
-    for col in &meta.columns {
-        if let Some(name) = sequence_of(col) {
-            out.push_str(&format!("CREATE SEQUENCE IF NOT EXISTS {name};\n"));
-        }
-    }
-    if !out.is_empty() {
-        out.push('\n');
-    }
-    out
+    meta.columns
+        .iter()
+        .filter_map(sequence_of)
+        .map(|name| format!("CREATE SEQUENCE IF NOT EXISTS {name};"))
+        .collect()
 }
 
 /// The sequence a PostgreSQL column's default draws from, as `regclass` writes its name
@@ -294,36 +331,56 @@ pub fn footer(
     with_data: bool,
 ) -> Result<String> {
     let mut out = String::new();
-    if engine == Engine::Postgres && with_data {
-        let name = local_name(engine, table)?;
-        for col in written(meta, computed) {
-            if col.kind != ValueKind::Number {
-                continue;
-            }
-            let sequence = match sequence_of(col) {
-                Some(seq) => format!("'{}'", seq.replace('\'', "''")),
-                None if col.generated => format!(
-                    "pg_get_serial_sequence('{}', '{}')",
-                    name.replace('\'', "''"),
-                    col.name.replace('\'', "''")
-                ),
-                None => continue,
-            };
-            let quoted = write::quote(engine, &col.name)?;
-            out.push_str(&format!(
-                "\nSELECT setval({sequence}, COALESCE(MAX({quoted}), 1), MAX({quoted}) IS NOT NULL) FROM {name};"
-            ));
+    if with_data {
+        let resets = sequence_resets(engine, table, meta, computed)?;
+        if !resets.is_empty() {
+            out.push('\n');
+            out.push_str(&resets.join("\n"));
+            out.push('\n');
         }
-        out.push('\n');
     }
-    out.push_str(match engine {
+    match engine {
         Engine::Mysql => {
-            "\nSET SESSION sql_mode = @puricat_sql_mode, SESSION foreign_key_checks = @puricat_foreign_key_checks, \
-             SESSION time_zone = @puricat_time_zone;\n"
+            out.push('\n');
+            out.push_str(MYSQL_OWN_SETTINGS);
         }
-        Engine::Sqlite => "\nCOMMIT;\nPRAGMA foreign_keys = ON;\n",
-        _ => "",
-    });
+        Engine::Sqlite => out.push_str("\nCOMMIT;\nPRAGMA foreign_keys = ON;\n"),
+        _ => {}
+    }
+    Ok(out)
+}
+
+/// On PostgreSQL, each sequence a written column draws from set past the largest value
+/// loaded: a default's sequence by its name, an identity's through `pg_get_serial_sequence`.
+pub fn sequence_resets(
+    engine: Engine,
+    table: &TableRef,
+    meta: &TableMeta,
+    computed: &[String],
+) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    if engine != Engine::Postgres {
+        return Ok(out);
+    }
+    let name = local_name(engine, table)?;
+    for col in written(meta, computed) {
+        if col.kind != ValueKind::Number {
+            continue;
+        }
+        let sequence = match sequence_of(col) {
+            Some(seq) => format!("'{}'", seq.replace('\'', "''")),
+            None if col.generated => format!(
+                "pg_get_serial_sequence('{}', '{}')",
+                name.replace('\'', "''"),
+                col.name.replace('\'', "''")
+            ),
+            None => continue,
+        };
+        let quoted = write::quote(engine, &col.name)?;
+        out.push(format!(
+            "SELECT setval({sequence}, COALESCE(MAX({quoted}), 1), MAX({quoted}) IS NOT NULL) FROM {name};"
+        ));
+    }
     Ok(out)
 }
 
@@ -334,13 +391,13 @@ pub fn ending(
     table: &TableRef,
     meta: &TableMeta,
     computed: &[String],
-    after_rows: &str,
+    after_rows: &[String],
     with_data: bool,
 ) -> Result<String> {
     let mut out = String::new();
-    if !after_rows.trim().is_empty() {
+    if !after_rows.is_empty() {
         out.push('\n');
-        out.push_str(&statement(after_rows));
+        out.push_str(&statements(after_rows));
     }
     out.push_str(&footer(engine, table, meta, computed, with_data)?);
     Ok(out)
