@@ -206,6 +206,30 @@
     await stage("mysql-structure", {
       columns: [...activePanel().querySelectorAll("tbody tr")].map((tr) => [...tr.children].slice(1).map((td) => td.textContent.trim()).join(" | ")),
     });
+    // What else the structure view shows: the server's facts, the foreign key to customers,
+    // the view that reads orders, the definition; a click opens the view in its own tab.
+    const infoSection = (id) => activePanel()?.querySelector(`[data-info-section="${id}"]`);
+    const infoText = (id) => infoSection(id)?.textContent.replace(/\s+/g, " ").trim() ?? "";
+    await waitFor(() => infoSection("used-by") && activePanel().querySelector("[data-info-definition]"), "the table's information", 15000);
+    const tableInfo = {
+      facts: infoText("facts"),
+      references: infoText("references"),
+      referencedBy: infoText("referenced-by"),
+      usedBy: infoText("used-by"),
+      triggers: infoText("triggers"),
+      definition: activePanel().querySelector("[data-info-definition]").textContent.slice(0, 40),
+    };
+    if (!tableInfo.facts.includes("InnoDB")) throw new Error(`facts: ${tableInfo.facts}`);
+    if (!tableInfo.references.includes("customers") || !tableInfo.references.includes("fk_orders_customer")) throw new Error(`foreign keys: ${tableInfo.references}`);
+    if (!tableInfo.usedBy.includes("order_totals")) throw new Error(`used by: ${tableInfo.usedBy}`);
+    if (!tableInfo.definition.startsWith("CREATE TABLE `orders`")) throw new Error(`definition: ${tableInfo.definition}`);
+    await click(infoSection("used-by").querySelector('[data-info-open="order_totals"]'), "open order_totals from the information");
+    const tabInFront = () => document.querySelector('[role="tablist"] [role="tab"][aria-selected="true"]');
+    await waitFor(() => tabInFront()?.title.startsWith("order_totals"), "the view in its own tab");
+    await stage("table-info", tableInfo);
+    await click(document.querySelector('[role="tab"][aria-selected="true"] button'), "close the view's tab");
+    await waitFor(() => tabInFront()?.title.startsWith("orders") && infoSection("facts"), "back on orders' structure");
+
     await click(exact('[role="tabpanel"]:not([hidden]) [role="radio"]', "Data"), "data");
 
     // ---- browse PostgreSQL at the same time -----------------------------------------
