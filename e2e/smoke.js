@@ -223,10 +223,13 @@
     if (!tableInfo.references.includes("customers") || !tableInfo.references.includes("fk_orders_customer")) throw new Error(`foreign keys: ${tableInfo.references}`);
     if (!tableInfo.usedBy.includes("order_totals")) throw new Error(`used by: ${tableInfo.usedBy}`);
     if (!tableInfo.definition.startsWith("CREATE TABLE `orders`")) throw new Error(`definition: ${tableInfo.definition}`);
+    // The screenshot shows the sections, scrolled to them.
+    infoSection("facts").scrollIntoView({ block: "start" });
+    await stage("table-info", tableInfo);
     await click(infoSection("used-by").querySelector('[data-info-open="order_totals"]'), "open order_totals from the information");
     const tabInFront = () => document.querySelector('[role="tablist"] [role="tab"][aria-selected="true"]');
     await waitFor(() => tabInFront()?.title.startsWith("order_totals"), "the view in its own tab");
-    await stage("table-info", tableInfo);
+    log.push({ stage: "table-info-opened", tab: tabInFront().title });
     await click(document.querySelector('[role="tab"][aria-selected="true"] button'), "close the view's tab");
     await waitFor(() => tabInFront()?.title.startsWith("orders") && infoSection("facts"), "back on orders' structure");
 
