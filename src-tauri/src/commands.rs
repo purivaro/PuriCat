@@ -2355,8 +2355,9 @@ pub async fn plan_database_copy(
 }
 
 /// The copy of every table of a database, begun: all the tables are made on the target, and a
-/// token returned for their rows (`table_copy_page` with each table's index). A table the
-/// target refuses stops it; the tables made before it stay.
+/// token returned for their rows (`table_copy_page` with each table's index), with the tables
+/// in that order: planned again here, they are what the pages follow. A table the target
+/// refuses stops it; the tables made before it stay.
 #[tauri::command]
 pub async fn database_copy_start(
     state: State<'_, AppState>,
@@ -2366,7 +2367,7 @@ pub async fn database_copy_start(
     target_id: String,
     target_database: String,
     data: bool,
-) -> Result<String> {
+) -> Result<DatabaseCopyStarted> {
     use puricat_core::db::table_copy;
     refuse_read_only(&state, &target_id, "copy tables into it").await?;
     let source = state.session(&source_id).await?;
@@ -2398,6 +2399,7 @@ pub async fn database_copy_start(
         }
     }
     let token = table_file::new_token();
+    let tables = plan.tables.iter().map(|t| t.source.name.clone()).collect();
     state.table_copies.lock().unwrap().insert(
         token.clone(),
         crate::state::TableCopyJob {
@@ -2406,7 +2408,15 @@ pub async fn database_copy_start(
             plans: plan.tables,
         },
     );
-    Ok(token)
+    Ok(DatabaseCopyStarted { token, tables })
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseCopyStarted {
+    token: String,
+    /// The tables copied, in the order of their indexes.
+    tables: Vec<String>,
 }
 
 #[derive(serde::Serialize)]

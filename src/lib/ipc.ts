@@ -242,7 +242,7 @@ export const ipc = {
   planDatabaseCopy: (sourceId: string, database: string, schema: string | null, targetId: string, targetDatabase: string, data: boolean) =>
     invoke<DatabaseCopyPlan>("plan_database_copy", { sourceId, database, schema, targetId, targetDatabase, data }),
   databaseCopyStart: (sourceId: string, database: string, schema: string | null, targetId: string, targetDatabase: string, data: boolean) =>
-    invoke<string>("database_copy_start", { sourceId, database, schema, targetId, targetDatabase, data }),
+    invoke<{ token: string; tables: string[] }>("database_copy_start", { sourceId, database, schema, targetId, targetDatabase, data }),
   tableCopyFinish: (token: string) => invoke<Unapplied[]>("table_copy_finish", { token }),
   tableCopyAbandon: (token: string) => invoke<void>("table_copy_abandon", { token }),
   listRoutines: (id: string, database: string, schema: string | null) => invoke<Routine[]>("list_routines", { id, database, schema }),
