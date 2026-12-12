@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Button, Spinner } from "../../components/ui/primitives";
-import { errorMessage, ipc } from "../../lib/ipc";
+import { errorMessage, ipc, toAppError } from "../../lib/ipc";
 import type { ConnectionView, DataComparison, TableRef } from "../../lib/types";
 import { sessionOf, useConnections } from "../../stores/connections";
 import { useUi } from "../../stores/ui";
@@ -62,7 +62,8 @@ function Comparer({ connection, table, onBusy, onDone }: { connection: Connectio
   const [error, setError] = useState<string | null>(null);
   const job = useRef<string | null>(null);
   const number = new Intl.NumberFormat();
-  const status = sessionOf(sessions, targetId).status;
+  const targetSession = sessionOf(sessions, targetId);
+  const status = targetSession.status;
   const hasSchemas = connection.engine === "postgres";
   const to: TableRef | null = database && name && (!hasSchemas || schema) ? { database, schema: hasSchemas ? schema : null, name } : null;
   const sameTable = targetId === connection.id && !!to && JSON.stringify(to) === JSON.stringify(table);
@@ -75,9 +76,14 @@ function Comparer({ connection, table, onBusy, onDone }: { connection: Connectio
     return () => onBusy(false);
   }, [running, onBusy]);
 
-  // The other table: its connection connected when chosen, then databases, schemas, tables.
+  // The other table: its connection connected when chosen (after a failure, once more each
+  // time it is chosen), then databases, schemas, tables.
+  const tried = useRef<string | null>(null);
   useEffect(() => {
-    if (status === "idle" || status === "error") void useConnections.getState().connect(targetId);
+    if (status === "idle" || (status === "error" && tried.current !== targetId)) {
+      tried.current = targetId;
+      void useConnections.getState().connect(targetId);
+    }
   }, [targetId, status]);
   useEffect(() => {
     if (status !== "connected") return;
@@ -130,7 +136,8 @@ function Comparer({ connection, table, onBusy, onDone }: { connection: Connectio
       const found = await ipc.compareData(connection.id, table, targetId, to, id);
       setResult({ of: key, found });
     } catch (e) {
-      setError(errorMessage(e));
+      // Stopped: nothing to say.
+      if (toAppError(e).kind !== "conflict") setError(errorMessage(e));
     } finally {
       job.current = null;
       setRunning(false);
@@ -239,6 +246,7 @@ function Comparer({ connection, table, onBusy, onDone }: { connection: Connectio
             <Spinner className="size-3" /> {t("copy.connecting")}
           </p>
         )}
+        {targetSession.status === "error" && <Failure message={targetSession.message || t("copy.cannotConnect")} />}
         {sameTable && <p className="text-xs text-danger">{t("dataCompare.sameTable")}</p>}
         {running && (
           <p data-data-compare-running className="flex items-center gap-2 text-[13px] text-fg-muted">
