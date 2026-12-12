@@ -58,7 +58,14 @@ pub fn page_sql(
         .iter()
         .map(|col| reader(engine, col))
         .collect::<Result<Vec<_>>>()?;
-    let order = if meta.primary_key.is_empty() {
+    let order = if meta.primary_key.is_empty() && engine == Engine::Mysql {
+        // Without a key, every column read; by its bytes: in a case-insensitive collation
+        // 'Apple' and 'apple' tie, and a page could repeat one and leave the other out.
+        select
+            .iter()
+            .map(|s| format!("CAST({s} AS BINARY)"))
+            .collect::<Vec<_>>()
+    } else if meta.primary_key.is_empty() {
         (1..=select.len())
             .map(|i| i.to_string())
             .collect::<Vec<_>>()
@@ -143,6 +150,10 @@ fn reader(engine: Engine, col: &ColumnMeta) -> Result<String> {
             Engine::Postgres => format!("encode({quoted}, 'hex')"),
             _ => format!("HEX({quoted})"),
         }
+    } else if engine == Engine::Mysql && col.base_type == "float" {
+        // A FLOAT as text keeps six digits (1234567.875 is 1234570); as a DOUBLE, every
+        // digit of the stored value, which reads back as the same FLOAT.
+        format!("CAST(CAST({quoted} AS DOUBLE) AS CHAR)")
     } else {
         write::rendered(engine, col, &quoted)
     })
@@ -186,9 +197,26 @@ pub fn literal(engine: Engine, col: &ColumnMeta, value: Option<&str>) -> String 
         return value.to_string();
     }
     match engine {
-        // MySQL reads a backslash in a string as an escape, unless NO_BACKSLASH_ESCAPES is
-        // set; a doubled backslash reads as one backslash either way.
-        Engine::Mysql => format!("'{}'", value.replace('\\', "\\\\").replace('\'', "''")),
+        // Written for the settings a file of these literals runs under (backslashes escape),
+        // and escaped as mysqldump escapes: the `mysql` client turns a CR LF into LF and
+        // ends a statement at a NUL, unless they are escapes.
+        Engine::Mysql => {
+            let mut out = String::with_capacity(value.len() + 2);
+            out.push('\'');
+            for ch in value.chars() {
+                match ch {
+                    '\\' => out.push_str("\\\\"),
+                    '\'' => out.push_str("''"),
+                    '\0' => out.push_str("\\0"),
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\u{1a}' => out.push_str("\\Z"),
+                    c => out.push(c),
+                }
+            }
+            out.push('\'');
+            out
+        }
         Engine::Sqlserver => format!("N'{}'", value.replace('\'', "''")),
         _ => format!("'{}'", value.replace('\'', "''")),
     }
@@ -313,7 +341,7 @@ pub fn header(engine: Engine, table: &TableRef, written_at: &str, version: &str)
     let mut out = format!(
         "-- {} — written by PuriCat {version} on {written_at}\n\
          -- Run it in the database to load the table into. It creates the table, then adds its rows.\n\n",
-        table.name.replace('\n', " ")
+        table.name.replace(['\n', '\r'], " ")
     );
     out.push_str(&settings(engine));
     out
@@ -431,7 +459,9 @@ pub fn sequence_resets(
         };
         let quoted = write::quote(engine, &col.name)?;
         out.push(format!(
-            "SELECT setval({sequence}, COALESCE(MAX({quoted}), 1), MAX({quoted}) IS NOT NULL) FROM {name};"
+            // Never backwards: a sequence already past the rows (in use, or shared) stays.
+            "SELECT setval({sequence}, GREATEST(COALESCE(MAX({quoted}), 0), COALESCE(pg_sequence_last_value({sequence}), 0), 1), \
+             MAX({quoted}) IS NOT NULL OR pg_sequence_last_value({sequence}) IS NOT NULL) FROM {name};"
         ));
     }
     Ok(out)
