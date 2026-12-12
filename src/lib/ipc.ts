@@ -77,6 +77,7 @@ import type {
   TableColumns,
   TableDefinition,
   TableInfo,
+  DatabaseCopyPlan,
   DumpStarted,
   Routine,
   TableRef,
@@ -236,7 +237,12 @@ export const ipc = {
     invoke<TableCopyPlan>("plan_table_copy", { sourceId, table, targetId, database, data }),
   tableCopyStart: (sourceId: string, table: TableRef, targetId: string, database: string, data: boolean) =>
     invoke<TableCopyStarted>("table_copy_start", { sourceId, table, targetId, database, data }),
-  tableCopyPage: (token: string, offset: number, limit: number) => invoke<number>("table_copy_page", { token, offset, limit }),
+  /** A page of a copy's rows: of its one table, or of the table at `index` of a database's copy. */
+  tableCopyPage: (token: string, offset: number, limit: number, index = 0) => invoke<number>("table_copy_page", { token, index, offset, limit }),
+  planDatabaseCopy: (sourceId: string, database: string, schema: string | null, targetId: string, targetDatabase: string, data: boolean) =>
+    invoke<DatabaseCopyPlan>("plan_database_copy", { sourceId, database, schema, targetId, targetDatabase, data }),
+  databaseCopyStart: (sourceId: string, database: string, schema: string | null, targetId: string, targetDatabase: string, data: boolean) =>
+    invoke<string>("database_copy_start", { sourceId, database, schema, targetId, targetDatabase, data }),
   tableCopyFinish: (token: string) => invoke<Unapplied[]>("table_copy_finish", { token }),
   tableCopyAbandon: (token: string) => invoke<void>("table_copy_abandon", { token }),
   listRoutines: (id: string, database: string, schema: string | null) => invoke<Routine[]>("list_routines", { id, database, schema }),

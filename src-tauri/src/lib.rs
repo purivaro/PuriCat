@@ -75,6 +75,8 @@ pub fn run() {
             commands::dump_abandon,
             commands::plan_table_copy,
             commands::table_copy_start,
+            commands::plan_database_copy,
+            commands::database_copy_start,
             commands::table_copy_page,
             commands::table_copy_finish,
             commands::table_copy_abandon,

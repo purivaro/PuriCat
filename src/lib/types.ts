@@ -474,10 +474,17 @@ export interface Routine {
 /** A SQL dump that has begun: the file was chosen, its header and definition written. */
 /** What copying a table into another database of the same kind runs there (ADR 0042). */
 export interface TableCopyPlan {
+  source: TableRef;
   target: TableRef;
   beforeRows: string[];
   afterRows: string[];
   estimatedRows: number | null;
+}
+
+/** Every table of a database (or schema) to copy, and the views a copy of tables leaves behind (ADR 0043). */
+export interface DatabaseCopyPlan {
+  tables: TableCopyPlan[];
+  leftOut: string[];
 }
 
 export interface TableCopyStarted {

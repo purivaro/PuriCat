@@ -498,6 +498,14 @@ function Schemas({ connection, database, depth, query }: Omit<ObjectsProps, "sch
                       <GitCompareArrows className="size-3.5" /> {t("compare.menu")}
                     </ContextMenu.Item>
                   )}
+                  {!schema.system && !browse && (
+                    <ContextMenu.Item
+                      className={menuItemClass}
+                      onSelect={() => useUi.getState().askDatabaseCopy({ connection, database, schema: schema.name })}
+                    >
+                      <Files className="size-3.5" /> {t("databaseCopy.menu")}
+                    </ContextMenu.Item>
+                  )}
                   {/* The server's own schemas are shown, not added to. */}
                   {!schema.system && !browse && (
                     <ContextMenu.Item className={menuItemClass} onSelect={() => useUi.getState().askNewTable({ connection, database, schema: schema.name })}>
@@ -606,6 +614,12 @@ function Databases({ connection, query }: { connection: ConnectionView; query: s
                   {!db.system && connection.engine === "mysql" && (
                     <ContextMenu.Item className={menuItemClass} onSelect={() => useUi.getState().askCompare({ connection, database: db.name, schema: null })}>
                       <GitCompareArrows className="size-3.5" /> {t("compare.menu")}
+                    </ContextMenu.Item>
+                  )}
+                  {/* On PostgreSQL a schema's tables are copied: its menu offers it. */}
+                  {!hasSchemas && !db.system && !browse && (
+                    <ContextMenu.Item className={menuItemClass} onSelect={() => useUi.getState().askDatabaseCopy({ connection, database: db.name, schema: null })}>
+                      <Files className="size-3.5" /> {t("databaseCopy.menu")}
                     </ContextMenu.Item>
                   )}
                   {/* Where a database holds its views itself; on PostgreSQL a schema does. */}
