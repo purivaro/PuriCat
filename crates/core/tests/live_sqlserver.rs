@@ -3,8 +3,8 @@
 //! `puricat_it_…` and drops it at the end. Never point it at a server that holds real data.
 //!
 //! Connecting in each TLS mode, browsing, the text of every common type, paging, the whole
-//! value of a cell, counting and cancelling a count, what this version refuses, and the
-//! errors a user sees.
+//! value of a cell, counting and cancelling a count, filtering rows, what this version
+//! refuses, and the errors a user sees.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -368,18 +368,365 @@ async fn sql_server_connects_browses_and_reads_rows() {
         .unwrap();
     assert_eq!(counted.count, 250);
 
-    // Filters are not in this version.
-    let filtered: PageRequest = serde_json::from_value(json!({
-        "offset": 0, "limit": 10,
-        "filters": [{ "column": "n", "op": "equals", "value": "1" }],
+    session.close().await;
+    drop(session);
+    drop_scratch(&t, &db).await;
+}
+
+fn filtered(offset: u64, limit: u32, filters: serde_json::Value, any: bool) -> PageRequest {
+    serde_json::from_value(json!({
+        "offset": offset, "limit": limit, "filters": filters, "matchAny": any,
     }))
-    .unwrap();
-    let refused_filter = session.fetch_rows(&events, &filtered).await;
+    .unwrap()
+}
+
+/// One condition, as the filter bar sends it.
+fn cond(column: &str, op: &str, value: &str) -> serde_json::Value {
+    json!({ "column": column, "op": op, "value": value })
+}
+
+fn range(column: &str, op: &str, values: &[&str]) -> serde_json::Value {
+    json!({ "column": column, "op": op, "values": values })
+}
+
+/// The first column of each row a filter lets through, and the count of the same filter.
+async fn through(
+    session: &Session,
+    table: &TableRef,
+    filters: serde_json::Value,
+) -> (Vec<String>, u64) {
+    let req = filtered(0, 100, filters.clone(), false);
+    let page = session
+        .fetch_rows(table, &req)
+        .await
+        .unwrap_or_else(|e| panic!("{filters}: {e}"));
+    let first: Vec<String> = page
+        .rows
+        .iter()
+        .map(|r| r[0].clone().unwrap_or_default())
+        .collect();
+    let never = AtomicBool::new(false);
+    let counted = session
+        .count_rows(table, &req.filters, false, &never)
+        .await
+        .unwrap_or_else(|e| panic!("count {filters}: {e}"))
+        .count;
+    (first, counted)
+}
+
+/// Every condition a filter offers, on the types of SQL Server: each value the grid shows
+/// finds its row, compared in the column's own type; text, `ntext` and `xml` as text; a
+/// count and a page of the same filter agree; paging goes on after the filter's values.
+#[tokio::test]
+async fn filters_find_what_the_grid_shows() {
+    let Some(t) = target() else {
+        eprintln!("skipped: PURICAT_TEST_SQLSERVER is not set");
+        return;
+    };
+    let db = make_scratch(&t).await;
+    let mut a = admin(&t).await;
+    run(&mut a, &format!("USE [{db}]")).await;
+    run(
+        &mut a,
+        "CREATE TABLE dbo.notes (id int PRIMARY KEY, plain varchar(20) NULL, wide nvarchar(40) NULL,
+           fixed char(5) NULL, old text NULL, oldn ntext NULL, doc xml NULL);
+         INSERT INTO dbo.notes VALUES
+           (1, 'a[1]', N'สวัสดี', 'ab', 'old', N'เก่า', N'<a/>'),
+           (2, 'a1', N'  ', 'cd', '', N'', N''),
+           (3, '50%_off!', NULL, NULL, NULL, NULL, NULL),
+           (4, '', N'', 'ef', 'older', N'ใหม่', N'<b>x</b>');
+         CREATE TABLE dbo.measures (id int PRIMARY KEY, f float NULL, r real NULL);
+         INSERT INTO dbo.measures VALUES
+           (1, CAST(0.1 AS float) + CAST(0.2 AS float), CAST(0.3 AS real)),
+           (2, 1234567.891, CAST(1234.567 AS real)),
+           (3, 1.5e-10, CAST(1.5e-10 AS real)),
+           (4, 1e300, CAST(3.4e38 AS real)),
+           (5, -2.5, CAST(-7.125 AS real)),
+           (6, 9007199254740993, CAST(16777217 AS real));",
+    )
+    .await;
+    drop(a);
+    let session = connect(&t, TlsMode::Require).await.expect("connects");
+    let orders = table(&db, "sales", "orders");
+
+    // Each value as the grid shows it finds its row, and only it: in the column's own type
+    // (1.5 finds 1.50, a real 0.1 is found as a real), or as shown text where the server
+    // has nothing better (geography).
+    for (column, shown) in [
+        ("id", "1"),
+        ("note", "สวัสดี 三"),
+        ("made", "2026-12-10 21:15:00.123"),
+        ("at", "2026-12-10 21:15:00.123"),
+        ("at", "2026-12-10T21:15:00.123"),
+        ("small", "2026-12-10 21:15:00"),
+        ("small", "2026-12-10T21:15:00"),
+        ("price", "12.5000"),
+        ("price", "12.5"),
+        ("ratio", "0.1"),
+        ("share", "0.1"),
+        ("amount", "1234.56"),
+        ("amount", "1234.560"),
+        ("big", "9007199254740993"),
+        ("flag", "1"),
+        ("flag", "true"),
+        ("uid", "6F9619FF-8B86-D011-B42D-00C04FC964FF"),
+        ("uid", "6f9619ff-8b86-d011-b42d-00c04fc964ff"),
+        ("day", "2026-12-10"),
+        ("clock", "21:15:00"),
+        ("offset_at", "2026-12-10 21:15:00 +07:00"),
+        ("phone", "081-234-5678"),
+        ("place", "POINT (100.5 13.75)"),
+        ("total", "25.0000"),
+    ] {
+        let (ids, count) = through(&session, &orders, json!([cond(column, "equals", shown)])).await;
+        assert_eq!(
+            (ids, count),
+            (vec!["1".to_string()], 1),
+            "{column} = {shown}"
+        );
+    }
+    // Next to the value, but not it.
+    for (column, near) in [
+        ("amount", "1234.555"),
+        ("big", "9007199254740992"),
+        ("at", "2026-12-10 21:15:00.120"),
+        ("share", "0.10001"),
+    ] {
+        let (ids, count) = through(&session, &orders, json!([cond(column, "equals", near)])).await;
+        assert_eq!((ids.len(), count), (0, 0), "{column} = {near}");
+    }
+    // "Is not" keeps the rows that hold nothing there.
+    let (ids, count) = through(
+        &session,
+        &orders,
+        json!([cond("made", "notEquals", "2026-12-10 21:15:00.123")]),
+    )
+    .await;
+    assert_eq!((ids, count), (vec!["2".to_string()], 1));
+    // Past what the column holds is a comparison, not an overflow.
+    let (ids, _) = through(
+        &session,
+        &orders,
+        json!([cond("id", "less", "99999999999")]),
+    )
+    .await;
+    assert_eq!(ids, ["1", "2"]);
+    let (ids, _) = through(
+        &session,
+        &orders,
+        json!([cond("amount", "greater", "99999999999999999999")]),
+    )
+    .await;
+    assert!(ids.is_empty());
+    let (ids, _) = through(
+        &session,
+        &orders,
+        json!([cond("amount", "greaterOrEqual", "1234.56")]),
+    )
+    .await;
+    assert_eq!(ids, ["1"]);
+    let (ids, _) = through(
+        &session,
+        &orders,
+        json!([cond("day", "lessOrEqual", "2026-12-09")]),
+    )
+    .await;
+    assert!(ids.is_empty());
+    let (ids, _) = through(
+        &session,
+        &orders,
+        json!([range(
+            "at",
+            "between",
+            &["2026-12-10", "2026-12-10T23:59:59"]
+        )]),
+    )
+    .await;
+    assert_eq!(ids, ["1"]);
+    let (ids, _) = through(
+        &session,
+        &orders,
+        json!([range("note", "in", &["two", "สวัสดี 三"])]),
+    )
+    .await;
+    assert_eq!(ids, ["1", "2"]);
+    // Parts of what the grid shows, numbers and keys included.
+    for (column, op, part, expected) in [
+        ("note", "contains", "วัส", "1"),
+        ("phone", "startsWith", "081", "1"),
+        ("id", "endsWith", "2", "2"),
+        ("price", "contains", "12.5", "1"),
+        ("place", "contains", "100.5", "1"),
+        ("uid", "contains", "8b86", "1"),
+        ("at", "startsWith", "2026-12-10 21", "1"),
+    ] {
+        let (ids, count) = through(&session, &orders, json!([cond(column, op, part)])).await;
+        assert_eq!(
+            (ids, count),
+            (vec![expected.to_string()], 1),
+            "{column} {op} {part}"
+        );
+    }
+
+    // Refused before the server sees it, with a reason.
+    for (column, op, value) in [
+        ("ratio", "contains", "1"),
+        ("id", "equals", "1.5"),
+        ("flag", "equals", "2"),
+        ("raw", "equals", "0x0A0B0C"),
+        ("place", "greater", "P"),
+        ("uid", "isEmpty", ""),
+    ] {
+        let refused = session
+            .fetch_rows(
+                &orders,
+                &filtered(0, 10, json!([cond(column, op, value)]), false),
+            )
+            .await;
+        assert!(
+            matches!(refused, Err(Error::Invalid(_))),
+            "{column} {op} {value}"
+        );
+    }
+    // A date the server cannot read is the server's to refuse, in its own words.
+    let unread = session
+        .fetch_rows(
+            &orders,
+            &filtered(0, 10, json!([cond("day", "equals", "10/12/2026x")]), false),
+        )
+        .await;
     assert!(
-        matches!(refused_filter, Err(Error::Unsupported(_))),
+        matches!(unread, Err(Error::Database(_))),
         "{:?}",
-        refused_filter.err()
+        unread.err()
     );
+    // NULL tests work on every column, binary ones too.
+    let (ids, _) = through(
+        &session,
+        &orders,
+        json!([{ "column": "raw", "op": "isNull" }]),
+    )
+    .await;
+    assert_eq!(ids, ["2"]);
+    let (ids, _) = through(
+        &session,
+        &orders,
+        json!([{ "column": "rv", "op": "isNotNull" }]),
+    )
+    .await;
+    assert_eq!(ids, ["1", "2"]);
+
+    // Approximate numbers: the text the grid writes for each value, read back by the server,
+    // finds that row and only it ("Filter by this value" on a float or a real).
+    let measures = table(&db, "dbo", "measures");
+    let all = session.fetch_rows(&measures, &page(0, 100)).await.unwrap();
+    assert_eq!(all.rows.len(), 6);
+    for row in &all.rows {
+        let id = row[0].clone().unwrap();
+        for (i, column) in [(1, "f"), (2, "r")] {
+            let shown = row[i].clone().unwrap();
+            let (ids, count) =
+                through(&session, &measures, json!([cond(column, "equals", &shown)])).await;
+            assert_eq!((ids, count), (vec![id.clone()], 1), "{column} = {shown}");
+        }
+    }
+    let (ids, _) = through(
+        &session,
+        &measures,
+        json!([cond("f", "greaterOrEqual", "0.3")]),
+    )
+    .await;
+    assert_eq!(
+        ids,
+        ["1", "2", "4", "6"],
+        "0.1 + 0.2 is a little more than 0.3"
+    );
+
+    // Text, `text`, `ntext` and `xml`: what LIKE would take for a wildcard is a character.
+    let notes = table(&db, "dbo", "notes");
+    for (filters, expected) in [
+        (json!([cond("plain", "contains", "a[1]")]), vec!["1"]),
+        (json!([cond("plain", "contains", "%_off!")]), vec!["3"]),
+        (json!([cond("plain", "startsWith", "a")]), vec!["1", "2"]),
+        (json!([cond("old", "equals", "old")]), vec!["1"]),
+        (json!([cond("old", "greater", "old")]), vec!["4"]),
+        (json!([cond("oldn", "equals", "เก่า")]), vec!["1"]),
+        (json!([cond("oldn", "contains", "ใหม่")]), vec!["4"]),
+        // The column's collation decides: under a linguistic one a Thai consonant and its
+        // tone mark are one unit, so "ใหม" is not found inside "ใหม่" (CHARINDEX agrees).
+        (json!([cond("oldn", "contains", "ใหม")]), vec![]),
+        (json!([cond("doc", "equals", "<a/>")]), vec!["1"]),
+        (json!([cond("doc", "contains", "x")]), vec!["4"]),
+        (json!([cond("fixed", "equals", "ab")]), vec!["1"]),
+        // Empty is no characters at all: spaces alone are not empty, nor is NULL.
+        (json!([{ "column": "wide", "op": "isEmpty" }]), vec!["4"]),
+        (
+            json!([{ "column": "plain", "op": "isNotEmpty" }]),
+            vec!["1", "2", "3"],
+        ),
+        (json!([{ "column": "old", "op": "isEmpty" }]), vec!["2"]),
+        (json!([{ "column": "oldn", "op": "isEmpty" }]), vec!["2"]),
+        (json!([{ "column": "doc", "op": "isEmpty" }]), vec!["2"]),
+        (
+            json!([{ "column": "doc", "op": "isNotEmpty" }]),
+            vec!["1", "4"],
+        ),
+        // "Is not" and "does not contain" keep NULL.
+        (
+            json!([cond("wide", "notEquals", "สวัสดี")]),
+            vec!["2", "3", "4"],
+        ),
+        (
+            json!([cond("doc", "notContains", "a")]),
+            vec!["2", "3", "4"],
+        ),
+        (
+            json!([range("oldn", "notIn", &["เก่า"])]),
+            vec!["2", "3", "4"],
+        ),
+    ] {
+        let (ids, count) = through(&session, &notes, filters.clone()).await;
+        assert_eq!(ids, expected, "{filters}");
+        assert_eq!(count as usize, expected.len(), "count {filters}");
+    }
+
+    // A filtered count, and pages of a filtered table: the page's own values come after
+    // the filter's.
+    let events = table(&db, "dbo", "events");
+    let never = AtomicBool::new(false);
+    let few = json!([cond("n", "lessOrEqual", "10")]);
+    let counted = session
+        .count_rows(&events, &filtered(0, 1, few, false).filters, false, &never)
+        .await
+        .unwrap();
+    assert_eq!(counted.count, 10);
+    let many = json!([cond("n", "greater", "100"), cond("label", "equals", "e")]);
+    let first = session
+        .fetch_rows(&events, &filtered(0, 100, many.clone(), false))
+        .await
+        .unwrap();
+    assert!(first.has_more);
+    assert_eq!(first.rows.len(), 100);
+    let last = session
+        .fetch_rows(&events, &filtered(100, 100, many, false))
+        .await
+        .unwrap();
+    assert!(!last.has_more);
+    assert_eq!(last.rows.len(), 50);
+    // Any one of them.
+    let either = filtered(
+        0,
+        10,
+        json!([cond("n", "equals", "1"), cond("n", "equals", "250")]),
+        true,
+    );
+    let page = session.fetch_rows(&events, &either).await.unwrap();
+    assert_eq!(page.rows.len(), 2);
+    let counted = session
+        .count_rows(&events, &either.filters, true, &never)
+        .await
+        .unwrap();
+    assert_eq!(counted.count, 2);
 
     session.close().await;
     drop(session);

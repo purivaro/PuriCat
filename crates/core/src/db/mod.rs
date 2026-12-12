@@ -1257,8 +1257,7 @@ impl Session {
             Session::MySql(s) => s.select_page(table, &meta, &filter, &order, req).await?,
             Session::Postgres(s) => s.select_page(table, &meta, &filter, &order, req).await?,
             Session::Sqlite(s) => s.select_page(table, &meta, &filter, &order, req).await?,
-            // Filters are refused for SQL Server by `where_clause`.
-            Session::SqlServer(s) => s.select_page(table, &meta, &order, req).await?,
+            Session::SqlServer(s) => s.select_page(table, &meta, &filter, &order, req).await?,
         };
         Ok(finish_page(meta, raw, order, req, started))
     }
@@ -1283,7 +1282,7 @@ impl Session {
         let filter = filter::where_clause(engine, &meta, filters, match_any)?;
         if let Session::SqlServer(s) = self {
             return Ok(RowCount {
-                count: s.count(table, stop).await?,
+                count: s.count(table, &filter, stop).await?,
                 elapsed_ms: started.elapsed().as_millis() as u64,
             });
         }

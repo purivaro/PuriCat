@@ -3062,13 +3062,12 @@
       if (menus.schema.join() !== "Refresh") throw new Error(`the schema's menu: ${menus.schema}`);
       if (menus.database.join() !== "New query,Open SQL file…,Copy name,Refresh") throw new Error(`the database's menu: ${menus.database}`);
 
-      // Rows, read only, with no filter to offer.
+      // Rows, read only.
       await click(inMs("orders"), "orders on SQL Server");
       await waitFor(() => activePanel()?.textContent.includes("Shop on SQL Server") && gridCells().includes("SO-20001"), "rows from SQL Server", 20000);
       const msFirstRow = gridCells();
       if (!msFirstRow.includes("สมชาย ใจดี") || !msFirstRow.includes("1250.00") || !msFirstRow.includes("2026-12-01 09:30:00")) throw new Error(`the first row: ${msFirstRow}`);
       if (editState() !== "read-only") throw new Error(`a SQL Server table is ${editState()}`);
-      if (document.querySelector(`${panelSel} [data-filter-toggle]`)) throw new Error("a filter is offered on SQL Server");
       await stage("sqlserver-browse", { tree, menus, firstRow: msFirstRow, footer: footer() });
 
       // A shortened cell, whole: read by the row's key.
@@ -3081,6 +3080,38 @@
       await stage("sqlserver-cell", { shortened, whole: msBox.value.length, where: document.querySelector("[data-cell-dialog] [data-cell-where]")?.textContent.trim() });
       await key("Escape");
       await waitFor(() => all("[data-cell-dialog]").every((d) => d.dataset.state === "closed"), "the SQL Server cell closed");
+
+      // Filters: a decimal compared as a number, a Thai name found by a part of it, both
+      // holding; a value a bit cannot hold refused with the reason; a cell's own value.
+      const MS_CODE = 1;
+      const msCodes = () => columnCells(MS_CODE);
+      await click(await waitFor(() => document.querySelector(`${panelSel} [data-filter-toggle]`), "the filter button on SQL Server"), "filter on SQL Server");
+      await waitFor(filterBar, "the filter bar on SQL Server");
+      await condition(0, "total", "greater", "1000");
+      const msOffered = [...filterRows()[0].querySelectorAll("select")[1].options].map((o) => o.value);
+      filterRows()[0].querySelector("input").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+      await waitFor(() => footer()?.includes("1 condition applied") && msCodes().join() === "SO-20001,SO-20003", "orders over 1,000 on SQL Server", 15000);
+      await click(panelButton("Add condition"), "add a condition on SQL Server");
+      await condition(1, "customer", "contains", "ใจ");
+      await click(panelButton("Apply"), "apply on SQL Server");
+      await waitFor(() => filterCount() === "2" && msCodes().join() === "SO-20001", "both conditions on SQL Server", 15000);
+      const msFiltered = { offered: msOffered, codes: msCodes(), footer: footer() };
+      await click(all(`${panelSel} button`).filter((b) => b.textContent.trim() === "Clear filter").pop(), "clear the SQL Server filter");
+      await waitFor(() => filterCount() === "0" && msCodes().length === 3, "every SQL Server order again");
+      await condition(0, "paid", "equals", "2");
+      await click(panelButton("Apply"), "apply a bit that cannot be");
+      await waitFor(() => activePanel().textContent.includes("Could not load the table"), "the refusal on SQL Server");
+      const msRefusal = all(`${panelSel} *`).find((e) => e.children.length === 0 && e.textContent.includes("1, 0, true or false"))?.textContent.trim();
+      if (!msRefusal) throw new Error("the reason a SQL Server filter was refused is not shown");
+      await click(all(`${panelSel} button`).filter((b) => b.textContent.trim() === "Clear filter").pop(), "clear after the refusal");
+      await waitFor(() => filterCount() === "0" && msCodes().length === 3, "SQL Server orders after the refusal");
+      await selectCell(1, MS_CODE);
+      await rightClick(cellAt(1, MS_CODE));
+      await click(await waitFor(() => menuItem("Filter by this value"), "a SQL Server cell's menu"), "filter by this SQL Server value");
+      await waitFor(() => filterCount() === "1" && msCodes().join() === "SO-20002", "the SQL Server filter from a cell", 15000);
+      await stage("sqlserver-filter", { ...msFiltered, refusal: msRefusal, fromCell: msCodes() });
+      await click(all(`${panelSel} button`).filter((b) => b.textContent.trim() === "Clear filter").pop(), "clear the cell's filter");
+      await waitFor(() => filterCount() === "0" && msCodes().length === 3, "every SQL Server order, at the end");
 
       // A query tab on the database, from its menu: T-SQL runs batch by batch, split at GO,
       // and what the server printed sits beside the batch that printed it.

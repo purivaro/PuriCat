@@ -34,10 +34,10 @@ SQLite has its own section, "SQLite — a database file", further down: what app
 | Describe table (columns, types, defaults, primary key, generated flag) | Implemented & verified | Implemented & verified | Implemented & verified |
 | Browse rows: page, sort | Implemented & verified | Implemented & verified | Implemented & verified |
 | Browse rows of a view | Implemented & verified | Implemented & verified | Implemented & verified |
-| Filter rows by conditions on columns (see "Row filter") | Implemented & verified | Implemented & verified | Not in this version (refused) |
+| Filter rows by conditions on columns (see "Row filter") | Implemented & verified | Implemented & verified | Implemented & verified (live test; E2E), each value in a type of SQL Server's own (see "SQL Server — row filters") |
 | Composite primary keys, names needing quotes | Implemented & verified | Implemented & verified | Implemented & verified for a composite key (`datetime` and `varchar`); quoting of names unit-tested only |
 | One cell read whole, by the row's primary key (a value the page shows shortened) | Implemented & verified | Implemented & verified | Implemented & verified |
-| Exact row count, asked for by the user and stoppable (of the table, or of the rows a filter leaves) | Implemented & verified | Implemented & verified | Implemented & verified (of the table; stopped while blocked by a lock, the session usable afterwards. Whether the stopped connection itself is reused is not asserted: with the published driver it was dropped, and since the patched cancel of [ADR 0034](docs/adr/0034-sql-server-query-tab.md) it is returned, by the code) |
+| Exact row count, asked for by the user and stoppable (of the table, or of the rows a filter leaves) | Implemented & verified | Implemented & verified | Implemented & verified (of the table, and of the rows a filter leaves; stopped while blocked by a lock, the session usable afterwards. Whether the stopped connection itself is reused is not asserted: with the published driver it was dropped, and since the patched cancel of [ADR 0034](docs/adr/0034-sql-server-query-tab.md) it is returned, by the code) |
 | Keyset pagination | Planned (Phase 2b) | Planned (Phase 2b) | Planned (Phase 2b) |
 | Cancellation of browse and catalogue queries; reconnect of the pooled session | Planned (Phase 2b) | Planned (Phase 2b) | Planned (Phase 2b) |
 | Edit rows of a table with a primary key (UPDATE by complete key) | Implemented & verified | Implemented & verified | Planned (Phase 3) |
@@ -158,7 +158,7 @@ The tables above describe the browse path, where PuriCat writes the `SELECT`. In
 
 ## Row filter
 
-A table tab can be narrowed with conditions on its columns. A row must meet all of them or — with two conditions or more and "Match: any" — any one. The conditions become one `WHERE` clause in the page query. Every value is a bind parameter, and a column name must exist in the table's metadata before it is quoted (`db::filter`).
+A table tab can be narrowed with conditions on its columns. A row must meet all of them or — with two conditions or more and "Match: any" — any one. The conditions become one `WHERE` clause in the page query. Every value is a bind parameter, and a column name must exist in the table's metadata before it is quoted (`db::filter`). SQLite and SQL Server compare in ways of their own: see "SQLite — a database file" and "SQL Server — row filters".
 
 | Condition | MySQL | PostgreSQL |
 |---|---|---|
@@ -714,7 +714,7 @@ The same operators as the other engines, with "all" or "any" of the conditions a
 
 ## SQL Server — browsing ([ADR 0032](docs/adr/0032-sql-server.md))
 
-Connect (directly or through an SSH tunnel), browse databases, schemas, tables and views, read pages of rows, read one cell whole, count a table. Verified against SQL Server 2022 on Linux in a local container, in the backend and through the window. Query tabs came next (see "SQL Server — query tabs" below). Nothing else: the backend refuses the rest as not available for SQL Server yet, and the UI hides it for a SQL Server connection.
+Connect (directly or through an SSH tunnel), browse databases, schemas, tables and views, read pages of rows, read one cell whole, count a table. Verified against SQL Server 2022 on Linux in a local container, in the backend and through the window. Query tabs came next, and then row filters (see "SQL Server — query tabs" and "SQL Server — row filters" below). Nothing else: the backend refuses the rest as not available for SQL Server yet, and the UI hides it for a SQL Server connection.
 
 **Connecting.**
 
@@ -758,13 +758,39 @@ Text outside the BMP (emoji) is shown as stored; half of one — where the serve
 
 A table without a primary key, and a view, are paged in the server's own order (`ORDER BY (SELECT NULL)`) unless a column is sorted; such a page is not stable while rows change. A cell is read whole by the row's primary key, each part of the key turned back into its own type.
 
-**Not in this version:** row filters, editing, Smart Paste and imports, schema changes, definitions, indexes and keys in the tree, structure compare, server sessions, users, find in database, backups, and the AI assistant's access. Planned, each with its own record:
+**Not in this version:** editing, Smart Paste and imports, schema changes, definitions, indexes and keys in the tree, structure compare, server sessions, users, find in database, backups, and the AI assistant's access. Planned, each with its own record:
 
 - The write path and Smart Paste will match rows first and run plain `INSERT` and `UPDATE` statements; `MERGE` will not be used blindly ([ADR 0014](docs/adr/0014-smart-paste-match-then-write.md)).
 - Backups: `BACKUP DATABASE` writes to a path on the server, not the client ([BACKUP_RESTORE.md](BACKUP_RESTORE.md)).
 
 **Integrated authentication.** Windows integrated authentication from macOS is only plausible through Kerberos/GSSAPI with a ticket obtained by `kinit` on a machine that can reach the domain's KDC. This is unverified with any driver. Until tested, the only SQL Server authentication PuriCat will claim is SQL login (user name and password). Microsoft Entra ID authentication has not been evaluated.
 
+
+## SQL Server — row filters ([ADR 0035](docs/adr/0035-sql-server-row-filters.md))
+
+The filter bar, ⌘F and "Filter by this value" work on SQL Server tables and views, with the operators of "Row filter" above. Values are bound as `@P1`, `@P2`, …, and the page's offset and size come after them. "Count matches" sends the same clause and stops as the table's count does. Each value is converted to a type the column compares with exactly, wider than the column's own, so that a value past the column's range is compared rather than overflowed:
+
+| Column | Compared with |
+|---|---|
+| `tinyint`, `smallint`, `int`, `bigint` | `CONVERT(bigint, @Pn)`. A value that is not a whole number written in digits is refused before anything is sent |
+| `decimal`, `numeric`, `money`, `smallmoney` | `CONVERT(decimal(38,k), @Pn)`, k being the decimal places written: `1.5` finds `1.50`, `1.555` does not find `1.56`. An exponent is refused |
+| `float`, `real` | `CONVERT(float, @Pn)`, `CONVERT(real, @Pn)`: the grid's `0.1` finds the stored 0.1 of either |
+| `bit` | `CONVERT(bit, @Pn)` for `1`, `0`, `true` or `false`; anything else is refused |
+| `datetime`, `smalldatetime` | Style 121 / 120 (`2026-12-10 21:15:00.123`, `2026-12-10`), or 126 when a `T` separates date and time. Never the session's language |
+| `date`, `time`, `datetime2`, `datetimeoffset`, `uniqueidentifier` | `CONVERT(<type>, @Pn)`, at the type's full precision. A GUID in either case |
+| `char`, `varchar`, `nchar`, `nvarchar`, an alias type of these | The value itself |
+| `text`, `ntext`, `xml`, `geography`, `geometry`, `hierarchyid`, `sql_variant`, `json` | Not converted: the column is compared as the text the grid shows, whole (`CONVERT(nvarchar(max), col)`, or `col.ToString()`) |
+
+- **≠, is not one of, does not contain** keep NULL rows with `(… OR col IS NULL)`; `IS DISTINCT FROM` exists only since SQL Server 2022.
+- **contains, starts with, ends with**: `LIKE … ESCAPE '!'`, with `[` taken literally as well as `%`, `_` and `!`. A text column (`text` and `ntext` included) is searched as itself; `xml` and any other type as the text the grid shows. Refused on `float` and `real`: the server writes 1234567.891 as `1.23457e+006`, not as the grid does, and the bar does not offer them there.
+- **is empty, is not empty**: `DATALENGTH(…) = 0` / `> 0`, so a text of spaces alone is not empty (`=` would pad it) and an empty `xml` value is. Not on a `uniqueidentifier`, which holds no text; the bar does not offer it there.
+- `>`, `<` and "is between" on `geography`, `geometry`, `hierarchyid`, `sql_variant` and `json`: refused, as on the other engines for such types. Binary types and `rowversion` take NULL tests only.
+- **The collation decides** case, accents, trailing spaces and Thai, as for any query on the column. Under case-insensitive collations `abc` finds `ABC`, and `=` ignores trailing spaces. Under most collations tried a Thai consonant and its tone mark are one unit, so "contains ใหม" does not find `ใหม่` (`CHARINDEX` agrees): `SQL_Latin1_General_CP1_CI_AS`, `Thai_CI_AS`, `Thai_100_CI_AI`, `Latin1_General_100_CI_AI`, `Latin1_General_CS_AS`, `Latin1_General_100_CI_AS_SC_UTF8`. `Thai_CI_AI` and the binary collations find it. Search with whole characters, or use a query tab with a binary `COLLATE`.
+- `char(n)` pads its value with spaces, as the grid shows. "Ends with" sees the padding ("ends with b" does not find `ab   `), and "is empty" never holds for it.
+- **Indexes** (a table of 20,000 rows, `SQL_Latin1_General_CP1_CI_AS`, the plans the server ran): `=` on an `int` key, a `decimal` and an `nvarchar` column seeks its index, the wider types of the value notwithstanding. `=` on a `varchar` column scans it: the column is compared with a Unicode value, and under a SQL collation the server converts the column. Under a Windows collation it may seek; not tried. Text searches and comparisons of shown text use no index.
+- A date, time or GUID the server cannot read is refused by the server, and its message is shown.
+
+Verified on SQL Server 2022 on Linux, `SQL_Latin1_General_CP1_CI_AS`: a live test of the conditions above on every type in the table except `smallmoney`, `numeric`, `tinyint`, `smallint`, `nchar`, `sysname`, `geometry`, `hierarchyid`, `sql_variant` and `json` (those take the same paths, untested), most conditions also counted and the count matching the page; the text the grid writes for six `float` and six `real` values (`0.1 + 0.2`, `1e300`, 2^53 + 1, `3.4e38` among them), read back, finding each one's row and only it; a filtered count of 250 rows, paging after a filter, and "any" of two conditions. Through the window, an end-to-end stage: two conditions, the refusal of a bad `bit`, "Filter by this value". Not tried: columns of another collation (collations were tried on expressions only), another release, a table much larger than 20,000 rows.
 
 ## SQL Server — query tabs ([ADR 0034](docs/adr/0034-sql-server-query-tab.md))
 

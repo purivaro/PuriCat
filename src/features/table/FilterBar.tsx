@@ -4,13 +4,13 @@ import { useTranslation } from "react-i18next";
 
 import { Button, IconButton, Segmented } from "../../components/ui/primitives";
 import { cn } from "../../lib/cn";
-import type { ColumnMeta, RowFilter } from "../../lib/types";
+import type { ColumnMeta, Engine, RowFilter } from "../../lib/types";
 import {
   type Draft,
   formatValues,
   MAX_VALUES,
   newDraft,
-  opsFor,
+  opsForColumn,
   parseValues,
   sameFilters,
   takesList,
@@ -31,6 +31,8 @@ const fieldClass = cn(
 
 interface Props {
   columns: ColumnMeta[];
+  /** Some operators depend on how the engine renders a type (`opsForColumn`). */
+  engine?: Engine;
   /** The conditions the rows on screen were loaded with. */
   applied: RowFilter[];
   /** Whether those rows had to meet any one of them, instead of all. */
@@ -50,10 +52,10 @@ interface Props {
  * conditions are sent on Enter or "Apply", and the bar says when what it shows is not
  * what the grid was loaded with.
  */
-export function FilterBar({ columns, applied, appliedAny, onApply, onClose, locked, suggested, focusSignal }: Props) {
+export function FilterBar({ columns, engine, applied, appliedAny, onApply, onClose, locked, suggested, focusSignal }: Props) {
   const { t } = useTranslation();
   const root = useRef<HTMLDivElement>(null);
-  const blank = () => newDraft(columns.find((c) => c.name === suggested) ?? columns[0]!);
+  const blank = () => newDraft(columns.find((c) => c.name === suggested) ?? columns[0]!, engine);
   const [drafts, setDrafts] = useState<Draft[]>(() => (applied.length > 0 ? toDrafts(applied) : [blank()]));
   const [any, setAny] = useState(appliedAny);
 
@@ -113,7 +115,7 @@ export function FilterBar({ columns, applied, appliedAny, onApply, onClose, lock
     <div ref={root} data-filter-bar onKeyDown={onKeyDown} className="flex shrink-0 flex-col gap-1.5 border-b border-border bg-sunken/50 px-3 py-2">
       {drafts.map((d, i) => {
         const column = columns.find((c) => c.name === d.column);
-        const ops = column ? opsFor(column.kind) : [d.op];
+        const ops = column ? opsForColumn(column, engine) : [d.op];
         const listed = takesList(d.op) ? parseValues(d.value).length : 0;
         const dim = d.off && "opacity-45";
         return (
@@ -141,7 +143,7 @@ export function FilterBar({ columns, applied, appliedAny, onApply, onClose, lock
               disabled={locked}
               onChange={(e) => {
                 const picked = columns.find((c) => c.name === e.target.value);
-                if (picked) update(d.id, (x) => withColumn(x, picked));
+                if (picked) update(d.id, (x) => withColumn(x, picked, engine));
               }}
               className={cn(fieldClass, "w-48 font-medium", dim)}
             >
