@@ -33,7 +33,7 @@ Done:
 - MySQL and PostgreSQL adapters with capability flags.
 - Credentials in the OS credential store; TLS options; server-enforced read-only sessions.
 - Several concurrent connections with pooling limits and idle timeout.
-- Explorer with lazy metadata (databases, schemas, tables, views).
+- Explorer with lazy metadata (databases, schemas, tables, views). Since 2026-12-12, connection groups and colours ([ADR 0037](docs/adr/0037-connection-groups-and-colours.md)).
 - Table browsing with exact values, paging and sorting; structure view.
 
 ### Phase 2b — remaining

@@ -17,7 +17,7 @@ Labels used across the docs:
 | Shell | Tauri window, custom title bar, resizable explorer / workspace / AI panels, multi-tab workspace | Implemented & verified (E2E) |
 | Shell | Light / dark / system theme, English and Thai, command palette | Implemented & verified (E2E) |
 | Shell | Keyboard shortcuts other than the palette, explorer filter and arrow-key navigation, panel and column resize | Implemented, not yet verified (no automated test) |
-| Connections | Create, edit, test, duplicate, favorite, tag, environment label, delete with confirmation | Implemented & verified (create, test, duplicate, delete in E2E); edit, favorite and tags not covered by a test |
+| Connections | Create, edit, test, duplicate, favorite, tag, environment label, delete with confirmation. Groups (folders of the explorer: from the connection's menu or dialog, folded and kept so, renamed or ungrouped from their own menu) and one of nine colours, shown in the tree, on the connection's tabs and in the title bar ([ADR 0037](docs/adr/0037-connection-groups-and-colours.md)) | Implemented & verified (create, test, duplicate, delete in E2E; groups and colours in E2E: a new group, a second connection joining it, fold, rename, a colour in the tree, the tab and the title bar, the dialog showing both, ungroup, the session left open; unit tests of the profile's fields, of what counts as cosmetic, and of the layout); edit, favorite and tags not covered by a test |
 | Connections | Passwords in the OS credential store (macOS Keychain) | Implemented & verified (Keychain round trip) |
 | Connections | Windows Credential Manager | Implemented, not yet verified |
 | Engines | MySQL: connect, list databases / tables / views, describe, browse | Implemented & verified (MySQL 9.3.0) |
