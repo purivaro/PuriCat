@@ -546,6 +546,35 @@
     await madeSql("DROP TABLE e2e_scratch");
     log.push({ stage: "table-dump-loaded", dumpLoaded });
 
+    // Copy table to…: the same table made in another database of the server, its rows with
+    // it; what will run there is shown first, and the table's own database is not offered
+    await tableMenu("Demo MySQL", "e2e_scratch", "Copy table to…");
+    const copyForm = () => tableDialog("copyTable");
+    const intoSelect = await waitFor(
+      () => copyForm()?.querySelector('[data-table-copy-database] option[value="puricat_e2e_made"]') && copyForm().querySelector("[data-table-copy-database]"),
+      "the databases to copy into",
+      20000,
+    );
+    const copyOffered = [...intoSelect.options].map((o) => o.value).filter(Boolean);
+    if (copyOffered.includes("puricat_e2e")) throw new Error(`the table's own database was offered: ${copyOffered}`);
+    await setChoice(intoSelect, "puricat_e2e_made");
+    const copyPlan = await waitFor(() => copyForm()?.querySelector("[data-table-copy-plan]")?.textContent, "what the copy will run", 20000);
+    if (!copyPlan.startsWith("CREATE TABLE `e2e_scratch` (") || !copyPlan.includes("-- then its rows")) throw new Error(`the copy's plan: ${copyPlan}`);
+    await stage("table-copy-plan", { copyOffered, copyPlan: copyPlan.slice(0, 160) });
+    await click(tableButton("Copy table"), "copy the table");
+    const copyDone = await waitFor(() => copyForm()?.querySelector("[data-table-copy-done]")?.textContent.trim(), "the table copied", 30000);
+    if (copyDone !== "“e2e_scratch” is in puricat_e2e_made with 2 rows.") throw new Error(`the copy: ${copyDone}`);
+    if (copyForm().querySelector("[data-table-copy-unapplied]")) throw new Error("a statement after the rows was refused");
+    const copiedRows = (await madeSql("SELECT id, note FROM e2e_scratch ORDER BY id")).statements[0].results[0].rows.map((r) => r.join(" "));
+    if (copiedRows.join() !== "1 หนึ่ง,2 two") throw new Error(`the copied rows: ${copiedRows}`);
+    await stage("table-copy", { copyDone, copiedRows });
+    await click(tableButton("Close"), "close the copy");
+    await waitFor(() => !tableDialog(), "copy dialog to close");
+    // The copy goes again, so that the later stages find one e2e_scratch in the explorer.
+    await madeSql("DROP TABLE e2e_scratch");
+    await dbMenu("Demo MySQL", "puricat_e2e_made", "Refresh");
+    await waitFor(() => treeRows("e2e_scratch").length === 1, "one e2e_scratch in the explorer again", 15000);
+
     // Rename: nothing to run until the name differs, then the exact statement
     await tableMenu("Demo MySQL", "e2e_scratch", "Rename…");
     await waitFor(() => tableDialog("rename") && field("New name").value === "e2e_scratch", "the rename form");
