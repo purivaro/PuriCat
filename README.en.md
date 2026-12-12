@@ -116,6 +116,10 @@ Turn on *Connect through an SSH server* in a connection and give the server: a h
 
 Connect to SQL Server 2012 or later with a SQL Server login, directly or through SSH, and browse its databases, schemas, tables and views: rows page by page, sorted, filtered with the conditions of the other engines (each value compared in the column's own type, so `1.5` finds `1.50`), a long value in full, an exact count, and the definition of a table or a view (a view's own text; a table's put together by PuriCat from the catalogue, with its keys, foreign keys, indexes and triggers, and what the account may not read marked). Query tabs run T-SQL: the script is split into batches at `GO` lines and sent batch by batch, as SQL Server's own tools do; `PRINT` output and every error with its line in the script are shown; a batch that changes more rows than the connection allows is rolled back first, as on MySQL and PostgreSQL; and Stop works. Editing in the grid and the other tools come later, and the menus offer only what works. SQL Server has no read-only session for PuriCat to ask for, so where nothing should change, use an account that can only read, such as a member of `db_datareader`. [What works for SQL Server, and its limits](DATABASE_COMPATIBILITY.md#sql-server--browsing-adr-0032) · [query tabs on SQL Server](DATABASE_COMPATIBILITY.md#sql-server--query-tabs-adr-0034) · [filters on SQL Server](DATABASE_COMPATIBILITY.md#sql-server--row-filters-adr-0035) · [definitions on SQL Server](DATABASE_COMPATIBILITY.md#sql-server--definitions-adr-0036).
 
+### Groups and colours for connections
+
+Connections can be put in groups (folders of the explorer, which fold and stay folded) and given one of nine colours, shown beside the name, on the connection's tabs and in the title bar. Both are set from the connection's menu or its dialog, and neither closes an open connection.
+
 ### English and Thai, light and dark
 
 ![The same screen in Thai with the dark theme](docs/images/thai-dark.png)

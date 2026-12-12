@@ -8,7 +8,7 @@ import { useLink, waitingProposals } from "../../stores/link";
 import { type ThemeChoice, useSettings } from "../../stores/settings";
 import { useUi } from "../../stores/ui";
 import { useWorkspace } from "../../stores/workspace";
-import { BrandMark, EngineTag, EnvBadge } from "../Brand";
+import { BrandMark, ColorSwatch, EngineTag, EnvBadge } from "../Brand";
 import { IconButton, menuContentClass, menuItemClass } from "../ui/primitives";
 
 const THEMES: { value: ThemeChoice; icon: typeof Sun; key: string }[] = [
@@ -31,6 +31,7 @@ function ActiveConnection() {
   return (
     <div className="flex h-7 max-w-64 items-center gap-1.5 rounded-lg border border-border bg-surface pr-2 pl-1 text-xs">
       <EngineTag engine={connection.engine} />
+      <ColorSwatch color={connection.color} />
       <span className="truncate font-medium">{connection.name}</span>
       <EnvBadge environment={connection.environment} />
       {/* Shown only when the server itself confirms that the session rejects writes. */}

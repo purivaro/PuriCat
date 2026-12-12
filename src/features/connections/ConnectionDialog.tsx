@@ -1,13 +1,14 @@
-import { CircleAlert, CircleCheck, Eye, EyeOff, FolderOpen, Info, KeyRound, Lock, LockOpen, Network, Star, TriangleAlert, X } from "lucide-react";
+import { Ban, CircleAlert, CircleCheck, Eye, EyeOff, FolderOpen, Info, KeyRound, Lock, LockOpen, Network, Star, TriangleAlert, X } from "lucide-react";
 import { Dialog } from "radix-ui";
 import { type FormEvent, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
-import { EngineTag } from "../../components/Brand";
+import { ColorSwatch, EngineTag } from "../../components/Brand";
 import { Button, Field, IconButton, Input, inputClass, Segmented, Switch } from "../../components/ui/primitives";
 import { cn } from "../../lib/cn";
 import { fileName } from "../../lib/connection";
+import { cleanGroup, COLOR_ORDER, groupNames, MAX_GROUP_CHARS } from "../../lib/connectionGroups";
 import { errorMessage, ipc, toAppError } from "../../lib/ipc";
 import type { ConnectionProfile, ConnectionView, Engine, Environment, PasswordChange, ServerInfo, SshTunnel, TlsMode } from "../../lib/types";
 import { useConnections } from "../../stores/connections";
@@ -45,6 +46,8 @@ function blank(): ConnectionProfile {
     readOnly: false,
     favorite: false,
     tags: [],
+    group: null,
+    color: null,
     connectTimeoutSecs: 10,
     bulkReviewRows: 10,
     createdAt: 0,
@@ -93,6 +96,7 @@ function Form({ existing, onDone }: { existing: ConnectionView | null; onDone: (
   const [clearPassword, setClearPassword] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [tags, setTags] = useState(form.tags.join(", "));
+  const connections = useConnections((s) => s.connections);
   const [port, setPort] = useState(String(form.port));
   const [sshPort, setSshPort] = useState(form.ssh?.port ? String(form.ssh.port) : "");
   const [test, setTest] = useState<TestState>({ status: "idle" });
@@ -137,6 +141,7 @@ function Form({ existing, onDone }: { existing: ConnectionView | null; onDone: (
       },
     }),
     tags: tags.split(",").map((s) => s.trim()).filter(Boolean),
+    group: cleanGroup(form.group ?? ""),
   });
   const passwordChange = (): PasswordChange =>
     isFile ? { action: "keep" } : clearPassword ? { action: "clear" } : password !== "" ? { action: "set", value: password } : { action: "keep" };
@@ -513,6 +518,51 @@ function Form({ existing, onDone }: { existing: ConnectionView | null; onDone: (
         <Field label={t("connection.tags")} optional={t("common.optional")}>
           <Input value={tags} placeholder={t("connection.tagsPlaceholder")} onChange={(e) => setTags(e.target.value)} />
         </Field>
+
+        <div className="grid grid-cols-[1fr_auto] items-start gap-3">
+          <Field label={t("groups.field")} optional={t("common.optional")}>
+            <Input
+              data-connection-group-field
+              list="puricat-connection-groups"
+              value={form.group ?? ""}
+              maxLength={MAX_GROUP_CHARS + 20}
+              placeholder={t("groups.fieldPlaceholder")}
+              onChange={(e) => patch({ group: e.target.value })}
+            />
+            <datalist id="puricat-connection-groups">
+              {groupNames(connections).map((g) => (
+                <option key={g} value={g} />
+              ))}
+            </datalist>
+          </Field>
+          <div className="flex flex-col gap-1">
+            <span id="connection-color-label" className="text-xs font-medium text-fg-muted">
+              {t("colors.field")}
+            </span>
+            <div role="radiogroup" aria-labelledby="connection-color-label" data-connection-color-field className="flex h-[34px] items-center gap-1">
+              {[null, ...COLOR_ORDER].map((color) => {
+                const chosen = (form.color ?? null) === color;
+                return (
+                  <button
+                    key={color ?? "none"}
+                    type="button"
+                    role="radio"
+                    aria-checked={chosen}
+                    aria-label={t(color ? `colors.${color}` : "colors.none")}
+                    title={t(color ? `colors.${color}` : "colors.none")}
+                    onClick={() => patch({ color })}
+                    className={cn(
+                      "flex size-6 items-center justify-center rounded-md outline-none focus-visible:ring-2 focus-visible:ring-(--ring)",
+                      chosen ? "bg-accent-soft ring-1 ring-accent" : "hover:bg-sunken",
+                    )}
+                  >
+                    {color ? <ColorSwatch color={color} className="size-3.5" /> : <Ban className="size-3.5 text-fg-subtle" />}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        </div>
 
         <div aria-live="polite">
           {test.status === "ok" && (

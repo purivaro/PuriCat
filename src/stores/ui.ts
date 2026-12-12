@@ -16,6 +16,9 @@ export interface TableTask {
   objectKind: ObjectKind;
 }
 
+/** The name of a group to ask for: a new one for a connection, or another for a group. */
+export type GroupTask = { kind: "new"; connectionId: string } | { kind: "rename"; from: string };
+
 /** A view to make in a database (or a schema of it), or one whose query is to be changed. */
 export type ViewTask =
   | { kind: "new"; connection: ConnectionView; database: string; schema: string | null }
@@ -46,6 +49,8 @@ interface UiState {
   compareOf: { connection: ConnectionView; database: string; schema: string | null } | null;
   /** The database whose backup dialog is open. */
   backupOf: { connection: ConnectionView; database: string } | null;
+  /** A group's name being asked for: a new group for one connection, or another name for one. */
+  groupTask: GroupTask | null;
   paletteOpen: boolean;
   openConnectionDialog: (target?: ConnectionView) => void;
   closeConnectionDialog: () => void;
@@ -56,6 +61,7 @@ interface UiState {
   askViewTask: (task: ViewTask | null) => void;
   askUsers: (connection: ConnectionView | null) => void;
   askSessions: (connection: ConnectionView | null) => void;
+  askGroup: (task: GroupTask | null) => void;
   askFind: (target: { connection: ConnectionView; database: string; schema: string | null } | null) => void;
   askCompare: (side: { connection: ConnectionView; database: string; schema: string | null } | null) => void;
   askAlterTable: (target: { connection: ConnectionView; table: TableRef } | null) => void;
@@ -80,6 +86,7 @@ export const useUi = create<UiState>((set) => ({
   alterOf: null,
   copyOf: null,
   backupOf: null,
+  groupTask: null,
   paletteOpen: false,
   openConnectionDialog: (target) => set({ connectionDialog: target ?? "new" }),
   closeConnectionDialog: () => set({ connectionDialog: null }),
@@ -90,6 +97,7 @@ export const useUi = create<UiState>((set) => ({
   askViewTask: (viewTask) => set({ viewTask }),
   askUsers: (usersOf) => set({ usersOf }),
   askSessions: (sessionsOf) => set({ sessionsOf }),
+  askGroup: (groupTask) => set({ groupTask }),
   askFind: (findIn) => set({ findIn }),
   askCompare: (compareOf) => set({ compareOf }),
   askNewTable: (newTableIn) => set({ newTableIn }),

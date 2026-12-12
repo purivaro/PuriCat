@@ -11,7 +11,7 @@ import { errorMessage, ipc } from "../../lib/ipc";
 import { newQueryTarget } from "../../lib/newQuery";
 import { useConnections } from "../../stores/connections";
 import { sqlEditors, type Tab, useWorkspace } from "../../stores/workspace";
-import { ENV_TONE, EngineTag } from "../Brand";
+import { ColorSwatch, ENV_TONE, EngineTag } from "../Brand";
 import { Button, menuContentClass, menuItemClass, menuSeparatorClass, Tooltip } from "../ui/primitives";
 
 function TabButton({ tab, active }: { tab: Tab; active: boolean }) {
@@ -65,8 +65,14 @@ function TabButton({ tab, active }: { tab: Tab; active: boolean }) {
           {pending && <span role="img" aria-label={t(pending)} title={t(pending)} className="size-2 shrink-0 rounded-full bg-accent" />}
           {connection && (
             // The colour ties the tab to its environment even when the name is cut off.
-            <span className={cn("max-w-20 shrink truncate rounded px-1 text-[10px] font-semibold", ENV_TONE[connection.environment])}>
-              {connection.name}
+            <span
+              className={cn(
+                "flex max-w-20 shrink items-center gap-1 truncate rounded px-1 text-[10px] font-semibold",
+                ENV_TONE[connection.environment],
+              )}
+            >
+              <ColorSwatch color={connection.color} className="size-2" />
+              <span className="truncate">{connection.name}</span>
             </span>
           )}
           <button
