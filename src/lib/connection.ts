@@ -41,9 +41,9 @@ export function homeSchema(engine: Engine): string | null {
 }
 
 /**
- * SQL Server connects, browses, reads and filters rows and runs query tabs so far (ADR 0032,
- * ADR 0034, ADR 0035): no edits, changes to structure, accounts, sessions, backups, find,
- * compare, copying or AI tools yet.
+ * SQL Server connects, browses, reads and filters rows, shows the definition of a table or a
+ * view and runs query tabs so far (ADR 0032, ADR 0034, ADR 0035, ADR 0036): no edits,
+ * changes to structure, accounts, sessions, backups, find, compare, copying or AI tools yet.
  */
 export function browseOnly(engine: Engine): boolean {
   return engine === "sqlserver";

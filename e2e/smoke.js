@@ -3054,11 +3054,11 @@
         table: await menuOf(inMs("orders"), "the table's menu"),
       };
       const offered = Object.values(menus).flat();
-      const notYet = ["New database", "Users", "Sessions", "Find", "Compare", "New table", "New view", "Definition", "Rename", "Change", "Copy rows", "Empty", "Drop", "Back up"];
+      const notYet = ["New database", "Users", "Sessions", "Find", "Compare", "New table", "New view", "Rename", "Change", "Copy rows", "Empty", "Drop", "Back up"];
       const leaked = offered.filter((item) => notYet.some((x) => item.startsWith(x)));
       if (leaked.length) throw new Error(`SQL Server offers ${leaked.join(", ")}`);
       if (!["New query", "Open SQL file…"].every((x) => menus.connection.some((item) => item.startsWith(x)))) throw new Error(`the connection's menu: ${menus.connection}`);
-      if (menus.table.join() !== "Open data,Copy name") throw new Error(`the table's menu: ${menus.table}`);
+      if (menus.table.join() !== "Open data,Definition…,Copy name") throw new Error(`the table's menu: ${menus.table}`);
       if (menus.schema.join() !== "Refresh") throw new Error(`the schema's menu: ${menus.schema}`);
       if (menus.database.join() !== "New query,Open SQL file…,Copy name,Refresh") throw new Error(`the database's menu: ${menus.database}`);
 
@@ -3112,6 +3112,40 @@
       await stage("sqlserver-filter", { ...msFiltered, refusal: msRefusal, fromCell: msCodes() });
       await click(all(`${panelSel} button`).filter((b) => b.textContent.trim() === "Clear filter").pop(), "clear the cell's filter");
       await waitFor(() => filterCount() === "0" && msCodes().length === 3, "every SQL Server order, at the end");
+
+      // Definition, as the runner's login sees it: it may read rows only, so the table's
+      // default is marked as not readable, and the view's text is not given at all.
+      await rightClick(inMs("orders"));
+      await click(await waitFor(() => menuItem("Definition…"), "Definition of the SQL Server table"), "definition on SQL Server");
+      const msDefinition = await waitFor(() => tableDialog("definition")?.querySelector("[data-definition]")?.textContent, "the SQL Server table's definition", 15000);
+      for (const part of [
+        "-- Parts of this definition are not readable by this account (it needs VIEW DEFINITION),",
+        "CREATE TABLE [sales].[orders] (",
+        "    [id] int IDENTITY(1,1) NOT NULL,",
+        "    [code] varchar(20) NOT NULL,",
+        "    [placed] datetime2(0) NOT NULL,",
+        "    [total] decimal(12,2) NOT NULL,",
+        "DEFAULT (/* not readable */)",
+        "PRIMARY KEY CLUSTERED ([id])",
+      ]) {
+        if (!msDefinition.includes(part)) throw new Error(`the SQL Server definition lacks ${JSON.stringify(part)}: ${msDefinition}`);
+      }
+      const msDefinitionSource = tableDialog().querySelector("[data-definition-source]").textContent.trim();
+      if (!msDefinitionSource.includes("SQL Server has no statement") || !msDefinitionSource.includes("Script Table as")) throw new Error(`SQL Server definition note: ${msDefinitionSource}`);
+      await click(tableButton("Open in query tab"), "open the SQL Server definition in a query tab");
+      await waitFor(() => !tableDialog(), "the SQL Server definition dialog to close");
+      const msDefinitionTab = await waitFor(() => document.querySelector(`${panelSel} [data-sql-tab]`)?.__editor?.getValue(), "the SQL Server definition in a query tab", 30000);
+      if (msDefinitionTab !== msDefinition) throw new Error(`the SQL Server query tab holds ${JSON.stringify(msDefinitionTab).slice(0, 200)}`);
+      await click(document.querySelector('[role="tab"][aria-selected="true"] button'), "close the SQL Server definition's tab");
+      await rightClick(await waitFor(() => inMs("big_orders"), "the SQL Server view"));
+      await click(await waitFor(() => menuItem("Definition…"), "Definition of the SQL Server view"), "view definition on SQL Server");
+      const msViewRefusal = await waitFor(() => {
+        const dialog = tableDialog("definition");
+        return dialog && !dialog.querySelector("[data-definition]") && dialog.textContent.includes("VIEW DEFINITION") && dialog.textContent.replace(/\s+/g, " ").trim();
+      }, "the SQL Server view's text refused", 15000);
+      await stage("sqlserver-definition", { msDefinition, msDefinitionSource, msViewRefusal });
+      await key("Escape");
+      await waitFor(() => !tableDialog(), "the SQL Server view's definition closed");
 
       // A query tab on the database, from its menu: T-SQL runs batch by batch, split at GO,
       // and what the server printed sits beside the batch that printed it.

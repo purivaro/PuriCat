@@ -14,6 +14,8 @@ use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
+mod definition;
+
 use super::filter::Where;
 use super::write::CellValue;
 use super::{
@@ -318,7 +320,7 @@ impl SqlServerSession {
                        CONVERT(nvarchar(1), c.is_computed), CONVERT(nvarchar(1), ut.is_assembly_type), \
                        CONVERT(nvarchar(1), CASE WHEN pk.column_id IS NULL THEN 0 ELSE 1 END) \
                      FROM {db}.sys.columns c \
-                     JOIN {db}.sys.types ut ON ut.user_type_id = c.user_type_id \
+                     LEFT JOIN {db}.sys.types ut ON ut.user_type_id = c.user_type_id \
                      LEFT JOIN {db}.sys.types st ON st.user_type_id = c.system_type_id \
                      LEFT JOIN {db}.sys.default_constraints dc ON dc.object_id = c.default_object_id \
                      LEFT JOIN ( \
@@ -336,10 +338,13 @@ impl SqlServerSession {
             let field = |i: usize| r.get(i).cloned().flatten().unwrap_or_default();
             let number = |i: usize| field(i).parse::<i64>().unwrap_or(0);
             let flag = |i: usize| field(i) == "1";
+            // An alias type is not in `sys.types` for an account without a permission on
+            // it: the column is then described by the system type it is made of.
             let user_type = field(1);
             let system_type = field(2).to_ascii_lowercase();
             let clr = flag(10);
-            let data_type = if user_type.eq_ignore_ascii_case(&system_type) {
+            let data_type = if user_type.is_empty() || user_type.eq_ignore_ascii_case(&system_type)
+            {
                 spelled(&system_type, number(3), number(4), number(5))
             } else {
                 // An alias type: the name it was declared with.

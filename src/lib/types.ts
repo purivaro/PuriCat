@@ -455,8 +455,12 @@ export interface TableColumns {
 /** The statements that would create a table or a view as it is now. */
 export interface TableDefinition {
   sql: string;
-  /** The server's own statement, text put together from the catalogue, or the text in a SQLite file. */
-  source: "server" | "catalogue" | "file";
+  /**
+   * The server's own statement, text put together from the catalogue, the text in a SQLite
+   * file, a SQL Server view's own text ("module"), or text put together from SQL Server's
+   * catalogue ("sqlserver").
+   */
+  source: "server" | "catalogue" | "file" | "module" | "sqlserver";
 }
 
 /** A change to one table or view, from a form of the explorer's table menu. */

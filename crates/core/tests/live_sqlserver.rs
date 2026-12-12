@@ -733,6 +733,287 @@ async fn filters_find_what_the_grid_shows() {
     drop_scratch(&t, &db).await;
 }
 
+/// A run of a script that must fail, by the server's own word.
+async fn refused_batch(admin: &mut Admin, sql: &str) -> bool {
+    match admin.simple_query(sql).await {
+        Err(_) => true,
+        Ok(stream) => stream.into_results().await.is_err(),
+    }
+}
+
+/// Run a definition the way a query tab does: batch by batch at its `GO` lines.
+async fn run_definition(admin: &mut Admin, text: &str) {
+    for batch in text.split("\nGO\n") {
+        run(admin, batch).await;
+    }
+}
+
+const DEFINED: &str = "
+CREATE SCHEMA shop;
+GO
+CREATE TABLE shop.customers (id int NOT NULL CONSTRAINT pk_customers PRIMARY KEY,
+  code varchar(10) COLLATE Thai_CI_AS NOT NULL CONSTRAINT uq_customers_code UNIQUE, region nvarchar(20) NULL);
+GO
+CREATE TABLE shop.orders (
+  id bigint IDENTITY(10,5) NOT FOR REPLICATION NOT NULL,
+  customer_id int NULL,
+  placed datetime2(0) NOT NULL CONSTRAINT df_orders_placed DEFAULT (sysdatetime()),
+  qty int NOT NULL DEFAULT ((1)),
+  price decimal(12,2) NOT NULL,
+  total AS (qty * price) PERSISTED NOT NULL,
+  half AS (price / 2),
+  note nvarchar(max) SPARSE NULL,
+  guid uniqueidentifier ROWGUIDCOL NOT NULL CONSTRAINT df_orders_guid DEFAULT (newid()),
+  phone dbo.Phone NULL,
+  CONSTRAINT pk_orders PRIMARY KEY NONCLUSTERED (id DESC),
+  CONSTRAINT ck_orders_qty CHECK (qty > 0),
+  CONSTRAINT ck_orders_price CHECK (price >= 0),
+  CONSTRAINT fk_orders_customer FOREIGN KEY (customer_id) REFERENCES shop.customers (id)
+    ON DELETE SET NULL ON UPDATE CASCADE
+);
+GO
+ALTER TABLE shop.orders NOCHECK CONSTRAINT ck_orders_price;
+CREATE CLUSTERED INDEX cx_orders_placed ON shop.orders (placed);
+CREATE UNIQUE NONCLUSTERED INDEX ix_orders_open ON shop.orders (customer_id, placed DESC)
+  INCLUDE (price, qty) WHERE (customer_id IS NOT NULL);
+GO
+CREATE TRIGGER shop.tr_orders_check ON shop.orders AFTER INSERT AS BEGIN SET NOCOUNT ON; END;
+GO
+CREATE TRIGGER shop.tr_orders_off ON shop.orders AFTER UPDATE AS BEGIN SET NOCOUNT ON; END;
+GO
+DISABLE TRIGGER shop.tr_orders_off ON shop.orders;
+GO
+CREATE VIEW shop.v_open WITH SCHEMABINDING AS SELECT id, customer_id, price FROM shop.orders WHERE customer_id IS NOT NULL;
+GO
+CREATE UNIQUE CLUSTERED INDEX cx_v_open ON shop.v_open (id);
+GO
+CREATE VIEW shop.v_named AS SELECT id FROM shop.customers;
+GO
+EXEC sp_rename 'shop.v_named', 'v_renamed';
+";
+
+/// The definition of a table is put together from the catalogue; run in a second database
+/// it makes a table whose definition is the same text. A view's is its own text. An account
+/// that may not read definitions gets the parts it can read, the rest marked, and the
+/// marked text does not run.
+#[tokio::test]
+async fn definitions_read_back_as_the_same_table() {
+    let Some(t) = target() else {
+        eprintln!("skipped: PURICAT_TEST_SQLSERVER is not set");
+        return;
+    };
+    let db = make_scratch(&t).await;
+    let mut a = admin(&t).await;
+    run(&mut a, &format!("USE [{db}]")).await;
+    for batch in DEFINED.split("\nGO\n") {
+        run(&mut a, batch).await;
+    }
+    let session = connect(&t, TlsMode::Require).await.expect("connects");
+    let source = |d: &puricat_core::db::ddl::Definition| serde_json::to_value(d.source).unwrap();
+    let define = |name: &str, kind: ObjectKind| {
+        let table = table(&db, "shop", name);
+        let session = &session;
+        async move { session.table_definition(&table, kind).await }
+    };
+
+    let orders = define("orders", ObjectKind::Table).await.unwrap();
+    assert_eq!(source(&orders), "sqlserver");
+    for part in [
+        "CREATE TABLE [shop].[orders] (\n",
+        "    [id] bigint IDENTITY(10,5) NOT FOR REPLICATION NOT NULL,\n",
+        "    [placed] datetime2(0) NOT NULL CONSTRAINT [df_orders_placed] DEFAULT (sysdatetime()),\n",
+        "    [total] AS ([qty]*[price]) PERSISTED NOT NULL,\n",
+        "    [half] AS ([price]/(2)),\n",
+        "    [note] nvarchar(max) SPARSE NULL,\n",
+        "    [guid] uniqueidentifier ROWGUIDCOL NOT NULL CONSTRAINT [df_orders_guid] DEFAULT (newid()),\n",
+        "    [phone] [dbo].[Phone] NULL,\n",
+        "    CONSTRAINT [pk_orders] PRIMARY KEY NONCLUSTERED ([id] DESC),\n",
+        "    CONSTRAINT [ck_orders_price] CHECK ([price]>=(0)),\n",
+        "    CONSTRAINT [fk_orders_customer] FOREIGN KEY ([customer_id]) REFERENCES [shop].[customers] ([id]) ON DELETE SET NULL ON UPDATE CASCADE\n);",
+        "\nALTER TABLE [shop].[orders] NOCHECK CONSTRAINT [ck_orders_price];\n",
+        "\nCREATE CLUSTERED INDEX [cx_orders_placed] ON [shop].[orders] ([placed]);\n",
+        "\nCREATE UNIQUE NONCLUSTERED INDEX [ix_orders_open] ON [shop].[orders] ([customer_id], [placed] DESC) INCLUDE ([price], [qty]) WHERE ([customer_id] IS NOT NULL);\n",
+        "\nGO\nCREATE TRIGGER shop.tr_orders_check ON shop.orders AFTER INSERT AS BEGIN SET NOCOUNT ON; END;\nGO\n",
+        "\nGO\nDISABLE TRIGGER [shop].[tr_orders_off] ON [shop].[orders];",
+    ] {
+        assert!(orders.sql.contains(part), "missing {part:?} in:\n{}", orders.sql);
+    }
+    // A default the server named itself keeps its name; the column's own type otherwise.
+    assert!(
+        orders
+            .sql
+            .contains("    [qty] int NOT NULL CONSTRAINT [DF__orders__qty__"),
+        "{}",
+        orders.sql
+    );
+    assert!(!orders.sql.contains("not readable"), "{}", orders.sql);
+    let customers = define("customers", ObjectKind::Table).await.unwrap();
+    for part in [
+        "    [code] varchar(10) COLLATE Thai_CI_AS NOT NULL,\n",
+        "    [region] nvarchar(20) NULL,\n",
+        "    CONSTRAINT [pk_customers] PRIMARY KEY CLUSTERED ([id]),\n",
+        "    CONSTRAINT [uq_customers_code] UNIQUE NONCLUSTERED ([code])\n);",
+    ] {
+        assert!(
+            customers.sql.contains(part),
+            "missing {part:?} in:\n{}",
+            customers.sql
+        );
+    }
+    // The fixture's table: a computed money, rowversion, geography, the alias, a Thai default.
+    let sales = session
+        .table_definition(&table(&db, "sales", "orders"), ObjectKind::Table)
+        .await
+        .unwrap();
+    for part in [
+        "    [id] int IDENTITY(1,1) NOT NULL,\n",
+        "    [note] nvarchar(50) NOT NULL CONSTRAINT [DF__orders__note__",
+        "DEFAULT (N'ใหม่'),\n",
+        "    [place] geography NULL,\n",
+        "    [total] AS ([price]*(2)),\n",
+        "    [rv] rowversion NOT NULL,\n",
+    ] {
+        assert!(
+            sales.sql.contains(part),
+            "missing {part:?} in:\n{}",
+            sales.sql
+        );
+    }
+
+    // A view: its own text, then its index.
+    let open = define("v_open", ObjectKind::View).await.unwrap();
+    assert_eq!(source(&open), "module");
+    assert_eq!(
+        open.sql,
+        "CREATE VIEW shop.v_open WITH SCHEMABINDING AS SELECT id, customer_id, price FROM shop.orders WHERE customer_id IS NOT NULL;\n\
+         GO\n\
+         CREATE UNIQUE CLUSTERED INDEX [cx_v_open] ON [shop].[v_open] ([id]);"
+    );
+    // After a rename the server's text still has the name the view was made with.
+    let renamed = define("v_renamed", ObjectKind::View).await.unwrap();
+    assert!(
+        renamed.sql.contains("CREATE VIEW shop.v_named AS"),
+        "{}",
+        renamed.sql
+    );
+    // A view is not a table, nor the other way round.
+    assert!(matches!(
+        define("v_open", ObjectKind::Table).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        define("orders", ObjectKind::View).await,
+        Err(Error::NotFound(_))
+    ));
+
+    // Run in a second database, the text makes the same tables and view.
+    let second = scratch_name();
+    run(&mut a, &format!("CREATE DATABASE [{second}]")).await;
+    run(&mut a, &format!("USE [{second}]")).await;
+    run(&mut a, "CREATE SCHEMA shop").await;
+    run(&mut a, "CREATE TYPE dbo.Phone FROM varchar(20) NOT NULL").await;
+    for text in [&customers.sql, &orders.sql, &open.sql] {
+        run_definition(&mut a, text).await;
+    }
+    for (name, kind, first) in [
+        ("customers", ObjectKind::Table, &customers),
+        ("orders", ObjectKind::Table, &orders),
+        ("v_open", ObjectKind::View, &open),
+    ] {
+        let again = session
+            .table_definition(&table(&second, "shop", name), kind)
+            .await
+            .unwrap();
+        assert_eq!(again.sql, first.sql, "{name} made again");
+    }
+
+    // An account that may only read rows sees the structure, not the definitions' text.
+    let reader = format!(
+        "puricat_reader_{}",
+        &uuid::Uuid::new_v4().simple().to_string()[..8]
+    );
+    let password = format!("Rd-{}aA1", uuid::Uuid::new_v4().simple());
+    run(&mut a, "USE master").await;
+    run(
+        &mut a,
+        &format!("CREATE LOGIN [{reader}] WITH PASSWORD = '{password}', CHECK_POLICY = OFF"),
+    )
+    .await;
+    run(&mut a, &format!("USE [{db}]")).await;
+    run(
+        &mut a,
+        &format!("CREATE USER [{reader}] FOR LOGIN [{reader}]; ALTER ROLE db_datareader ADD MEMBER [{reader}]"),
+    )
+    .await;
+    let mut profile = t.profile.clone();
+    profile.username = reader.clone();
+    let as_reader = Session::connect(&profile.normalized().unwrap(), Some(&password))
+        .await
+        .expect("the reader connects");
+    let hidden = as_reader
+        .table_definition(&table(&db, "shop", "orders"), ObjectKind::Table)
+        .await
+        .unwrap();
+    for part in [
+        "-- Parts of this definition are not readable by this account (it needs VIEW DEFINITION),",
+        "    [id] bigint IDENTITY(10,5) NOT FOR REPLICATION NOT NULL,\n",
+        "    [placed] datetime2(0) NOT NULL CONSTRAINT [df_orders_placed] DEFAULT (/* not readable */),\n",
+        "    [total] AS (/* not readable */)",
+        "    CONSTRAINT [ck_orders_qty] CHECK (/* not readable */),\n",
+        "    CONSTRAINT [pk_orders] PRIMARY KEY NONCLUSTERED ([id] DESC),\n",
+        "-- Trigger [shop].[tr_orders_check]: /* not readable */",
+        // An alias type is not in the catalogue for an account without a permission on it.
+        "    [phone] /* not readable: a type made of varchar(20) */ NULL,\n",
+    ] {
+        assert!(hidden.sql.contains(part), "missing {part:?} in:\n{}", hidden.sql);
+    }
+    // The same column is in the reader's grid, by the type it is made of.
+    let rows = as_reader
+        .fetch_rows(&table(&db, "sales", "orders"), &page(0, 10))
+        .await
+        .unwrap();
+    let phone = rows
+        .columns
+        .iter()
+        .position(|c| c.name == "phone")
+        .expect("the reader sees phone");
+    assert_eq!(rows.columns[phone].data_type, "varchar(20)");
+    assert_eq!(rows.rows[0][phone].as_deref(), Some("081-234-5678"));
+    assert_eq!(rows.columns.len(), 21);
+    assert!(!hidden.sql.contains("sysdatetime"), "{}", hidden.sql);
+    let view = as_reader
+        .table_definition(&table(&db, "shop", "v_open"), ObjectKind::View)
+        .await;
+    match view {
+        Err(Error::Unsupported(m)) => assert!(m.contains("VIEW DEFINITION"), "{m}"),
+        other => panic!("the reader's view: {:?}", other.map(|d| d.sql)),
+    }
+    // The marked text does not run: no table is made without its defaults.
+    let third = scratch_name();
+    run(&mut a, &format!("CREATE DATABASE [{third}]")).await;
+    run(&mut a, &format!("USE [{third}]")).await;
+    run(&mut a, "CREATE SCHEMA shop").await;
+    run(&mut a, "CREATE TYPE dbo.Phone FROM varchar(20) NOT NULL").await;
+    run_definition(&mut a, &customers.sql).await;
+    let first_batch = hidden.sql.split("\nGO\n").next().unwrap();
+    assert!(
+        refused_batch(&mut a, first_batch).await,
+        "the marked text ran"
+    );
+
+    as_reader.close().await;
+    drop(as_reader);
+    session.close().await;
+    drop(session);
+    run(&mut a, "USE master").await;
+    drop(a);
+    drop_scratch(&t, &second).await;
+    drop_scratch(&t, &third).await;
+    drop_scratch(&t, &db).await;
+    let mut a = admin(&t).await;
+    run(&mut a, &format!("DROP LOGIN [{reader}]")).await;
+}
+
 /// A count waits on a row another connection holds; stopping it cancels it on the server,
 /// and the connection it ran on is used again with nothing of the cancelled count left in it.
 #[tokio::test]
@@ -820,13 +1101,6 @@ async fn what_this_version_does_not_do_is_refused_plainly() {
     unsupported(
         "column definitions",
         session.column_definitions(&orders).await.err(),
-    );
-    unsupported(
-        "definition",
-        session
-            .table_definition(&orders, ObjectKind::Table)
-            .await
-            .err(),
     );
     unsupported(
         "structure",

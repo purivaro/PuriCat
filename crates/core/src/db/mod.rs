@@ -1083,7 +1083,7 @@ impl Session {
     ) -> Result<ddl::Definition> {
         use ddl::DefinitionSource::{Catalogue, File, Server};
         let (sql, source) = match self {
-            Session::SqlServer(_) => return Err(not_for_sqlserver()),
+            Session::SqlServer(s) => s.table_definition(table, kind).await?,
             Session::MySql(s) => (s.table_definition(table, kind).await?, Server),
             Session::Postgres(s) => (s.table_definition(table, kind).await?, Catalogue),
             Session::Sqlite(s) => (s.table_definition(table, kind).await?, File),
