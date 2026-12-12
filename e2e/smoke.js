@@ -1125,6 +1125,35 @@
     await waitFor(() => cellText(0, 1) === "สมชาย ใจดี", "customers rows");
     if (editState() !== "editable") throw new Error("customers should be editable");
 
+    // Form view: one row at a time, on the same staged edits as the grid.
+    const formView = () => document.querySelector(`${panelSel} [data-form-view]`);
+    const formField = (name) => formView()?.querySelector(`[data-form-field="${name}"]`);
+    const formPosition = () => formView()?.querySelector("[data-form-position]")?.textContent.trim();
+    await click(exact(`${panelSel} [role="radio"]`, "Form"), "the form view");
+    await waitFor(() => formView() && formPosition() === "Row 1 of 5", "the first customer as a form");
+    const formFirst = { name: formField("name").value, city: formField("city").value, fields: formView().querySelectorAll("[data-form-field]").length };
+    if (formFirst.name !== "สมชาย ใจดี" || formFirst.fields !== 5) throw new Error(`the form: ${JSON.stringify(formFirst)}`);
+    if (!formField("id").readOnly || !formField("created_at") || formField("name").readOnly) throw new Error("the form's read-only fields");
+    await click(formView().querySelector('button[aria-label^="Next row"]'), "next row");
+    await waitFor(() => formPosition() === "Row 2 of 5" && formField("name").value === "Ananya Wong", "the second customer");
+    // Edit a field: staged when it loses focus, marked, counted, and seen in the grid.
+    formField("city").focus();
+    await type(formField("city"), "เชียงใหม่");
+    formField("city").blur();
+    await waitFor(() => dirtySummary()?.includes("1 cell") && formView().textContent.includes("Edited"), "the form's edit staged");
+    // ⌥↑ goes back a row; the city of row 1 is untouched.
+    formField("name").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", altKey: true, bubbles: true, cancelable: true }));
+    await waitFor(() => formPosition() === "Row 1 of 5" && formField("city").value === "กรุงเทพฯ", "back to row 1 with ⌥↑");
+    // NULL from its button, on the first customer's e-mail.
+    await click(formView().querySelector('[data-form-null="email"]'), "email to NULL");
+    await waitFor(() => formField("email").value === "" && formField("email").placeholder === "NULL" && dirtySummary()?.includes("2 cells"), "email staged as NULL");
+    const formEdits = { summary: dirtySummary(), position: formPosition() };
+    await stage("form-view", { formFirst, formEdits });
+    await click(exact(`${panelSel} [role="radio"]`, "Data"), "back to the grid");
+    await waitFor(() => cellText(1, 2) === "เชียงใหม่" && cellAt(1, 2)?.dataset.edited === "true", "the form's edit in the grid");
+    await click(all(`${panelSel} [data-dirty-bar] button`).find((b) => b.textContent.trim() === "Discard"), "discard the form's edits");
+    await waitFor(() => !dirtySummary() && cellText(1, 2) === "Chiang Mai", "the form's edits discarded");
+
     // 0. Escape leaves the cell as it was: nothing is staged
     const cityBefore = cellText(0, 2);
     mouse(cellAt(0, 2), "dblclick");
