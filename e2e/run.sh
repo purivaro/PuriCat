@@ -157,9 +157,10 @@ printf 'id,name,city\n9001,ทดสอบภาษาไทย,ลำปาง\
 # 10,020 new customers (more than one run takes; the server numbers them), one of them (line
 # 4951) with a name longer than the column holds.
 { echo "name,city"; seq 1 10020 | awk '{ n = ($1 == 4950) ? sprintf("%0130d", 0) : "Big " $1; print n ",y" }'; } >"$WORK/big.csv"
-# After the SQL file come the folder the backups go to, once for each of the two databases
-# backed up (a folder dialog is answered like a file dialog).
-export PURICAT_E2E_PICK="$WORK/open.sql:$WORK/backups:$WORK/backups:$WORK/export.csv:$WORK/export.xlsx:$WORK/thai874.csv:$WORK/big.csv"
+# After the SQL file come the file a table is exported to as SQL, twice: written, then opened
+# again to load it elsewhere. Then the folder the backups go to, once for each of the two
+# databases backed up (a folder dialog is answered like a file dialog).
+export PURICAT_E2E_PICK="$WORK/open.sql:$WORK/dump.sql:$WORK/dump.sql:$WORK/backups:$WORK/backups:$WORK/export.csv:$WORK/export.xlsx:$WORK/thai874.csv:$WORK/big.csv"
 # A release that does not exist, on a server of the test's own: the app must find it, show it,
 # and fail to install it without harm (the package is not there).
 mkdir -p "$WORK/updates"
