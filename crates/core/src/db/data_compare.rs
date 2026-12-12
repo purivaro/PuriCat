@@ -349,7 +349,7 @@ fn sample(list: &mut Vec<String>, key: &[Option<String>]) {
 
 fn cancelled(stop: &AtomicBool) -> Result<()> {
     if stop.load(Ordering::Relaxed) {
-        return Err(Error::Invalid("Stopped".into()));
+        return Err(Error::Conflict("Cancelled".into()));
     }
     Ok(())
 }
