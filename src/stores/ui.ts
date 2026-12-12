@@ -10,7 +10,7 @@ export type DatabaseTask =
 
 /** Something the menu of a table or a view asked for. */
 export interface TableTask {
-  kind: "definition" | "rename" | "empty" | "drop";
+  kind: "definition" | "rename" | "empty" | "drop" | "dump";
   connection: ConnectionView;
   table: TableRef;
   objectKind: ObjectKind;

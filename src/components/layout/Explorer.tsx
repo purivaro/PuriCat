@@ -12,6 +12,7 @@ import {
   Eraser,
   Eye,
   FileCode2,
+  FileDown,
   Folder,
   FolderMinus,
   FolderOpen,
@@ -280,6 +281,12 @@ function Objects({ connection, database, schema, depth, query }: ObjectsProps) {
                         <ContextMenu.Item className={menuItemClass} onSelect={() => ask("definition")}>
                           <FileCode2 className="size-3.5" /> {t("schema.definition")}
                         </ContextMenu.Item>
+                        {/* SQL Server's rows are not read for a dump in this version. */}
+                        {!browse && (
+                          <ContextMenu.Item className={menuItemClass} onSelect={() => ask("dump")}>
+                            <FileDown className="size-3.5" /> {t("dump.menu")}
+                          </ContextMenu.Item>
+                        )}
                         <ContextMenu.Item
                           className={menuItemClass}
                           onSelect={() => void clipboard.write(o.name).then(() => toast.success(t("common.copied")))}

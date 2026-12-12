@@ -60,6 +60,9 @@ pub struct AppState {
     /// Undecided AI proposals, by id. What is approved is what is stored here, not text
     /// the web view sends back.
     pub proposals: std::sync::Mutex<HashMap<String, Proposal>>,
+    /// SQL dumps being written, by token: the files were chosen in a native dialog here,
+    /// and the web view only names the token.
+    pub dumps: std::sync::Mutex<HashMap<String, DumpJob>>,
     /// The file last chosen in the native Open dialog, under the token the web view was
     /// given for it. The web view never names a path to read.
     pub picked_file: std::sync::Mutex<Option<(String, std::path::PathBuf)>>,
@@ -77,6 +80,19 @@ pub struct AppState {
 }
 
 /// The rows of a file read for a large import, and how it was read.
+/// A SQL dump being written. The rows go to `partial`, next to the file chosen; `target`
+/// is written only when the dump is finished, by renaming `partial` over it.
+pub struct DumpJob {
+    pub connection_id: String,
+    pub table: puricat_core::db::TableRef,
+    pub meta: puricat_core::db::TableMeta,
+    /// Columns the server computes, left out of the rows.
+    pub computed: Vec<String>,
+    pub data: bool,
+    pub target: std::path::PathBuf,
+    pub partial: std::path::PathBuf,
+}
+
 pub struct FileRows {
     pub token: String,
     pub options: puricat_core::table_file::ReadOptions,
@@ -94,6 +110,7 @@ impl AppState {
             jobs: Default::default(),
             agent_scratch: data_dir.join("agent-scratch"),
             proposals: Default::default(),
+            dumps: Default::default(),
             picked_file: Default::default(),
             file_rows: Default::default(),
             update: Default::default(),

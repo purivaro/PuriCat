@@ -1562,6 +1562,211 @@ pub async fn pick_sql_file(
     Ok(Some(SqlFile { name, text }))
 }
 
+/// What `dump_start` began: the token the other calls name, and the file's name.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DumpStarted {
+    token: String,
+    file_name: String,
+    /// The server's estimate of the rows, for a progress bar; `None` when it has none.
+    estimated_rows: Option<i64>,
+}
+
+/// A table (or a view's definition) as a SQL file: ask where to save it, then write the
+/// header and, if asked, the definition. The rows follow with `dump_page`, and nothing is
+/// at the chosen path until `dump_finish`.
+#[tauri::command]
+pub async fn dump_start(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    id: String,
+    table: TableRef,
+    kind: ObjectKind,
+    structure: bool,
+    data: bool,
+) -> Result<Option<DumpStarted>> {
+    use puricat_core::db::dump;
+    if !structure && !data {
+        return Err(Error::Invalid(
+            "Choose the structure, the data, or both".into(),
+        ));
+    }
+    let data = data && kind == ObjectKind::Table;
+    let session = state.session(&id).await?;
+    let engine = session.engine();
+    let meta = session.describe_table(&table).await?;
+    if meta.columns.is_empty() {
+        return Err(Error::NotFound(format!("Table {}", table.name)));
+    }
+    // Asked before the dialog, so that a dump the engine cannot make asks for no file.
+    let computed = if data {
+        let computed = session.computed_columns(&table).await?;
+        session.dump_page(&table, &meta, &computed, 0, 1).await?;
+        computed
+    } else {
+        Vec::new()
+    };
+    let definition = if structure {
+        Some(session.table_definition(&table, kind).await?)
+    } else {
+        None
+    };
+    let path = match e2e_pick(&state) {
+        Some(answer) => answer,
+        None => {
+            use tauri_plugin_dialog::DialogExt;
+            let (chosen, answer) = tokio::sync::oneshot::channel();
+            window
+                .dialog()
+                .file()
+                .set_parent(&window)
+                .set_file_name(format!("{}.sql", table.name))
+                .add_filter("SQL", &["sql"])
+                .save_file(move |file| {
+                    let _ = chosen.send(file);
+                });
+            match answer.await {
+                Ok(Some(file)) => Some(
+                    file.into_path()
+                        .map_err(|e| Error::Invalid(format!("This file cannot be written: {e}")))?,
+                ),
+                _ => None,
+            }
+        }
+    };
+    let Some(target) = path else { return Ok(None) };
+    let file_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let partial = target.with_file_name(format!(".{file_name}.puricat-partial"));
+    let mut text = dump::header(
+        engine,
+        &table,
+        &chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        env!("CARGO_PKG_VERSION"),
+    );
+    if let Some(definition) = &definition {
+        text.push_str(&dump::sequences(engine, &meta));
+        text.push_str(&dump::statement(&definition.sql));
+    }
+    tokio::fs::write(&partial, text)
+        .await
+        .map_err(|e| Error::Invalid(format!("“{file_name}” cannot be written: {e}")))?;
+    let token = table_file::new_token();
+    let estimated_rows = if data { meta.estimated_rows } else { Some(0) };
+    state.dumps.lock().unwrap().insert(
+        token.clone(),
+        crate::state::DumpJob {
+            connection_id: id,
+            table,
+            meta,
+            computed,
+            data,
+            target,
+            partial,
+        },
+    );
+    Ok(Some(DumpStarted {
+        token,
+        file_name,
+        estimated_rows,
+    }))
+}
+
+/// The next page of a dump's rows, as `INSERT` statements. Returns how many rows it read:
+/// fewer than `limit` means there are no more.
+#[tauri::command]
+pub async fn dump_page(
+    state: State<'_, AppState>,
+    token: String,
+    offset: u64,
+    limit: usize,
+    per_insert: usize,
+) -> Result<usize> {
+    use puricat_core::db::dump;
+    use std::io::Write;
+    let (connection_id, table, meta, computed, data, partial) = {
+        let dumps = state.dumps.lock().unwrap();
+        let job = dumps
+            .get(&token)
+            .ok_or_else(|| Error::NotFound("This dump (start it again)".into()))?;
+        (
+            job.connection_id.clone(),
+            job.table.clone(),
+            job.meta.clone(),
+            job.computed.clone(),
+            job.data,
+            job.partial.clone(),
+        )
+    };
+    if !data {
+        return Ok(0);
+    }
+    let session = state.session(&connection_id).await?;
+    let rows = session
+        .dump_page(&table, &meta, &computed, offset, limit)
+        .await?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let text = dump::inserts(
+        session.engine(),
+        &table,
+        &meta,
+        &computed,
+        &rows,
+        per_insert,
+    )?;
+    tokio::task::block_in_place(|| {
+        let mut file = std::fs::OpenOptions::new().append(true).open(&partial)?;
+        file.write_all(text.as_bytes())
+    })
+    .map_err(|e| Error::Invalid(format!("The dump cannot be written: {e}")))?;
+    Ok(rows.len())
+}
+
+/// End a dump: its footer, then the file at the chosen path. Returns that path.
+#[tauri::command]
+pub async fn dump_finish(state: State<'_, AppState>, token: String) -> Result<String> {
+    use puricat_core::db::dump;
+    use std::io::Write;
+    let job = state
+        .dumps
+        .lock()
+        .unwrap()
+        .remove(&token)
+        .ok_or_else(|| Error::NotFound("This dump (start it again)".into()))?;
+    let session = state.session(&job.connection_id).await?;
+    let footer = dump::footer(
+        session.engine(),
+        &job.table,
+        &job.meta,
+        &job.computed,
+        job.data,
+    )?;
+    tokio::task::block_in_place(|| {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&job.partial)?;
+        file.write_all(footer.as_bytes())?;
+        drop(file);
+        std::fs::rename(&job.partial, &job.target)
+    })
+    .map_err(|e| Error::Invalid(format!("The dump cannot be written: {e}")))?;
+    Ok(job.target.to_string_lossy().into_owned())
+}
+
+/// Give a dump up: its partial file is removed, and the chosen path is left as it was.
+#[tauri::command]
+pub async fn dump_abandon(state: State<'_, AppState>, token: String) -> Result<()> {
+    let job = state.dumps.lock().unwrap().remove(&token);
+    if let Some(job) = job {
+        let _ = tokio::fs::remove_file(&job.partial).await;
+    }
+    Ok(())
+}
+
 /// The end-to-end test cannot click in a native dialog. A debug build started with
 /// `PURICAT_E2E_PICK` (paths separated by `:`) answers each request with the next path
 /// instead of showing one, and every request after the last path as a cancelled dialog

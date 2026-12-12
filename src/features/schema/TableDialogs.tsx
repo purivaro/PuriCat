@@ -1,10 +1,10 @@
-import { Copy, Eraser, FileCode2, Lock, PencilLine, TerminalSquare, Trash2, TriangleAlert } from "lucide-react";
+import { Copy, Eraser, FileCode2, FileDown, Lock, PencilLine, TerminalSquare, Trash2, TriangleAlert } from "lucide-react";
 import { Dialog } from "radix-ui";
 import { type FormEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
-import { Button, Field, Input, Spinner } from "../../components/ui/primitives";
+import { Button, Field, Input, Spinner, Switch } from "../../components/ui/primitives";
 import { clipboard } from "../../lib/clipboard";
 import { cn } from "../../lib/cn";
 import { errorMessage, ipc } from "../../lib/ipc";
@@ -47,6 +47,7 @@ export function TableDialogs() {
           {task?.kind === "definition" && <DefinitionView task={task} onDone={close} />}
           {task?.kind === "rename" && <RenameForm task={task} onBusy={setBusy} onDone={close} />}
           {(task?.kind === "empty" || task?.kind === "drop") && <DestroyForm task={task} onBusy={setBusy} onDone={close} />}
+          {task?.kind === "dump" && <DumpForm task={task} onBusy={setBusy} onDone={close} />}
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
@@ -244,6 +245,166 @@ function RenameForm({ task, onBusy, onDone }: FormProps) {
         <Button type="submit" variant={production ? "danger" : "primary"} loading={saving} disabled={!ready}>
           {saving ? t("schema.renaming") : t("schema.renameAction")}
         </Button>
+      </Footer>
+    </form>
+  );
+}
+
+// ---- Export as SQL ------------------------------------------------------------------
+
+const DUMP_PAGE = 1000;
+const PER_INSERT = [1, 100, 1000] as const;
+
+type DumpState =
+  | { phase: "choose" }
+  | { phase: "writing"; fileName: string; written: number; estimated: number | null }
+  | { phase: "done"; path: string; written: number }
+  | { phase: "stopped" };
+
+/**
+ * The table as a SQL file: its definition, its rows as INSERT statements, or both. The file
+ * is chosen in the native dialog when the export starts; rows are written a page at a time,
+ * and Stop leaves the chosen path as it was.
+ */
+function DumpForm({ task, onBusy, onDone }: FormProps) {
+  const { t } = useTranslation();
+  const { connection, table, objectKind } = task;
+  const view = objectKind !== "table";
+  const [structure, setStructure] = useState(true);
+  const [data, setData] = useState(!view);
+  const [perInsert, setPerInsert] = useState<(typeof PER_INSERT)[number]>(100);
+  const [state, setState] = useState<DumpState>({ phase: "choose" });
+  const [error, setError] = useState<string | null>(null);
+  const stop = useRef(false);
+  const number = new Intl.NumberFormat();
+  const blocked = useUnsaved(task);
+
+  const run = async (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+    stop.current = false;
+    onBusy(true);
+    let token: string | null = null;
+    try {
+      const started = await ipc.dumpStart(connection.id, table, objectKind, structure, data);
+      if (!started) return onBusy(false);
+      token = started.token;
+      let written = 0;
+      setState({ phase: "writing", fileName: started.fileName, written, estimated: started.estimatedRows });
+      if (data) {
+        for (;;) {
+          if (stop.current) {
+            await ipc.dumpAbandon(token);
+            setState({ phase: "stopped" });
+            onBusy(false);
+            return;
+          }
+          const read = await ipc.dumpPage(token, written, DUMP_PAGE, perInsert);
+          written += read;
+          setState({ phase: "writing", fileName: started.fileName, written, estimated: started.estimatedRows });
+          if (read < DUMP_PAGE) break;
+        }
+      }
+      const path = await ipc.dumpFinish(token);
+      setState({ phase: "done", path, written });
+      toast.success(t("dump.done", { name: table.name, count: written }), { description: path });
+    } catch (err) {
+      if (token) await ipc.dumpAbandon(token).catch(() => {});
+      setError(errorMessage(err));
+      setState({ phase: "choose" });
+    } finally {
+      onBusy(false);
+    }
+  };
+
+  const writing = state.phase === "writing";
+  return (
+    <form data-dump-form onSubmit={(e) => void run(e)} className="flex min-h-0 flex-col">
+      <Header
+        icon={<FileDown className="size-5 shrink-0 text-accent-text" />}
+        title={t("dump.title", { name: table.name })}
+        connection={connection}
+        busy={writing}
+      />
+      <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-5 py-4">
+        <p className="text-[13px] leading-relaxed text-fg-muted">{t(view ? "dump.aboutView" : "dump.about")}</p>
+        <div className="flex flex-col gap-3">
+          {(
+            [
+              ["structure", structure, setStructure, writing],
+              ["data", data, setData, writing || view],
+            ] as const
+          ).map(([what, on, set, off]) => (
+            <div key={what} data-dump-option={what} className="flex items-center gap-3">
+              <div className="min-w-0 flex-1">
+                <div className="text-[13px] font-medium">{t(`dump.${what}`)}</div>
+                <div className="text-xs text-fg-subtle">{t(`dump.${what}Hint`)}</div>
+              </div>
+              <Switch label={t(`dump.${what}`)} checked={on} disabled={off} onChange={set} />
+            </div>
+          ))}
+        </div>
+        {data && (
+          <Field label={t("dump.perInsert")}>
+            <select
+              value={perInsert}
+              disabled={writing}
+              onChange={(e) => setPerInsert(Number(e.target.value) as (typeof PER_INSERT)[number])}
+              className="h-[34px] rounded-lg border border-border-strong bg-surface px-2 text-[13px]"
+            >
+              {PER_INSERT.map((n) => (
+                <option key={n} value={n}>
+                  {t("dump.rowsEach", { count: n })}
+                </option>
+              ))}
+            </select>
+          </Field>
+        )}
+        {blocked && (
+          <Notice tone="warn" icon={<TriangleAlert className="size-4" />}>
+            {t("dump.unsaved")}
+          </Notice>
+        )}
+        {state.phase === "writing" && (
+          <div data-dump-progress className="flex flex-col gap-1.5 rounded-lg border border-border bg-sunken px-3 py-2.5">
+            <div className="flex items-center gap-2 text-[13px]">
+              <Spinner className="size-3.5" />
+              <span className="min-w-0 flex-1 truncate">{t("dump.writing", { name: state.fileName })}</span>
+              <span className="text-xs text-fg-muted tabular-nums">{t("dump.rowsWritten", { count: state.written, formatted: number.format(state.written) })}</span>
+            </div>
+            {state.estimated !== null && state.estimated > 0 && (
+              <div className="h-1 overflow-hidden rounded bg-border">
+                <div className="h-full bg-accent transition-[width]" style={{ width: `${Math.min(100, (state.written / state.estimated) * 100)}%` }} />
+              </div>
+            )}
+          </div>
+        )}
+        {state.phase === "done" && (
+          <Notice tone="muted" icon={<FileDown className="size-4" />}>
+            <span data-dump-done>{t("dump.doneBody", { count: state.written, formatted: number.format(state.written), path: state.path })}</span>
+          </Notice>
+        )}
+        {state.phase === "stopped" && (
+          <Notice tone="muted" icon={<TriangleAlert className="size-4" />}>
+            <span data-dump-stopped>{t("dump.stopped")}</span>
+          </Notice>
+        )}
+        <Failure message={error} />
+      </div>
+      <Footer busy={writing}>
+        {writing ? (
+          <Button type="button" onClick={() => (stop.current = true)}>
+            {t("dump.stop")}
+          </Button>
+        ) : state.phase === "done" ? (
+          <Button type="button" variant="primary" onClick={onDone}>
+            {t("common.close")}
+          </Button>
+        ) : (
+          <Button type="submit" variant="primary" disabled={!structure && !data}>
+            {t("dump.export")}
+          </Button>
+        )}
       </Footer>
     </form>
   );
