@@ -62,6 +62,15 @@ pub fn page_sql(
             // REAL it checks that the text reads back as the same number, and writes more
             // digits when it would not: `printf('%.17g')` does not (1e300 came back changed).
             format!("quote({quoted})")
+        } else if engine == Engine::Mysql && col.base_type == "timestamp" {
+            // In UTC, which the file loads in: `CAST` would give the session's time zone, and
+            // the file would move every value when loaded where another zone is set. Taken
+            // from the stored seconds, so no zone (and no change of the clocks) is involved;
+            // the zero value is not a moment, and is kept as it is.
+            format!(
+                "CASE WHEN UNIX_TIMESTAMP({quoted}) = 0 THEN CAST({quoted} AS CHAR) \
+                 ELSE CAST(DATE_ADD(TIMESTAMP'1970-01-01 00:00:00', INTERVAL UNIX_TIMESTAMP({quoted}) SECOND) AS CHAR) END"
+            )
         } else if as_hex(engine, col) {
             match engine {
                 Engine::Postgres => format!("encode({quoted}, 'hex')"),
@@ -206,7 +215,16 @@ pub fn header(engine: Engine, table: &TableRef, written_at: &str, version: &str)
         table.name.replace('\n', " ")
     );
     match engine {
-        Engine::Mysql => out.push_str("SET NAMES utf8mb4;\nSET FOREIGN_KEY_CHECKS = 0;\n\n"),
+        // As mysqldump does: a key of 0 stays 0 (not the next number), backslashes escape
+        // whatever the server's default, TIMESTAMP values are in UTC as written, and the
+        // session's own settings are put back at the end.
+        Engine::Mysql => out.push_str(
+            "SET NAMES utf8mb4;\n\
+             SET @puricat_sql_mode = @@SESSION.sql_mode, @puricat_foreign_key_checks = @@SESSION.foreign_key_checks, \
+             @puricat_time_zone = @@SESSION.time_zone;\n\
+             SET SESSION sql_mode = 'NO_AUTO_VALUE_ON_ZERO,STRICT_ALL_TABLES', SESSION foreign_key_checks = 0, \
+             SESSION time_zone = '+00:00';\n\n",
+        ),
         Engine::Postgres => {
             out.push_str("SET client_encoding = 'UTF8';\nSET standard_conforming_strings = on;\n\n")
         }
@@ -289,7 +307,10 @@ pub fn footer(
         out.push('\n');
     }
     out.push_str(match engine {
-        Engine::Mysql => "\nSET FOREIGN_KEY_CHECKS = 1;\n",
+        Engine::Mysql => {
+            "\nSET SESSION sql_mode = @puricat_sql_mode, SESSION foreign_key_checks = @puricat_foreign_key_checks, \
+             SESSION time_zone = @puricat_time_zone;\n"
+        }
         Engine::Sqlite => "\nCOMMIT;\nPRAGMA foreign_keys = ON;\n",
         _ => "",
     });

@@ -97,14 +97,16 @@ async fn mysql_dump_loads_back_the_same_rows() {
             "CREATE TABLE items (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(80) NOT NULL, note TEXT NULL, \
                amount DECIMAL(12,2) NULL, ratio DOUBLE NULL, flags BIT(3) NULL, raw VARBINARY(16) NULL, \
                made DATETIME(3) NULL, doc JSON NULL, size ENUM('s','m','l') NULL, pt POINT NULL, \
-               twice DECIMAL(13,2) AS (amount * 2) VIRTUAL)",
+               seen TIMESTAMP(3) NULL, twice DECIMAL(13,2) AS (amount * 2) VIRTUAL)",
         )
         .await
         .unwrap();
+        // Written in a time zone of its own; a zero timestamp and a key of 0 need a lax mode.
+        conn.execute("SET time_zone = '+07:00', sql_mode = 'NO_AUTO_VALUE_ON_ZERO'").await.unwrap();
         conn.execute(
-            "INSERT INTO items (name, note, amount, ratio, flags, raw, made, doc, size, pt) VALUES \
-               ('สวัสดี O''Brien', 'a\\\\b \\\"q\\\" ; -- not a comment', 12.50, 0.1 + 0.2, b'101', 0x00FF0A, '2026-12-13 01:02:03.456', '{\"a\": [1, 2.50]}', 'm', ST_GeomFromText('POINT(1 2)')), \
-               ('two', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+            "INSERT INTO items (name, note, amount, ratio, flags, raw, made, doc, size, pt, seen) VALUES \
+               ('สวัสดี O''Brien', 'a\\\\b \\\"q\\\" ; -- not a comment', 12.50, 0.1 + 0.2, b'101', 0x00FF0A, '2026-12-13 01:02:03.456', '{\"a\": [1, 2.50]}', 'm', ST_GeomFromText('POINT(1 2)'), '2026-12-13 01:02:03.456'), \
+               ('two', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, '0000-00-00 00:00:00')",
         )
         .await
         .unwrap();
@@ -113,18 +115,31 @@ async fn mysql_dump_loads_back_the_same_rows() {
             conn.execute(format!("INSERT INTO items (name, amount) VALUES ('row {i}', {i}.25)").as_str()).await.unwrap();
         }
         conn.execute("DELETE FROM items WHERE id = 5").await.unwrap();
+        conn.execute("INSERT INTO items (id, name) VALUES (0, 'zero')").await.unwrap();
         let session = Session::connect(&profile, password.as_deref()).await.unwrap();
         let ta = TableRef { database: da.clone(), schema: None, name: "items".into() };
         let text = dump_text(&session, &ta, 7, 3).await;
-        assert!(text.contains("SET FOREIGN_KEY_CHECKS = 0;") && text.contains("X'00FF0A'"), "{text}");
+        assert!(text.contains("foreign_key_checks = 0") && text.contains("X'00FF0A'"), "{text}");
+        assert!(text.contains("'2026-12-12 18:02:03.456'"), "a TIMESTAMP is written in UTC: {text}");
         assert!(!text.contains("`twice`) VALUES"), "a generated column is not written");
 
+        // Loaded in yet another time zone, and under the server's own (strict) mode.
         let mut into = sqlx::MySqlConnection::connect_with(&opts.database(&db_)).await.unwrap();
+        into.execute("SET time_zone = '-05:00'").await.unwrap();
         into.execute(text.as_str()).await.unwrap_or_else(|e| panic!("{e}\n{text}"));
+        let settings: (String, i64) = sqlx::query_as("SELECT @@SESSION.time_zone, @@SESSION.foreign_key_checks").fetch_one(&mut into).await.unwrap();
+        assert_eq!(settings, ("-05:00".to_string(), 1), "the loader's own settings are put back");
         let tb = TableRef { database: db_.clone(), schema: None, name: "items".into() };
         let (from, to) = (all_rows(&session, &ta).await, all_rows(&session, &tb).await);
-        assert_eq!(from.len(), 24);
+        assert_eq!(from.len(), 25);
         assert_eq!(to, from);
+        // The same moment, not the same clock reading; the zero timestamp and the key 0 kept.
+        let moment = "SELECT CAST(UNIX_TIMESTAMP(seen) AS CHAR), CAST((SELECT CAST(seen AS CHAR) FROM items WHERE id = 2) AS CHAR), \
+                      (SELECT name FROM items WHERE id = 0) FROM items WHERE id = 1";
+        let before: (String, String, String) = sqlx::query_as(moment).fetch_one(&mut conn).await.unwrap();
+        let after: (String, String, String) = sqlx::query_as(moment).fetch_one(&mut into).await.unwrap();
+        assert_eq!(before, ("1797098523.456".to_string(), "0000-00-00 00:00:00.000".to_string(), "zero".to_string()));
+        assert_eq!(after, before);
         // The generated column computed again; the next key after the largest loaded.
         let twice: (String,) = sqlx::query_as("SELECT CAST(twice AS CHAR) FROM items WHERE id = 1").fetch_one(&mut into).await.unwrap();
         assert_eq!(twice.0, "25.00");
