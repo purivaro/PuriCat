@@ -206,6 +206,16 @@ pub fn local_name(engine: Engine, table: &TableRef) -> Result<String> {
     })
 }
 
+/// A table's definition split around its rows: what must exist before them (the table, its
+/// keys and checks), and what comes after them. Foreign keys, indexes and triggers come
+/// after: a foreign key would check each row against rows not loaded yet (PostgreSQL has no
+/// switch to turn that off), and a trigger would change the rows a second time.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Definition {
+    pub before_rows: String,
+    pub after_rows: String,
+}
+
 /// What a dump starts with: what it is, and the session settings that make it read back as
 /// it was written.
 pub fn header(engine: Engine, table: &TableRef, written_at: &str, version: &str) -> String {
@@ -314,6 +324,25 @@ pub fn footer(
         Engine::Sqlite => "\nCOMMIT;\nPRAGMA foreign_keys = ON;\n",
         _ => "",
     });
+    Ok(out)
+}
+
+/// What ends a dump: the definition's part that follows the rows (`after_rows`, empty when
+/// the structure is not written), then the [`footer`].
+pub fn ending(
+    engine: Engine,
+    table: &TableRef,
+    meta: &TableMeta,
+    computed: &[String],
+    after_rows: &str,
+    with_data: bool,
+) -> Result<String> {
+    let mut out = String::new();
+    if !after_rows.trim().is_empty() {
+        out.push('\n');
+        out.push_str(&statement(after_rows));
+    }
+    out.push_str(&footer(engine, table, meta, computed, with_data)?);
     Ok(out)
 }
 

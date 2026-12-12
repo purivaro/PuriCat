@@ -88,6 +88,8 @@ pub struct DumpJob {
     pub meta: puricat_core::db::TableMeta,
     /// Columns the server computes, left out of the rows.
     pub computed: Vec<String>,
+    /// The table's foreign keys, indexes and triggers, written after the rows.
+    pub after_rows: String,
     pub data: bool,
     pub target: std::path::PathBuf,
     pub partial: std::path::PathBuf,

@@ -342,6 +342,34 @@ impl SqliteSession {
     /// The statements SQLite keeps in the file for a table or a view, followed by those of
     /// its indexes and triggers. Indexes SQLite made by itself have no text and are left out.
     pub async fn table_definition(&self, table: &TableRef, kind: ObjectKind) -> Result<String> {
+        let (own, around) = self.definition_parts(table, kind).await?;
+        Ok(std::iter::once(own)
+            .chain(around)
+            .collect::<Vec<_>>()
+            .join("\n\n"))
+    }
+
+    /// The definition split around a table's rows ([`super::dump::Definition`]): the table
+    /// before them, its indexes and triggers after, so that the table's triggers do not run
+    /// on the rows as they load.
+    pub async fn table_definition_around_rows(
+        &self,
+        table: &TableRef,
+        kind: ObjectKind,
+    ) -> Result<super::dump::Definition> {
+        let (own, around) = self.definition_parts(table, kind).await?;
+        Ok(super::dump::Definition {
+            before_rows: own,
+            after_rows: around.join("\n\n"),
+        })
+    }
+
+    /// The table's (or view's) own statement, and those of its indexes and triggers.
+    async fn definition_parts(
+        &self,
+        table: &TableRef,
+        kind: ObjectKind,
+    ) -> Result<(String, Vec<String>)> {
         only_main(&table.database)?;
         let name = [Some(table.name.clone())];
         let kind = if kind == ObjectKind::Table {
@@ -349,15 +377,16 @@ impl SqliteSession {
         } else {
             "view"
         };
+        let ended = |sql: String| format!("{};", sql.trim_end().trim_end_matches(';'));
         let own = self
             .query_text(
                 &format!("SELECT sql FROM main.sqlite_master WHERE type = '{kind}' AND name = ?"),
                 &name,
             )
-            .await?;
-        let own = own
+            .await?
             .into_iter()
             .next()
+            .and_then(|row| row.into_iter().next().flatten())
             .ok_or_else(|| Error::NotFound(format!("Table {}", table.name)))?;
         let around = self
             .query_text(
@@ -366,13 +395,12 @@ impl SqliteSession {
                  ORDER BY type, name",
                 &name,
             )
-            .await?;
-        Ok(std::iter::once(own)
-            .chain(around)
+            .await?
+            .into_iter()
             .filter_map(|row| row.into_iter().next().flatten())
-            .map(|sql| format!("{};", sql.trim_end().trim_end_matches(';')))
-            .collect::<Vec<_>>()
-            .join("\n\n"))
+            .map(ended)
+            .collect();
+        Ok((ended(own), around))
     }
 
     /// Run one statement that is not a query and has no parameters (a change from a form).

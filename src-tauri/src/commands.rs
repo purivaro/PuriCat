@@ -1607,7 +1607,7 @@ pub async fn dump_start(
         Vec::new()
     };
     let definition = if structure {
-        Some(session.table_definition(&table, kind).await?)
+        Some(session.table_definition_around_rows(&table, kind).await?)
     } else {
         None
     };
@@ -1648,7 +1648,7 @@ pub async fn dump_start(
     );
     if let Some(definition) = &definition {
         text.push_str(&dump::sequences(engine, &meta));
-        text.push_str(&dump::statement(&definition.sql));
+        text.push_str(&dump::statement(&definition.before_rows));
     }
     tokio::fs::write(&partial, text)
         .await
@@ -1662,6 +1662,7 @@ pub async fn dump_start(
             table,
             meta,
             computed,
+            after_rows: definition.map(|d| d.after_rows).unwrap_or_default(),
             data,
             target,
             partial,
@@ -1738,11 +1739,13 @@ pub async fn dump_finish(state: State<'_, AppState>, token: String) -> Result<St
         .remove(&token)
         .ok_or_else(|| Error::NotFound("This dump (start it again)".into()))?;
     let session = state.session(&job.connection_id).await?;
-    let footer = dump::footer(
+    // The foreign keys, indexes and triggers once the rows are in, then the footer.
+    let footer = dump::ending(
         session.engine(),
         &job.table,
         &job.meta,
         &job.computed,
+        &job.after_rows,
         job.data,
     )?;
     tokio::task::block_in_place(|| {

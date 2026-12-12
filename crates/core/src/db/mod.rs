@@ -1094,6 +1094,25 @@ impl Session {
         Ok(ddl::Definition { sql, source })
     }
 
+    /// A table's definition split around its rows ([`dump::Definition`]), for loading rows
+    /// into it. MySQL's `SHOW CREATE TABLE` keeps its foreign keys (the file turns their checks
+    /// off) and has no triggers: they are not written.
+    pub async fn table_definition_around_rows(
+        &self,
+        table: &TableRef,
+        kind: ObjectKind,
+    ) -> Result<dump::Definition> {
+        match self {
+            Session::SqlServer(_) => Err(not_for_sqlserver()),
+            Session::MySql(s) => Ok(dump::Definition {
+                before_rows: s.table_definition(table, kind).await?,
+                after_rows: String::new(),
+            }),
+            Session::Postgres(s) => s.table_definition_around_rows(table, kind).await,
+            Session::Sqlite(s) => s.table_definition_around_rows(table, kind).await,
+        }
+    }
+
     /// What a table or a view is tied to, and the facts the server keeps about it.
     pub async fn table_info(&self, table: &TableRef, kind: ObjectKind) -> Result<info::TableInfo> {
         match self {
@@ -1115,7 +1134,11 @@ impl Session {
     ) -> Result<Vec<Vec<Option<String>>>> {
         self.refuse_sqlserver()?;
         let sql = dump::page_sql(self.engine(), table, meta, computed, offset, limit)?;
-        self.query_text(&table.database, &sql, &[]).await
+        match self {
+            // Dates, intervals and floats in a text every server reads back the same.
+            Session::Postgres(s) => s.query_text_portable(&table.database, &sql).await,
+            _ => self.query_text(&table.database, &sql, &[]).await,
+        }
     }
 
     /// The columns of a table the server computes from an expression, which refuse a value:

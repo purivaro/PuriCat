@@ -36,10 +36,10 @@ async fn dump_text(session: &Session, table: &TableRef, page: usize, per_insert:
     let mut text = dump::header(engine, table, "2026-12-13 01:00:00", "test");
     text.push_str(&dump::sequences(engine, &meta));
     let definition = session
-        .table_definition(table, ObjectKind::Table)
+        .table_definition_around_rows(table, ObjectKind::Table)
         .await
         .unwrap();
-    text.push_str(&dump::statement(&definition.sql));
+    text.push_str(&dump::statement(&definition.before_rows));
     let mut offset = 0u64;
     loop {
         let rows = session
@@ -55,7 +55,17 @@ async fn dump_text(session: &Session, table: &TableRef, page: usize, per_insert:
             break;
         }
     }
-    text.push_str(&dump::footer(engine, table, &meta, &computed, true).unwrap());
+    text.push_str(
+        &dump::ending(
+            engine,
+            table,
+            &meta,
+            &computed,
+            &definition.after_rows,
+            true,
+        )
+        .unwrap(),
+    );
     text
 }
 
@@ -200,26 +210,46 @@ async fn postgres_dump_loads_back_the_same_rows() {
                 '{\"a\": [1, 2.50]}', '{\"x y\",z}', 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11', true), \
                ('two', NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL); \
              INSERT INTO app.items (name, amount) SELECT 'row ' || g, g + 0.25 FROM generate_series(1, 23) g; \
-             DELETE FROM app.items WHERE id = 5;",
+             DELETE FROM app.items WHERE id = 5; \
+             ALTER TABLE app.items ADD COLUMN parent int REFERENCES app.items (id); \
+             UPDATE app.items SET parent = 3 WHERE id = 1; \
+             CREATE FUNCTION app.mark() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.name := NEW.name || '!'; RETURN NEW; END $$; \
+             CREATE TRIGGER items_mark BEFORE INSERT ON app.items FOR EACH ROW EXECUTE FUNCTION app.mark(); \
+             ALTER TABLE app.items ADD COLUMN day date, ADD COLUMN span interval; \
+             UPDATE app.items SET day = '2026-12-13', span = '1 day 02:03:04.5' WHERE id = 1;",
         )
         .await
         .unwrap();
+        // The database read in other styles than the server's defaults: a date as `13/12/2026`
+        // and an interval as `+1 +2:03:04.5` would not read back the same elsewhere.
+        conn.execute(format!("ALTER DATABASE \"{da}\" SET datestyle = 'SQL, DMY'; ALTER DATABASE \"{da}\" SET intervalstyle = 'sql_standard'").as_str())
+            .await
+            .unwrap();
         let session = Session::connect(&p, pw.as_deref()).await.unwrap();
         let ta = TableRef { database: da.clone(), schema: Some("app".into()), name: "items".into() };
         let text = dump_text(&session, &ta, 7, 3).await;
         assert!(text.contains("OVERRIDING SYSTEM VALUE") && text.contains("'\\x00ff0a'"), "{text}");
+        assert!(text.contains("'2026-12-13'") && text.contains("'1 day 02:03:04.5'"), "dates and intervals in ISO and PostgreSQL's style: {text}");
 
         let mut into = sqlx::PgConnection::connect_with(&ob).await.unwrap();
-        into.execute("CREATE SCHEMA app").await.unwrap();
+        // The trigger's function is the schema's, not the table's: the loader has it already.
+        into.execute(
+            "CREATE SCHEMA app; \
+             CREATE FUNCTION app.mark() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.name := NEW.name || '!'; RETURN NEW; END $$;",
+        )
+        .await
+        .unwrap();
         into.execute(text.as_str()).await.unwrap_or_else(|e| panic!("{e}\n{text}"));
         let tb = TableRef { database: db_.clone(), schema: Some("app".into()), name: "items".into() };
         let (from, to) = (all_rows(&session, &ta).await, all_rows(&session, &tb).await);
         assert_eq!(from.len(), 24);
         assert_eq!(to, from);
-        // Both sequences moved past what was loaded: the identity and the serial.
+        // Both sequences moved past what was loaded: the identity and the serial. The trigger
+        // and the foreign key came after the rows, and are there for the next one.
         into.execute("INSERT INTO app.items (name) VALUES ('next')").await.unwrap();
         let next: (i32, i32, Option<String>) =
-            sqlx::query_as("SELECT id, code, twice::text FROM app.items WHERE name = 'next'").fetch_one(&mut into).await.unwrap();
+            sqlx::query_as("SELECT id, code, twice::text FROM app.items WHERE name = 'next!'").fetch_one(&mut into).await.unwrap();
+        assert!(into.execute("UPDATE app.items SET parent = 999 WHERE id = 1").await.is_err(), "the foreign key holds");
         assert_eq!((next.0, next.1, next.2), (26, 26, None));
         session.close().await;
     })
@@ -276,6 +306,9 @@ async fn sqlite_dump_loads_back_the_same_rows() {
         conn.execute("DELETE FROM items WHERE id = 5")
             .await
             .unwrap();
+        conn.execute("CREATE TRIGGER items_mark AFTER INSERT ON items BEGIN UPDATE items SET name = name || '!' WHERE id = NEW.id; END")
+            .await
+            .unwrap();
         conn.close().await.unwrap();
         let from_session = Session::connect(&profile(&pa), None).await.unwrap();
         let table = TableRef {
@@ -324,8 +357,9 @@ async fn sqlite_dump_loads_back_the_same_rows() {
         into.execute("INSERT INTO items (name) VALUES ('next')")
             .await
             .unwrap();
+        // The trigger came after the rows, and is there for the next one.
         let next: (i64, Option<f64>) =
-            sqlx::query_as("SELECT id, twice FROM items WHERE name = 'next'")
+            sqlx::query_as("SELECT id, twice FROM items WHERE name = 'next!'")
                 .fetch_one(&mut into)
                 .await
                 .unwrap();
