@@ -14,7 +14,7 @@ The SQL export ([ADR 0041](0041-sql-export-of-a-table.md)) has a reader whose te
 
 1. **"Compare data with…" in a table's menu** on MySQL, PostgreSQL and SQLite. The other table can be on any connection of the same engine; the table of the same name is chosen by default, and the table itself is refused. Nothing is written.
 
-2. **Rows are matched by the primary key**, which both tables must have, on the same columns. A table without one is refused: there is nothing to match rows by.
+2. **Rows are matched by the primary key**, which both tables must have, on the same columns. A table without one is refused: there is nothing to match rows by. So is a key that holds NULL (SQLite allows one): such a row matches nothing. On MySQL the keys are looked up under the settings their literals are written for (UTC, backslashes as escapes), on a connection of their own.
 
 3. **The columns compared** are those both tables have. Left out, and listed:
    - a column on one side only;
@@ -30,10 +30,10 @@ The SQL export ([ADR 0041](0041-sql-export-of-a-table.md)) has a reader whose te
    - the first 20 keys of each kind that differs;
    - the columns not compared;
    - a script that makes the target like the source:
-     - under the export's session settings;
+     - that changes no session setting: it runs in a query tab, where a statement that fails would leave a setting on the tab's connection. Its literals read the same in any session instead: MySQL text with a backslash or a control character in hex (`_utf8mb4 X'…'`), MySQL TIMESTAMPs (read in UTC) through `CONVERT_TZ` to the session's zone, PostgreSQL text with a backslash as `E''`. Foreign key checks stay on;
      - multi-row `INSERT`s for the rows only in the source (on PostgreSQL with `OVERRIDING SYSTEM VALUE` for an identity key, and its sequence set past them after);
      - an `UPDATE` of only the columns that differ for each different row;
-     - `DELETE`s for the rows only in the target, written as comments, as the structure compare writes its drops.
+     - `DELETE`s for the rows only in the target, written as comments, as the structure compare writes its drops. Every line of such a statement is commented, since a key may hold a line break, and names in comments lose theirs.
 
    Above 10,000 differences the counts come without a script: that is a copy, and Copy table to… or Copy rows to… move rows in bulk.
 
@@ -54,6 +54,7 @@ The SQL export ([ADR 0041](0041-sql-export-of-a-table.md)) has a reader whose te
 - One IPC command, `compare_data`, stopped with `cancel_job`.
 - On a case-insensitive MySQL collation, a key that differs only in case is looked up as the same row by the server but compared as text. It shows as only in the source, and the script's `INSERT` of it fails. This is not covered.
 - The two passes are separate reads, not one snapshot.
+- Without session settings, a MySQL key of 0 in an `AUTO_INCREMENT` column is inserted as the next number unless the tab's `sql_mode` has `NO_AUTO_VALUE_ON_ZERO`, and rows whose foreign keys point at rows inserted later in the script are refused: the tab says which statement failed.
 
 ## Licensing
 

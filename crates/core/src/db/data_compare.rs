@@ -158,6 +158,7 @@ pub async fn compare(
             break;
         }
         let page_keys: Vec<Vec<Option<String>>> = rows.iter().map(|r| r[..keys].to_vec()).collect();
+        refuse_null_keys(engine, from, &page_keys)?;
         let found = target
             .read_exact(
                 &to.database,
@@ -196,6 +197,7 @@ pub async fn compare(
         cancelled(stop)?;
         let sql = dump::page_sql(engine, to, &keys_of_b, &[], offset, PAGE)?;
         let page_keys = target.read_exact(&to.database, &sql).await?;
+        refuse_null_keys(engine, to, &page_keys)?;
         offset += page_keys.len() as u64;
         if page_keys.is_empty() {
             break;
@@ -211,10 +213,10 @@ pub async fn compare(
                 out.only_in_target += 1;
                 sample(&mut out.samples.only_in_target, key);
                 if differences(&out) <= MAX_DIFFERENCES {
-                    deletes.push(format!(
-                        "-- DELETE FROM {name_b} WHERE {};",
+                    deletes.push(commented(&format!(
+                        "DELETE FROM {name_b} WHERE {};",
                         key_condition(engine, &key_b, key)
-                    ));
+                    )));
                 }
             }
         }
@@ -238,16 +240,10 @@ pub async fn compare(
             out.different,
             place(to),
         );
-        script.push_str(&dump::settings(engine));
+        // No session settings: the script runs in a query tab, where a statement that fails
+        // would leave them on the tab's connection. Its literals read the same in any session.
         if !inserts.is_empty() {
-            script.push_str(&dump::inserts(
-                engine,
-                to,
-                &target_meta,
-                &[],
-                &inserts,
-                100,
-            )?);
+            script.push_str(&insert_statements(engine, &name_b, &cols_b, &inserts)?);
             let resets = dump::sequence_resets(engine, to, &target_meta, &[])?;
             if !resets.is_empty() {
                 script.push_str(&resets.join("\n"));
@@ -264,7 +260,6 @@ pub async fn compare(
             script.push_str(&deletes.join("\n"));
             script.push('\n');
         }
-        script.push_str(&dump::settings_back(engine));
         out.script = Some(script);
     }
     Ok(out)
@@ -311,7 +306,7 @@ fn update(
             set.push(format!(
                 "{} = {}",
                 write::quote(engine, &col.name)?,
-                dump::literal(engine, col, row.get(i).and_then(|v| v.as_deref()))
+                script_literal(engine, col, row.get(i).and_then(|v| v.as_deref()))
             ));
         }
     }
@@ -329,7 +324,7 @@ fn key_condition(engine: Engine, key: &[&ColumnMeta], values: &[Option<String>])
             format!(
                 "{} = {}",
                 write::quote(engine, &col.name).unwrap_or_else(|_| col.name.clone()),
-                dump::literal(engine, col, values.get(i).and_then(|v| v.as_deref()))
+                script_literal(engine, col, values.get(i).and_then(|v| v.as_deref()))
             )
         })
         .collect::<Vec<_>>()
@@ -354,9 +349,102 @@ fn cancelled(stop: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
+/// A table's place, for the script's comments: a line break in a name would end the comment.
 fn place(table: &TableRef) -> String {
-    match &table.schema {
+    let text = match &table.schema {
         Some(schema) => format!("{}.{schema}.{}", table.database, table.name),
         None => format!("{}.{}", table.database, table.name),
+    };
+    text.replace(['\r', '\n'], " ")
+}
+
+/// A statement as comment lines: every line of it, since a value may hold a line break, which
+/// would end a `--` comment and let the rest run.
+fn commented(statement: &str) -> String {
+    statement
+        .split(['\r', '\n'])
+        .map(|line| format!("-- {line}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// A literal for the sync script, which runs in a query tab under that tab's own session:
+/// it must mean the same whatever the session's settings. MySQL text with a backslash or a
+/// control character is written in hex (`NO_BACKSLASH_ESCAPES` would read an escape as two
+/// characters), and a TIMESTAMP (read in UTC) is converted to the session's zone; PostgreSQL
+/// text with a backslash is an `E''` string (`standard_conforming_strings` may be off).
+fn script_literal(engine: Engine, col: &ColumnMeta, value: Option<&str>) -> String {
+    let plain = dump::literal(engine, col, value);
+    let Some(v) = value else { return plain };
+    if !plain.starts_with('\'') {
+        return plain;
     }
+    match engine {
+        Engine::Mysql if col.base_type == "timestamp" && !v.starts_with("0000-00-00") => {
+            format!("CONVERT_TZ({plain}, '+00:00', @@session.time_zone)")
+        }
+        Engine::Mysql if v.contains(['\\', '\0', '\n', '\r', '\u{1a}']) => {
+            let hex: String = v.as_bytes().iter().map(|b| format!("{b:02X}")).collect();
+            format!("_utf8mb4 X'{hex}'")
+        }
+        Engine::Postgres if v.contains('\\') => format!("E{}", plain.replace('\\', "\\\\")),
+        _ => plain,
+    }
+}
+
+/// Multi-row `INSERT`s of the script, 100 rows each, with its literals.
+fn insert_statements(
+    engine: Engine,
+    name: &str,
+    columns: &[&ColumnMeta],
+    rows: &[Vec<Option<String>>],
+) -> Result<String> {
+    let names = columns
+        .iter()
+        .map(|c| write::quote(engine, &c.name))
+        .collect::<Result<Vec<_>>>()?
+        .join(", ");
+    // An identity column (GENERATED ALWAYS) refuses a value unless the INSERT says so.
+    let overriding = if engine == Engine::Postgres && columns.iter().any(|c| c.generated) {
+        " OVERRIDING SYSTEM VALUE"
+    } else {
+        ""
+    };
+    let mut out = String::new();
+    for chunk in rows.chunks(100) {
+        let values: Vec<String> = chunk
+            .iter()
+            .map(|row| {
+                let cells: Vec<String> = columns
+                    .iter()
+                    .enumerate()
+                    .map(|(i, col)| {
+                        script_literal(engine, col, row.get(i).and_then(|v| v.as_deref()))
+                    })
+                    .collect();
+                format!("  ({})", cells.join(", "))
+            })
+            .collect();
+        out.push_str(&format!(
+            "INSERT INTO {name} ({names}){overriding} VALUES\n{};\n",
+            values.join(",\n")
+        ));
+    }
+    Ok(out)
+}
+
+/// Rows are matched by their key: a NULL in it (SQLite allows one) matches nothing.
+fn refuse_null_keys(engine: Engine, table: &TableRef, keys: &[Vec<Option<String>>]) -> Result<()> {
+    let null = |v: &Option<String>| match v {
+        None => true,
+        // SQLite's reader gives literals: NULL is the word, a text 'NULL' is quoted.
+        Some(text) => engine == Engine::Sqlite && text == "NULL",
+    };
+    if keys.iter().any(|key| key.iter().any(null)) {
+        return Err(Error::Invalid(format!(
+            "{} has rows whose primary key holds NULL: such rows cannot be matched",
+            table.name
+        )));
+    }
+    Ok(())
 }

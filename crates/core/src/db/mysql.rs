@@ -569,6 +569,30 @@ impl MySqlSession {
         Ok(out)
     }
 
+    /// [`Self::query_text`] under the settings the export's literals are written for
+    /// ([`super::dump::MYSQL_LOAD_SETTINGS`]: UTC, backslashes as escapes), on a connection
+    /// of its own that is closed afterwards, so that a literal in the query (a key looked
+    /// up by the data compare) means what it was written to mean, whatever the server's
+    /// defaults.
+    pub async fn query_text_settled(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
+        let mut conn = self.pool.acquire().await.map_err(Error::database)?.detach();
+        let result = match conn.execute(super::dump::MYSQL_LOAD_SETTINGS).await {
+            Ok(_) => sqlx::query(sql).fetch_all(&mut conn).await,
+            Err(e) => Err(e),
+        };
+        let _ = sqlx::Connection::close(conn).await;
+        let rows = result.map_err(Error::database)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let mut cells = Vec::with_capacity(r.len());
+            for i in 0..r.len() {
+                cells.push(text(r, i)?);
+            }
+            out.push(cells);
+        }
+        Ok(out)
+    }
+
     pub async fn open_console(&self, database: Option<&str>) -> Result<Console> {
         Console::mysql(&self.pool, database).await
     }
