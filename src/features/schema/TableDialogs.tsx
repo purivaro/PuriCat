@@ -451,15 +451,21 @@ function TableCopyForm({ task, onBusy, onDone }: FormProps) {
   const number = new Intl.NumberFormat();
   const blocked = useUnsaved(task);
   const into = connections.find((c) => c.id === targetId);
-  const status = sessionOf(sessions, targetId).status;
+  const targetSession = sessionOf(sessions, targetId);
+  const status = targetSession.status;
   const readOnly = !!into?.readOnly;
   const production = into?.environment === "production";
   const copying = state.phase === "copying";
   const locked = state.phase !== "choose";
 
-  // The target: connected when chosen, then its databases (not the table's own).
+  // The target: connected when chosen (after a failure, once more each time it is chosen),
+  // then its databases (not the table's own).
+  const tried = useRef<string | null>(null);
   useEffect(() => {
-    if (status === "idle" || status === "error") void useConnections.getState().connect(targetId);
+    if (status === "idle" || (status === "error" && tried.current !== targetId)) {
+      tried.current = targetId;
+      void useConnections.getState().connect(targetId);
+    }
   }, [targetId, status]);
   useEffect(() => {
     if (status !== "connected") return;
@@ -496,14 +502,18 @@ function TableCopyForm({ task, onBusy, onDone }: FormProps) {
   const current = plan?.of === key ? plan : null;
   const where = current?.plan ? [database, current.plan.target.schema].filter(Boolean).join(".") : database;
 
+  // One copy at a time: the form is locked from the click on, while the table is made.
+  const runningNow = useRef(false);
   const run = async (e: FormEvent) => {
     e.preventDefault();
-    if (!current?.plan) return;
+    if (!current?.plan || runningNow.current) return;
+    runningNow.current = true;
     setError(null);
     stop.current = false;
     onBusy(true);
     let token: string | null = null;
     let written = 0;
+    setState({ phase: "copying", written, estimated: current.plan.estimatedRows });
     try {
       const started = await ipc.tableCopyStart(connection.id, table, targetId, database, data);
       token = started.token;
@@ -530,6 +540,7 @@ function TableCopyForm({ task, onBusy, onDone }: FormProps) {
       // Once the table is made, the form does not offer the copy again: it is there.
       setState(token ? { phase: "stopped", written } : { phase: "choose" });
     } finally {
+      runningNow.current = false;
       onBusy(false);
       if (token) void useConnections.getState().loadObjects(targetId, database, current.plan.target.schema);
     }
@@ -579,6 +590,7 @@ function TableCopyForm({ task, onBusy, onDone }: FormProps) {
             <Spinner className="size-3" /> {t("copy.connecting")}
           </p>
         )}
+        {targetSession.status === "error" && <Failure message={targetSession.message || t("copy.cannotConnect")} />}
         <div data-table-copy-option="data" className="flex items-center gap-3">
           <div className="min-w-0 flex-1">
             <div className="text-[13px] font-medium">{t("tableCopy.rows")}</div>
@@ -598,7 +610,7 @@ function TableCopyForm({ task, onBusy, onDone }: FormProps) {
         )}
         {blocked && (
           <Notice tone="warn" icon={<TriangleAlert className="size-4" />}>
-            {t("dump.unsaved")}
+            {t("tableCopy.unsaved")}
           </Notice>
         )}
         {database && !current && !locked && (
