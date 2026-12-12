@@ -2095,4 +2095,25 @@ async fn table_information_reads_the_file() {
         )
         .await
         .is_err());
+
+    // A file has triggers and no procedures: the explorer lists them, and their text.
+    let routines = session.list_routines("main", None).await.unwrap();
+    assert_eq!(
+        routines
+            .iter()
+            .map(|r| (r.name.as_str(), r.table.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            ("orders_guard", Some("orders")),
+            ("orders_stamp", Some("orders"))
+        ]
+    );
+    let text = session
+        .routine_definition("main", &routines[0])
+        .await
+        .unwrap();
+    assert_eq!(
+        text.sql,
+        "CREATE TRIGGER orders_guard BEFORE DELETE ON orders BEGIN SELECT 1; END;"
+    );
 }

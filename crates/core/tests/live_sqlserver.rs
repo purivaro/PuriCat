@@ -1161,6 +1161,47 @@ async fn table_information_from_the_catalogue() {
     );
     assert_eq!(sizes(&by_reader), sizes(&by_sa));
 
+    // Routines of the schema: the procedure, and the triggers with their tables; their text
+    // for `sa`, a refusal naming VIEW DEFINITION for the reader.
+    use puricat_core::db::routines::RoutineKind;
+    let routines = session.list_routines(&db, Some("shop")).await.unwrap();
+    assert_eq!(
+        routines
+            .iter()
+            .map(|r| (r.name.as_str(), r.kind, r.table.as_deref()))
+            .collect::<Vec<_>>(),
+        [
+            ("p_count", RoutineKind::Procedure, None),
+            ("tr_orders_check", RoutineKind::Trigger, Some("orders")),
+            ("tr_orders_off", RoutineKind::Trigger, Some("orders")),
+        ]
+    );
+    let text = session.routine_definition(&db, &routines[0]).await.unwrap();
+    assert_eq!(
+        text.sql,
+        "CREATE PROCEDURE shop.p_count AS SELECT COUNT(*) FROM shop.orders"
+    );
+    // A login that may only read rows is not shown a procedure it may not run; the triggers of
+    // tables it reads it is shown, without their text.
+    let seen = as_reader.list_routines(&db, Some("shop")).await.unwrap();
+    assert_eq!(
+        seen.iter()
+            .map(|r| (r.name.as_str(), r.kind))
+            .collect::<Vec<_>>(),
+        [
+            ("tr_orders_check", RoutineKind::Trigger),
+            ("tr_orders_off", RoutineKind::Trigger)
+        ]
+    );
+    assert!(matches!(
+        as_reader.routine_definition(&db, &routines[0]).await,
+        Err(Error::NotFound(_))
+    ));
+    match as_reader.routine_definition(&db, &seen[0]).await {
+        Err(Error::Unsupported(m)) => assert!(m.contains("VIEW DEFINITION"), "{m}"),
+        other => panic!("the reader's trigger: {:?}", other.map(|d| d.sql)),
+    }
+
     as_reader.close().await;
     drop(as_reader);
     session.close().await;

@@ -457,6 +457,20 @@ export interface TableColumns {
   estimatedRows: number | null;
 }
 
+export type RoutineKind = "procedure" | "function" | "trigger";
+
+/** A procedure, a function or a trigger (`db::routines::Routine`). */
+export interface Routine {
+  /** What the server is asked for again: a name, or an object id. */
+  id: string;
+  name: string;
+  kind: RoutineKind;
+  /** PostgreSQL's arguments, which tell overloads apart. */
+  arguments: string | null;
+  /** The table a trigger fires on. */
+  table: string | null;
+}
+
 /** What the server keeps about a table, each only where the engine has it (`db::info::Facts`). */
 export interface TableFacts {
   engine: string | null;
@@ -518,7 +532,7 @@ export interface TableDefinition {
    * file, a SQL Server view's own text ("module"), or text put together from SQL Server's
    * catalogue ("sqlserver").
    */
-  source: "server" | "catalogue" | "file" | "module" | "sqlserver";
+  source: "server" | "catalogue" | "file" | "module" | "sqlserver" | "routine";
 }
 
 /** A change to one table or view, from a form of the explorer's table menu. */

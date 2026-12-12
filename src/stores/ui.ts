@@ -1,6 +1,6 @@
 import { create } from "zustand";
 
-import type { ConnectionView, FlushKind, ObjectKind, TableRef } from "../lib/types";
+import type { ConnectionView, FlushKind, ObjectKind, Routine, TableRef } from "../lib/types";
 
 /** Something a database's or a connection's menu asked to do to the server. */
 export type DatabaseTask =
@@ -17,6 +17,14 @@ export interface TableTask {
 }
 
 /** The name of a group to ask for: a new one for a connection, or another for a group. */
+/** A routine the explorer listed, and where it lives. */
+export interface RoutineTarget {
+  connection: ConnectionView;
+  database: string;
+  schema: string | null;
+  routine: Routine;
+}
+
 export type GroupTask = { kind: "new"; connectionId: string } | { kind: "rename"; from: string };
 
 /** A view to make in a database (or a schema of it), or one whose query is to be changed. */
@@ -51,6 +59,8 @@ interface UiState {
   backupOf: { connection: ConnectionView; database: string } | null;
   /** A group's name being asked for: a new group for one connection, or another name for one. */
   groupTask: GroupTask | null;
+  /** The procedure, function or trigger whose text is shown. */
+  routineOf: RoutineTarget | null;
   paletteOpen: boolean;
   openConnectionDialog: (target?: ConnectionView) => void;
   closeConnectionDialog: () => void;
@@ -62,6 +72,7 @@ interface UiState {
   askUsers: (connection: ConnectionView | null) => void;
   askSessions: (connection: ConnectionView | null) => void;
   askGroup: (task: GroupTask | null) => void;
+  askRoutine: (target: RoutineTarget | null) => void;
   askFind: (target: { connection: ConnectionView; database: string; schema: string | null } | null) => void;
   askCompare: (side: { connection: ConnectionView; database: string; schema: string | null } | null) => void;
   askAlterTable: (target: { connection: ConnectionView; table: TableRef } | null) => void;
@@ -87,6 +98,7 @@ export const useUi = create<UiState>((set) => ({
   copyOf: null,
   backupOf: null,
   groupTask: null,
+  routineOf: null,
   paletteOpen: false,
   openConnectionDialog: (target) => set({ connectionDialog: target ?? "new" }),
   closeConnectionDialog: () => set({ connectionDialog: null }),
@@ -98,6 +110,7 @@ export const useUi = create<UiState>((set) => ({
   askUsers: (usersOf) => set({ usersOf }),
   askSessions: (sessionsOf) => set({ sessionsOf }),
   askGroup: (groupTask) => set({ groupTask }),
+  askRoutine: (routineOf) => set({ routineOf }),
   askFind: (findIn) => set({ findIn }),
   askCompare: (compareOf) => set({ compareOf }),
   askNewTable: (newTableIn) => set({ newTableIn }),

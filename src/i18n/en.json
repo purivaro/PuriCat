@@ -43,6 +43,17 @@
     "language": "Language",
     "noConnection": "No connection"
   },
+  "routines": {
+    "routines": "Routines",
+    "triggers": "Triggers",
+    "on": "on {{table}}",
+    "kind": { "procedure": "Procedure", "function": "Function", "trigger": "Trigger" },
+    "title": {
+      "procedure": "Procedure “{{name}}”",
+      "function": "Function “{{name}}”",
+      "trigger": "Trigger “{{name}}”"
+    }
+  },
   "form": {
     "previous": "Previous row",
     "next": "Next row",
@@ -1429,6 +1440,7 @@
       "file": "The text SQLite keeps in the file, followed by the table's indexes and triggers.",
       "catalogue": "Put together by PuriCat from the catalogue — PostgreSQL has no statement for this. Owner, grants, row-level-security policies, storage parameters and inheritance are not included; pg_dump is the authority.",
       "module": "The view's own text, as SQL Server keeps it, followed by its indexes and triggers. After a rename the text may still show the old name.",
+      "routine": "The routine's text as the server gives it.",
       "sqlserver": "Put together by PuriCat from the catalogue — SQL Server has no statement for this. Not included: partitioning, filegroups, compression and other index options, temporal and memory-optimized tables, the definitions of XML, spatial and columnstore indexes (named only), permissions and extended properties. Management Studio's “Script Table as” is the authority."
     },
     "openInQueryTab": "Open in query tab",

@@ -498,6 +498,36 @@ pub async fn table_definition(
         .await
 }
 
+/// The procedures, functions and triggers of a database or a schema, for the explorer.
+#[tauri::command]
+pub async fn list_routines(
+    state: State<'_, AppState>,
+    id: String,
+    database: String,
+    schema: Option<String>,
+) -> Result<Vec<puricat_core::db::routines::Routine>> {
+    state
+        .session(&id)
+        .await?
+        .list_routines(&database, schema.as_deref())
+        .await
+}
+
+/// The text of a procedure, a function or a trigger the explorer listed.
+#[tauri::command]
+pub async fn routine_definition(
+    state: State<'_, AppState>,
+    id: String,
+    database: String,
+    routine: puricat_core::db::routines::Routine,
+) -> Result<Definition> {
+    state
+        .session(&id)
+        .await?
+        .routine_definition(&database, &routine)
+        .await
+}
+
 /// What a table or a view is tied to, for the table tab's information view.
 #[tauri::command]
 pub async fn table_info(

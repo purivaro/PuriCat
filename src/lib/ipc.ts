@@ -75,6 +75,7 @@ import type {
   TableColumns,
   TableDefinition,
   TableInfo,
+  Routine,
   TableRef,
   UniqueKey,
   UpdateInfo,
@@ -221,6 +222,8 @@ export const ipc = {
   dropDatabase: (id: string, name: string, typed: string) => invoke<string>("drop_database", { id, name, typed }),
   tableDefinition: (id: string, table: TableRef, kind: ObjectKind) => invoke<TableDefinition>("table_definition", { id, table, kind }),
   tableInfo: (id: string, table: TableRef, kind: ObjectKind) => invoke<TableInfo>("table_info", { id, table, kind }),
+  listRoutines: (id: string, database: string, schema: string | null) => invoke<Routine[]>("list_routines", { id, database, schema }),
+  routineDefinition: (id: string, database: string, routine: Routine) => invoke<TableDefinition>("routine_definition", { id, database, routine }),
   /** The exact statement `applyTableChange` would run. Runs nothing. */
   planTableChange: (id: string, change: TableChange) => invoke<string>("plan_table_change", { id, change }),
   /** `typed` is what the user typed to confirm emptying or dropping; the backend checks it against the name. */

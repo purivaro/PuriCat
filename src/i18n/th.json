@@ -43,6 +43,17 @@
     "language": "ภาษา",
     "noConnection": "ยังไม่ได้เชื่อมต่อ"
   },
+  "routines": {
+    "routines": "Routine",
+    "triggers": "Trigger",
+    "on": "บนตาราง {{table}}",
+    "kind": { "procedure": "Procedure", "function": "Function", "trigger": "Trigger" },
+    "title": {
+      "procedure": "Procedure “{{name}}”",
+      "function": "Function “{{name}}”",
+      "trigger": "Trigger “{{name}}”"
+    }
+  },
   "form": {
     "previous": "แถวก่อนหน้า",
     "next": "แถวถัดไป",
@@ -1391,6 +1402,7 @@
       "file": "ข้อความที่ SQLite เก็บไว้ในไฟล์ ตามด้วย index และ trigger ของตาราง",
       "catalogue": "PuriCat ประกอบขึ้นจาก catalogue เพราะ PostgreSQL ไม่มีคำสั่งสำหรับเรื่องนี้ ไม่รวมเจ้าของ สิทธิ์ (grants) นโยบาย row-level security ค่า storage และการสืบทอดตาราง ถ้าต้องการฉบับที่ครบถ้วนให้ใช้ pg_dump",
       "module": "ข้อความของวิวตามที่ SQL Server เก็บไว้เอง ตามด้วย index และ trigger ของวิว ถ้าวิวเคยถูกเปลี่ยนชื่อ ข้อความอาจยังเป็นชื่อเดิม",
+      "routine": "ข้อความของ routine ตามที่เซิร์ฟเวอร์ให้มา",
       "sqlserver": "PuriCat ประกอบขึ้นจาก catalogue เพราะ SQL Server ไม่มีคำสั่งสำหรับเรื่องนี้ ไม่รวม partition, filegroup, การบีบอัดและตัวเลือกอื่นของ index, ตาราง temporal และ memory-optimized, รายละเอียดของ index แบบ XML, spatial และ columnstore (บอกแค่ชื่อ), สิทธิ์ และ extended property ถ้าต้องการฉบับที่ครบถ้วนให้ใช้ “Script Table as” ของ Management Studio"
     },
     "openInQueryTab": "เปิดในแท็บคิวรี",

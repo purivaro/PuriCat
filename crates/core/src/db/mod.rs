@@ -17,6 +17,7 @@ pub mod info;
 pub mod monitor;
 mod mysql;
 mod postgres;
+pub mod routines;
 pub mod script;
 pub mod smart;
 mod sqlite;
@@ -1100,6 +1101,41 @@ impl Session {
             Session::Sqlite(s) => info::sqlite(s, table, kind).await,
             Session::SqlServer(s) => s.table_info(table, kind).await,
         }
+    }
+
+    /// The procedures, functions and triggers of a database (on PostgreSQL and SQL Server, of
+    /// a schema of it).
+    pub async fn list_routines(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+    ) -> Result<Vec<routines::Routine>> {
+        match self {
+            Session::MySql(s) => routines::mysql_list(s, database).await,
+            Session::Postgres(s) => {
+                routines::postgres_list(s, database, require_schema(schema)?).await
+            }
+            Session::Sqlite(s) => routines::sqlite_list(s, database).await,
+            Session::SqlServer(s) => s.list_routines(database, require_schema(schema)?).await,
+        }
+    }
+
+    /// The text of a procedure, a function or a trigger the listing gave. Read, never run.
+    pub async fn routine_definition(
+        &self,
+        database: &str,
+        routine: &routines::Routine,
+    ) -> Result<ddl::Definition> {
+        let sql = match self {
+            Session::MySql(s) => routines::mysql_definition(s, database, routine).await?,
+            Session::Postgres(s) => routines::postgres_definition(s, database, routine).await?,
+            Session::Sqlite(s) => routines::sqlite_definition(s, database, routine).await?,
+            Session::SqlServer(s) => s.routine_definition(database, routine).await?,
+        };
+        Ok(ddl::Definition {
+            sql,
+            source: ddl::DefinitionSource::Routine,
+        })
     }
 
     /// The exact statement `table_change` would run, for the form's preview.

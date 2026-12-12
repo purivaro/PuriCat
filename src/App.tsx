@@ -18,6 +18,7 @@ import { LinkDialog } from "./features/agent/LinkDialog";
 import { BackupDialog } from "./features/backup/BackupDialog";
 import { ConnectionDialog } from "./features/connections/ConnectionDialog";
 import { GroupDialog } from "./features/connections/GroupDialog";
+import { RoutineDialog } from "./features/schema/RoutineDialog";
 import { DatabaseDialogs } from "./features/schema/DatabaseDialogs";
 import { NewDatabaseDialog } from "./features/schema/NewDatabaseDialog";
 import { TableDialogs } from "./features/schema/TableDialogs";
@@ -362,6 +363,7 @@ export default function App() {
       <ConnectionDialog />
       <DeleteConnectionDialog />
       <GroupDialog />
+      <RoutineDialog />
       <NewDatabaseDialog />
       <DatabaseDialogs />
       <TableDialogs />

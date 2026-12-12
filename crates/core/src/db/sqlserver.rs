@@ -16,6 +16,7 @@ use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
 
 mod definition;
 mod info;
+mod routines;
 
 use super::filter::Where;
 use super::write::CellValue;
