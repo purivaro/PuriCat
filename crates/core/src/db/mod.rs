@@ -7,6 +7,7 @@ pub mod compare;
 pub mod compare_script;
 pub mod console;
 pub mod copy;
+pub mod data_compare;
 pub mod ddl;
 pub mod dump;
 pub mod explain;
@@ -1161,10 +1162,17 @@ impl Session {
     ) -> Result<Vec<Vec<Option<String>>>> {
         self.refuse_sqlserver()?;
         let sql = dump::page_sql(self.engine(), table, meta, computed, offset, limit)?;
+        self.read_exact(&table.database, &sql).await
+    }
+
+    /// A query of the export's reader ([`dump::rows_by_keys_sql`], [`dump::page_sql`]) run in
+    /// `database`: on PostgreSQL with dates, intervals and floats in a text every server reads
+    /// back the same.
+    pub async fn read_exact(&self, database: &str, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
+        self.refuse_sqlserver()?;
         match self {
-            // Dates, intervals and floats in a text every server reads back the same.
-            Session::Postgres(s) => s.query_text_portable(&table.database, &sql).await,
-            _ => self.query_text(&table.database, &sql, &[]).await,
+            Session::Postgres(s) => s.query_text_portable(database, sql).await,
+            _ => self.query_text(database, sql, &[]).await,
         }
     }
 
