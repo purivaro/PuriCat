@@ -74,6 +74,7 @@ pub fn run() {
             commands::dump_finish,
             commands::dump_abandon,
             commands::plan_table_copy,
+            commands::compare_data,
             commands::table_copy_start,
             commands::plan_database_copy,
             commands::database_copy_start,

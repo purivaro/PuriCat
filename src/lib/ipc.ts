@@ -78,6 +78,7 @@ import type {
   TableDefinition,
   TableInfo,
   DatabaseCopyPlan,
+  DataComparison,
   DumpStarted,
   Routine,
   TableRef,
@@ -233,6 +234,9 @@ export const ipc = {
   dumpPage: (token: string, offset: number, limit: number, perInsert: number) => invoke<number>("dump_page", { token, offset, limit, perInsert }),
   dumpFinish: (token: string) => invoke<string>("dump_finish", { token }),
   dumpAbandon: (token: string) => invoke<void>("dump_abandon", { token }),
+  /** Two tables' rows compared by key; `cancelJob(job)` stops it between pages. */
+  compareData: (sourceId: string, from: TableRef, targetId: string, to: TableRef, job: string) =>
+    invoke<DataComparison>("compare_data", { sourceId, from, targetId, to, job }),
   planTableCopy: (sourceId: string, table: TableRef, targetId: string, database: string, data: boolean) =>
     invoke<TableCopyPlan>("plan_table_copy", { sourceId, table, targetId, database, data }),
   tableCopyStart: (sourceId: string, table: TableRef, targetId: string, database: string, data: boolean) =>

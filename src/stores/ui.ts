@@ -47,6 +47,8 @@ interface UiState {
   alterOf: { connection: ConnectionView; table: TableRef } | null;
   /** Copy rows of this table into a table of any connection. */
   copyOf: { connection: ConnectionView; table: TableRef } | null;
+  /** The table whose rows are being compared with another table's. */
+  dataCompareOf: { connection: ConnectionView; table: TableRef } | null;
   /** The database (on PostgreSQL, the schema) whose tables are being copied elsewhere. */
   databaseCopyOf: { connection: ConnectionView; database: string; schema: string | null } | null;
   /** Where the table form makes a new table. */
@@ -80,6 +82,7 @@ interface UiState {
   askAlterTable: (target: { connection: ConnectionView; table: TableRef } | null) => void;
   askCopy: (source: { connection: ConnectionView; table: TableRef } | null) => void;
   askDatabaseCopy: (source: { connection: ConnectionView; database: string; schema: string | null } | null) => void;
+  askDataCompare: (source: { connection: ConnectionView; table: TableRef } | null) => void;
   askNewTable: (target: { connection: ConnectionView; database: string; schema: string | null } | null) => void;
   askBackup: (target: { connection: ConnectionView; database: string } | null) => void;
   setPaletteOpen: (open: boolean) => void;
@@ -100,6 +103,7 @@ export const useUi = create<UiState>((set) => ({
   alterOf: null,
   copyOf: null,
   databaseCopyOf: null,
+  dataCompareOf: null,
   backupOf: null,
   groupTask: null,
   routineOf: null,
@@ -121,6 +125,7 @@ export const useUi = create<UiState>((set) => ({
   askAlterTable: (alterOf) => set({ alterOf }),
   askCopy: (copyOf) => set({ copyOf }),
   askDatabaseCopy: (databaseCopyOf) => set({ databaseCopyOf }),
+  askDataCompare: (dataCompareOf) => set({ dataCompareOf }),
   askBackup: (backupOf) => set({ backupOf }),
   setPaletteOpen: (paletteOpen) => set({ paletteOpen }),
 }));

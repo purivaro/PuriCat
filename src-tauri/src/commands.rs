@@ -2470,3 +2470,29 @@ pub async fn table_copy_abandon(state: State<'_, AppState>, token: String) -> Re
     state.table_copies.lock().unwrap().remove(&token);
     Ok(())
 }
+
+/// Two tables' rows compared by their primary key ([ADR 0044](../../docs/adr/0044-data-sync.md)),
+/// with a script that would make the target like the source. Reads only; `cancel_job(job)`
+/// stops it between pages.
+#[tauri::command]
+pub async fn compare_data(
+    state: State<'_, AppState>,
+    source_id: String,
+    from: TableRef,
+    target_id: String,
+    to: TableRef,
+    job: String,
+) -> Result<puricat_core::db::data_compare::DataComparison> {
+    if source_id == target_id && from == to {
+        return Err(Error::Invalid(
+            "Choose another table to compare this one with".into(),
+        ));
+    }
+    let source = state.session(&source_id).await?;
+    let target = state.session(&target_id).await?;
+    let stop = Arc::new(AtomicBool::new(false));
+    state.jobs.lock().unwrap().insert(job.clone(), stop.clone());
+    let result = puricat_core::db::data_compare::compare(&source, &from, &target, &to, &stop).await;
+    state.jobs.lock().unwrap().remove(&job);
+    result
+}
