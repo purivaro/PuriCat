@@ -63,6 +63,9 @@ pub struct AppState {
     /// SQL dumps being written, by token: the files were chosen in a native dialog here,
     /// and the web view only names the token.
     pub dumps: std::sync::Mutex<HashMap<String, DumpJob>>,
+    /// Tables being copied into another database, by token: the table is made, the rows
+    /// come a page at a time ([ADR 0042](../../docs/adr/0042-copy-a-table.md)).
+    pub table_copies: std::sync::Mutex<HashMap<String, TableCopyJob>>,
     /// The file last chosen in the native Open dialog, under the token the web view was
     /// given for it. The web view never names a path to read.
     pub picked_file: std::sync::Mutex<Option<(String, std::path::PathBuf)>>,
@@ -95,6 +98,14 @@ pub struct DumpJob {
     pub partial: std::path::PathBuf,
 }
 
+/// A table being copied: where from, where to, and what runs on the target.
+pub struct TableCopyJob {
+    pub source_id: String,
+    pub table: puricat_core::db::TableRef,
+    pub target_id: String,
+    pub plan: puricat_core::db::table_copy::Plan,
+}
+
 pub struct FileRows {
     pub token: String,
     pub options: puricat_core::table_file::ReadOptions,
@@ -113,6 +124,7 @@ impl AppState {
             agent_scratch: data_dir.join("agent-scratch"),
             proposals: Default::default(),
             dumps: Default::default(),
+            table_copies: Default::default(),
             picked_file: Default::default(),
             file_rows: Default::default(),
             update: Default::default(),
