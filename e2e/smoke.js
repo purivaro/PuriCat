@@ -1144,9 +1144,26 @@
     // ⌥↑ goes back a row; the city of row 1 is untouched.
     formField("name").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", altKey: true, bubbles: true, cancelable: true }));
     await waitFor(() => formPosition() === "Row 1 of 5" && formField("city").value === "กรุงเทพฯ", "back to row 1 with ⌥↑");
+    // Escape gives the typing up: nothing more is staged.
+    formField("name").focus();
+    await type(formField("name"), "typed, then given up");
+    formField("name").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await sleep(150);
+    if (formField("name").value !== "สมชาย ใจดี" || !dirtySummary()?.includes("1 cell")) {
+      throw new Error(`Escape in the form kept the typing: ${formField("name").value} / ${dirtySummary()}`);
+    }
     // NULL from its button, on the first customer's e-mail.
     await click(formView().querySelector('[data-form-null="email"]'), "email to NULL");
     await waitFor(() => formField("email").value === "" && formField("email").placeholder === "NULL" && dirtySummary()?.includes("2 cells"), "email staged as NULL");
+    // ⌥↓ from a field being typed in stages it on the way, and the same field has the
+    // keyboard on the next row.
+    formField("city").focus();
+    await type(formField("city"), "ลำปาง");
+    formField("city").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", altKey: true, bubbles: true, cancelable: true }));
+    await waitFor(
+      () => formPosition() === "Row 2 of 5" && dirtySummary()?.includes("3 cells") && document.activeElement === formField("city"),
+      "the typing staged on the way to row 2",
+    );
     const formEdits = { summary: dirtySummary(), position: formPosition() };
     await stage("form-view", { formFirst, formEdits });
     await click(exact(`${panelSel} [role="radio"]`, "Data"), "back to the grid");
