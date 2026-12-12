@@ -150,6 +150,11 @@ export interface RowFilter {
   value: string | null;
   /** The list of "is one of" / "is not one of", or the two ends of "is between". */
   values?: string[];
+  /**
+   * Conditions with the same number are in brackets together, joined the other way: "or"
+   * when the rows must meet all conditions, "and" when any one (ADR 0045).
+   */
+  group?: number;
 }
 
 /** The rows of a table, or those a filter leaves: counted on the server, not estimated. */

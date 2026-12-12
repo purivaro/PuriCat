@@ -90,9 +90,12 @@ export interface Draft {
    * this, an empty value box means "not written yet".
    */
   emptyText?: boolean;
+  /** In brackets with the rows next to it that have the same number (`toggleGroup`). */
+  group?: number;
 }
 
 let nextId = 1;
+let nextGroup = 1;
 
 export function newDraft(column: ColumnMeta, engine?: Engine): Draft {
   return { id: nextId++, column: column.name, op: opsForColumn(column, engine)[0]!, value: "" };
@@ -146,7 +149,7 @@ export function formatValues(values: string[]): string {
 
 export function toDrafts(filters: RowFilter[]): Draft[] {
   return filters.map((f) => {
-    const draft = { id: nextId++, column: f.column, op: f.op };
+    const draft = { id: nextId++, column: f.column, op: f.op, ...(f.group !== undefined && { group: f.group }) };
     if (takesList(f.op)) return { ...draft, value: formatValues(f.values ?? []) };
     if (f.op === "between") return { ...draft, value: f.values?.[0] ?? "", to: f.values?.[1] ?? "" };
     return { ...draft, value: f.value ?? "", emptyText: f.value === "" };
@@ -158,24 +161,94 @@ export function toDrafts(filters: RowFilter[]): Draft[] {
  * written yet: an empty value box, an empty list, a range with one end.
  */
 export function toFilters(drafts: Draft[]): RowFilter[] {
-  return drafts.flatMap((d): RowFilter[] => {
-    if (d.off) return [];
-    if (takesNoValue(d.op)) return [{ column: d.column, op: d.op, value: null }];
-    if (takesList(d.op)) {
-      const values = parseValues(d.value);
-      return values.length > 0 ? [{ column: d.column, op: d.op, value: null, values }] : [];
-    }
-    if (d.op === "between") {
-      const ends = [d.value.trim(), (d.to ?? "").trim()];
-      return ends.every((v) => v !== "") ? [{ column: d.column, op: d.op, value: null, values: ends }] : [];
-    }
-    return d.value !== "" || d.emptyText ? [{ column: d.column, op: d.op, value: d.value }] : [];
+  const sent = drafts.flatMap((d): RowFilter[] => {
+    const one = written(d);
+    return one ? [d.group !== undefined ? { ...one, group: d.group } : one] : [];
   });
+  // A group is sent when two of its conditions are; numbered from 1 in the order of the bar.
+  const sizes = new Map<number, number>();
+  for (const f of sent) if (f.group !== undefined) sizes.set(f.group, (sizes.get(f.group) ?? 0) + 1);
+  const numbers = new Map<number, number>();
+  return sent.map((f) => {
+    if (f.group === undefined) return f;
+    const { group, ...rest } = f;
+    if ((sizes.get(group) ?? 0) < 2) return rest;
+    if (!numbers.has(group)) numbers.set(group, numbers.size + 1);
+    return { ...rest, group: numbers.get(group)! };
+  });
+}
+
+/** The condition a row sends, or none: switched off, or not written yet. */
+function written(d: Draft): RowFilter | null {
+  if (d.off) return null;
+  if (takesNoValue(d.op)) return { column: d.column, op: d.op, value: null };
+  if (takesList(d.op)) {
+    const values = parseValues(d.value);
+    return values.length > 0 ? { column: d.column, op: d.op, value: null, values } : null;
+  }
+  if (d.op === "between") {
+    const ends = [d.value.trim(), (d.to ?? "").trim()];
+    return ends.every((v) => v !== "") ? { column: d.column, op: d.op, value: null, values: ends } : null;
+  }
+  return d.value !== "" || d.emptyText ? { column: d.column, op: d.op, value: d.value } : null;
 }
 
 export function sameFilters(a: RowFilter[], b: RowFilter[]): boolean {
   const same = (x: string[] = [], y: string[] = []) => x.length === y.length && x.every((v, i) => v === y[i]);
-  return a.length === b.length && a.every((f, i) => f.column === b[i]!.column && f.op === b[i]!.op && f.value === b[i]!.value && same(f.values, b[i]!.values));
+  return (
+    a.length === b.length &&
+    a.every((f, i) => f.column === b[i]!.column && f.op === b[i]!.op && f.value === b[i]!.value && same(f.values, b[i]!.values) && f.group === b[i]!.group)
+  );
+}
+
+/** Is this row in brackets with the one above it? */
+export function withAbove(drafts: Draft[], index: number): boolean {
+  const d = drafts[index];
+  return index > 0 && d?.group !== undefined && drafts[index - 1]!.group === d.group;
+}
+
+/**
+ * Put a row in brackets with the one above it, or take it out. Brackets hold rows next to
+ * each other: joining merges the row's own group into the one above; leaving splits the
+ * rows below it off into a group of their own. A group of one row is no group.
+ */
+export function toggleGroup(drafts: Draft[], index: number): Draft[] {
+  if (index <= 0 || index >= drafts.length) return drafts;
+  const list = drafts.map((d) => ({ ...d }));
+  const row = list[index]!;
+  const above = list[index - 1]!;
+  if (withAbove(list, index)) {
+    const old = row.group;
+    const fresh = nextGroup++;
+    for (let i = index; i < list.length && list[i]!.group === old; i++) list[i]!.group = fresh;
+  } else {
+    const into = above.group ?? nextGroup++;
+    above.group = into;
+    const old = row.group;
+    row.group = into;
+    for (let i = index + 1; old !== undefined && i < list.length && list[i]!.group === old; i++) list[i]!.group = into;
+  }
+  return normalizeGroups(list);
+}
+
+/** Groups as runs of rows next to each other; a run of one row is in no group. */
+export function normalizeGroups(drafts: Draft[]): Draft[] {
+  const out = drafts.map((d) => ({ ...d }));
+  let start = 0;
+  while (start < out.length) {
+    let end = start + 1;
+    const g = out[start]!.group;
+    while (g !== undefined && end < out.length && out[end]!.group === g) end++;
+    if (g !== undefined) {
+      const fresh = end - start > 1 ? nextGroup++ : undefined;
+      for (let i = start; i < end; i++) {
+        if (fresh === undefined) delete out[i]!.group;
+        else out[i]!.group = fresh;
+      }
+    }
+    start = end;
+  }
+  return out;
 }
 
 /**

@@ -1,7 +1,23 @@
 import { describe, expect, it } from "vitest";
 
 import type { ColumnMeta, ValueKind } from "../../lib/types";
-import { cellExclusion, cellFilter, cellsFilter, formatValues, newDraft, opsFor, opsForColumn, parseValues, sameFilters, toDrafts, toFilters, withColumn } from "./filter";
+import {
+  cellExclusion,
+  cellFilter,
+  cellsFilter,
+  formatValues,
+  newDraft,
+  normalizeGroups,
+  opsFor,
+  opsForColumn,
+  parseValues,
+  sameFilters,
+  toDrafts,
+  toFilters,
+  toggleGroup,
+  withAbove,
+  withColumn,
+} from "./filter";
 
 const col = (name: string, kind: ValueKind): ColumnMeta => ({
   name,
@@ -170,5 +186,47 @@ describe("filter drafts", () => {
     const many = Array.from({ length: 201 }, (_, i) => cell(String(i)));
     expect(cellsFilter(name, many)).toBe("tooMany");
     expect(cellsFilter(name, many.slice(0, 200))).toMatchObject({ op: "in" });
+  });
+});
+
+describe("conditions in brackets", () => {
+  const rows = (n: number) => Array.from({ length: n }, (_, i) => ({ ...newDraft(col("n", "number")), value: String(i) }));
+  const groups = (ds: { group?: number }[]) => ds.map((d) => (d.group === undefined ? "-" : "g"));
+
+  it("joins a row to the one above, and a group of one is none", () => {
+    let ds = toggleGroup(rows(3), 2);
+    expect(groups(ds)).toEqual(["-", "g", "g"]);
+    expect(withAbove(ds, 2)).toBe(true);
+    expect(withAbove(ds, 1)).toBe(false);
+    ds = toggleGroup(ds, 2);
+    expect(groups(ds)).toEqual(["-", "-", "-"]);
+  });
+
+  it("takes a middle row out by splitting the rows below it off", () => {
+    let ds = toggleGroup(toggleGroup(toggleGroup(rows(4), 1), 2), 3);
+    expect(new Set(ds.map((d) => d.group)).size).toBe(1);
+    ds = toggleGroup(ds, 2);
+    expect(withAbove(ds, 1)).toBe(true);
+    expect(withAbove(ds, 2)).toBe(false);
+    expect(withAbove(ds, 3)).toBe(true);
+    expect(ds[1]!.group).not.toBe(ds[3]!.group);
+  });
+
+  it("sends a group only when two of its conditions are sent, numbered from 1", () => {
+    const ds = toggleGroup(toggleGroup(rows(4), 1), 3);
+    const sent = toFilters(ds);
+    expect(sent.map((f) => f.group)).toEqual([1, 1, 2, 2]);
+    const off = toFilters(ds.map((d, i) => (i === 1 ? { ...d, off: true } : d)));
+    expect(off.map((f) => f.group)).toEqual([undefined, 1, 1]);
+    expect(sameFilters(sent, toFilters(toDrafts(sent)))).toBe(true);
+    expect(sameFilters(sent, sent.map(({ group: _, ...f }) => f))).toBe(false);
+  });
+
+  it("keeps groups next to each other when a row is removed", () => {
+    const ds = toggleGroup(toggleGroup(rows(3), 1), 2);
+    const left = normalizeGroups(ds.filter((_, i) => i !== 1));
+    expect(groups(left)).toEqual(["g", "g"]);
+    const alone = normalizeGroups(toggleGroup(rows(2), 1).slice(1));
+    expect(groups(alone)).toEqual(["-"]);
   });
 });
