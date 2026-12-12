@@ -13,6 +13,7 @@ pub mod export;
 pub mod filter;
 pub mod find;
 pub mod ident;
+pub mod info;
 pub mod monitor;
 mod mysql;
 mod postgres;
@@ -1089,6 +1090,16 @@ impl Session {
             Session::Sqlite(s) => (s.table_definition(table, kind).await?, File),
         };
         Ok(ddl::Definition { sql, source })
+    }
+
+    /// What a table or a view is tied to, and the facts the server keeps about it.
+    pub async fn table_info(&self, table: &TableRef, kind: ObjectKind) -> Result<info::TableInfo> {
+        match self {
+            Session::MySql(s) => info::mysql(s, table, kind).await,
+            Session::Postgres(s) => info::postgres(s, table, kind).await,
+            Session::Sqlite(s) => info::sqlite(s, table, kind).await,
+            Session::SqlServer(s) => s.table_info(table, kind).await,
+        }
     }
 
     /// The exact statement `table_change` would run, for the form's preview.

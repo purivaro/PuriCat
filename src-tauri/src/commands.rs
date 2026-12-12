@@ -498,6 +498,17 @@ pub async fn table_definition(
         .await
 }
 
+/// What a table or a view is tied to, for the table tab's information view.
+#[tauri::command]
+pub async fn table_info(
+    state: State<'_, AppState>,
+    id: String,
+    table: TableRef,
+    kind: ObjectKind,
+) -> Result<puricat_core::db::info::TableInfo> {
+    state.session(&id).await?.table_info(&table, kind).await
+}
+
 /// The exact statement a form of the table menu would run. Runs nothing.
 #[tauri::command]
 pub async fn plan_table_change(

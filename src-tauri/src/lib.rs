@@ -68,6 +68,7 @@ pub fn run() {
             commands::plan_drop_database,
             commands::drop_database,
             commands::table_definition,
+            commands::table_info,
             commands::plan_table_change,
             commands::apply_table_change,
             commands::view_select,

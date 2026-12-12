@@ -34,7 +34,7 @@ Done:
 - Credentials in the OS credential store; TLS options; server-enforced read-only sessions.
 - Several concurrent connections with pooling limits and idle timeout.
 - Explorer with lazy metadata (databases, schemas, tables, views). Since 2026-12-12, connection groups and colours ([ADR 0037](docs/adr/0037-connection-groups-and-colours.md)).
-- Table browsing with exact values, paging and sorting; structure view.
+- Table browsing with exact values, paging and sorting; structure view, with the table's information since 2026-12-12 (facts, foreign keys both ways, what uses what, triggers, the definition; [ADR 0038](docs/adr/0038-table-information.md)).
 
 ### Phase 2b — remaining
 
