@@ -272,7 +272,7 @@
     const groupField = await waitFor(() => document.querySelector("[data-connection-group-field]"), "the group field");
     const chosenColor = document.querySelector('[data-connection-color-field] [aria-checked="true"]')?.getAttribute("aria-label");
     if (groupField.value !== "Demos" || chosenColor !== "Teal") throw new Error(`the dialog shows group ${groupField.value} and colour ${chosenColor}`);
-    await key("Escape");
+    await click(exact('[role="dialog"] button', "Cancel"), "cancel the connection dialog");
     await waitFor(() => !document.querySelector("[data-connection-group-field]"), "the connection dialog closed");
     // Ungroup: both back at the top level; the colour stays.
     await rightClick(groupHeader("Demos"));
