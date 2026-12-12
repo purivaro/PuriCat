@@ -227,7 +227,9 @@
     // A group from a connection's menu; another connection joins it; fold, rename, colour;
     // the connection dialog shows both; ungroup. Neither closes an open session.
     const groupHeader = (name) => document.querySelector(`[data-connection-group="${name}"] [data-tree-row]`);
-    const inGroup = (name) => [...(document.querySelector(`[data-connection-group="${name}"]`)?.querySelectorAll("[data-tree-row]") ?? [])].slice(1).map(rowLabel);
+    // The connections of a group, by their own rows (an open connection's databases are rows too).
+    const inGroup = (name) =>
+      [...(document.querySelector(`[data-connection-group="${name}"] [data-group-members]`)?.children ?? [])].map((member) => rowLabel(member.querySelector("[data-tree-row]")));
     const fromMenu = async (row, item, sub, what) => {
       await rightClick(row);
       await click(await waitFor(() => menuItem(item), `${item} of ${what}`), item);

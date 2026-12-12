@@ -858,7 +858,7 @@ export function Explorer() {
             <div key={g.name} role="group" data-connection-group={g.name}>
               <GroupRow name={g.name} count={g.items.length} open={open} searching={!!query} />
               {open && (
-                <div className="ml-[13px] border-l border-border pl-px">
+                <div data-group-members className="ml-[13px] border-l border-border pl-px">
                   {g.items.map((v) => (
                     <ConnectionNode key={v.connection.id} connection={v.connection} query={v.childQuery} />
                   ))}
