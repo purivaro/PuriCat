@@ -204,9 +204,11 @@ async fn postgres_table_copies_into_another_database() {
         conn.execute(
             "CREATE SCHEMA app; \
              CREATE TABLE app.customers (id int PRIMARY KEY, name text NOT NULL); \
+             CREATE UNIQUE INDEX customers_name ON app.customers (name); \
              INSERT INTO app.customers VALUES (1, 'หนึ่ง'), (2, 'two'); \
              CREATE TABLE app.items (id int GENERATED ALWAYS AS IDENTITY PRIMARY KEY, code serial, \
                customer int REFERENCES app.customers (id), parent int REFERENCES app.items (id), \
+               owner text REFERENCES app.customers (name), \
                name text NOT NULL, raw bytea, at timestamptz, span interval, tags text[], amount numeric(8,2), \
                twice numeric GENERATED ALWAYS AS (amount * 2) STORED); \
              CREATE INDEX items_by_name ON app.items (name); \
@@ -257,6 +259,9 @@ async fn postgres_table_copies_into_another_database() {
         .await
         .unwrap();
         assert_eq!(around, (Some("app.items_by_name".into()), Some("สินค้า".into())));
+        // The unique index items' foreign key uses came with customers, so that key was added.
+        let unique: (Option<String>,) = sqlx::query_as("SELECT to_regclass('app.customers_name')::text").fetch_one(&mut into).await.unwrap();
+        assert_eq!(unique.0.as_deref(), Some("app.customers_name"));
         session.close().await;
     })
     .await;
