@@ -55,3 +55,8 @@ CREATE VIEW order_totals AS
 
 CREATE TABLE audit_log (happened_at DATETIME NOT NULL, message VARCHAR(200) NOT NULL);
 INSERT INTO audit_log VALUES ('2026-01-10 10:00:00', 'seeded');
+
+-- A function, a procedure and a trigger, for the explorer's "Routines" and "Triggers".
+CREATE FUNCTION order_label(code VARCHAR(20)) RETURNS VARCHAR(30) DETERMINISTIC RETURN CONCAT('#', code);
+CREATE PROCEDURE recent_orders(IN how_many INT) SELECT order_no, total_amount FROM orders ORDER BY id DESC LIMIT how_many;
+CREATE TRIGGER audit_log_trim BEFORE INSERT ON audit_log FOR EACH ROW SET NEW.message = TRIM(NEW.message);
