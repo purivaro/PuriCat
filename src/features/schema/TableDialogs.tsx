@@ -391,7 +391,10 @@ function DumpForm({ task, onBusy, onDone }: FormProps) {
         )}
         {state.phase === "done" && (
           <Notice tone="muted" icon={<FileDown className="size-4" />}>
-            <span data-dump-done>{t("dump.doneBody", { count: state.written, formatted: number.format(state.written), path: state.path })}</span>
+            {/* The path is long and has no spaces: it wraps anywhere rather than running out of the box. */}
+            <span data-dump-done data-selectable className="[overflow-wrap:anywhere]">
+              {t("dump.doneBody", { count: state.written, formatted: number.format(state.written), path: state.path })}
+            </span>
           </Notice>
         )}
         {state.phase === "stopped" && (
@@ -401,7 +404,7 @@ function DumpForm({ task, onBusy, onDone }: FormProps) {
         )}
         <Failure message={error} />
       </div>
-      <Footer busy={writing}>
+      <Footer busy={writing} done={state.phase === "done"}>
         {writing ? (
           <Button type="button" onClick={() => (stop.current = true)}>
             {t("dump.stop")}
