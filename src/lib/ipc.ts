@@ -72,6 +72,8 @@ import type {
   SqlStatement,
   Statement,
   TableChange,
+  TableCopyPlan,
+  TableCopyStarted,
   TableColumns,
   TableDefinition,
   TableInfo,
@@ -79,6 +81,7 @@ import type {
   Routine,
   TableRef,
   UniqueKey,
+  Unapplied,
   UpdateInfo,
   UpdateProgress,
   UserSpec,
@@ -229,6 +232,13 @@ export const ipc = {
   dumpPage: (token: string, offset: number, limit: number, perInsert: number) => invoke<number>("dump_page", { token, offset, limit, perInsert }),
   dumpFinish: (token: string) => invoke<string>("dump_finish", { token }),
   dumpAbandon: (token: string) => invoke<void>("dump_abandon", { token }),
+  planTableCopy: (sourceId: string, table: TableRef, targetId: string, database: string, data: boolean) =>
+    invoke<TableCopyPlan>("plan_table_copy", { sourceId, table, targetId, database, data }),
+  tableCopyStart: (sourceId: string, table: TableRef, targetId: string, database: string, data: boolean) =>
+    invoke<TableCopyStarted>("table_copy_start", { sourceId, table, targetId, database, data }),
+  tableCopyPage: (token: string, offset: number, limit: number) => invoke<number>("table_copy_page", { token, offset, limit }),
+  tableCopyFinish: (token: string) => invoke<Unapplied[]>("table_copy_finish", { token }),
+  tableCopyAbandon: (token: string) => invoke<void>("table_copy_abandon", { token }),
   listRoutines: (id: string, database: string, schema: string | null) => invoke<Routine[]>("list_routines", { id, database, schema }),
   routineDefinition: (id: string, database: string, routine: Routine) => invoke<TableDefinition>("routine_definition", { id, database, routine }),
   /** The exact statement `applyTableChange` would run. Runs nothing. */

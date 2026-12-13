@@ -1648,7 +1648,7 @@ pub async fn dump_start(
     );
     if let Some(definition) = &definition {
         text.push_str(&dump::sequences(engine, &meta));
-        text.push_str(&dump::statement(&definition.before_rows));
+        text.push_str(&dump::statements(&definition.before_rows));
     }
     tokio::fs::write(&partial, text)
         .await
@@ -2276,4 +2276,112 @@ mod tests {
         moved.host = "db2".into();
         assert!(!same_endpoint(&base, &moved));
     }
+}
+
+/// What copying a table into another database of the same kind would run there
+/// ([ADR 0042](../../docs/adr/0042-copy-a-table.md)): the statements before and after its
+/// rows. Runs nothing; refused when the copy cannot be made (`table_copy::plan` says why).
+#[tauri::command]
+pub async fn plan_table_copy(
+    state: State<'_, AppState>,
+    source_id: String,
+    table: TableRef,
+    target_id: String,
+    database: String,
+    data: bool,
+) -> Result<puricat_core::db::table_copy::Plan> {
+    let source = state.session(&source_id).await?;
+    let target = state.session(&target_id).await?;
+    puricat_core::db::table_copy::plan(&source, &table, &target, &database, data).await
+}
+
+/// The copy of a table, begun: the table is made on the target, and a token returned for its
+/// rows (`table_copy_page`). Refused when the target connection is read-only.
+#[tauri::command]
+pub async fn table_copy_start(
+    state: State<'_, AppState>,
+    source_id: String,
+    table: TableRef,
+    target_id: String,
+    database: String,
+    data: bool,
+) -> Result<TableCopyStarted> {
+    use puricat_core::db::table_copy;
+    refuse_read_only(&state, &target_id, "copy a table into it").await?;
+    let source = state.session(&source_id).await?;
+    let target = state.session(&target_id).await?;
+    let plan = table_copy::plan(&source, &table, &target, &database, data).await?;
+    table_copy::create(&target, &plan).await?;
+    let token = table_file::new_token();
+    let estimated_rows = plan.estimated_rows;
+    state.table_copies.lock().unwrap().insert(
+        token.clone(),
+        crate::state::TableCopyJob {
+            source_id,
+            table,
+            target_id,
+            plan,
+        },
+    );
+    Ok(TableCopyStarted {
+        token,
+        estimated_rows,
+    })
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableCopyStarted {
+    token: String,
+    estimated_rows: Option<i64>,
+}
+
+/// The next page of a table's rows, copied. Returns how many rows it read: fewer than `limit`
+/// means there are no more.
+#[tauri::command]
+pub async fn table_copy_page(
+    state: State<'_, AppState>,
+    token: String,
+    offset: u64,
+    limit: usize,
+) -> Result<usize> {
+    let (source_id, table, target_id, plan) = {
+        let jobs = state.table_copies.lock().unwrap();
+        let job = jobs
+            .get(&token)
+            .ok_or_else(|| Error::NotFound("This copy (start it again)".into()))?;
+        (
+            job.source_id.clone(),
+            job.table.clone(),
+            job.target_id.clone(),
+            job.plan.clone(),
+        )
+    };
+    let source = state.session(&source_id).await?;
+    let target = state.session(&target_id).await?;
+    puricat_core::db::table_copy::copy_page(&source, &table, &target, &plan, offset, limit).await
+}
+
+/// The end of a table's copy: its foreign keys, indexes and triggers, each on its own.
+/// Returns those the target refused; the table and its rows are there either way.
+#[tauri::command]
+pub async fn table_copy_finish(
+    state: State<'_, AppState>,
+    token: String,
+) -> Result<Vec<puricat_core::db::table_copy::Unapplied>> {
+    let job = state
+        .table_copies
+        .lock()
+        .unwrap()
+        .remove(&token)
+        .ok_or_else(|| Error::NotFound("This copy (start it again)".into()))?;
+    let target = state.session(&job.target_id).await?;
+    Ok(puricat_core::db::table_copy::finish(&target, &job.plan).await)
+}
+
+/// A copy stopped: forgotten. The table made on the target stays, with the rows copied so far.
+#[tauri::command]
+pub async fn table_copy_abandon(state: State<'_, AppState>, token: String) -> Result<()> {
+    state.table_copies.lock().unwrap().remove(&token);
+    Ok(())
 }

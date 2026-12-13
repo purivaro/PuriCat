@@ -472,6 +472,25 @@ export interface Routine {
 }
 
 /** A SQL dump that has begun: the file was chosen, its header and definition written. */
+/** What copying a table into another database of the same kind runs there (ADR 0042). */
+export interface TableCopyPlan {
+  target: TableRef;
+  beforeRows: string[];
+  afterRows: string[];
+  estimatedRows: number | null;
+}
+
+export interface TableCopyStarted {
+  token: string;
+  estimatedRows: number | null;
+}
+
+/** A statement after the rows that the target refused; the table and its rows are there. */
+export interface Unapplied {
+  statement: string;
+  error: string;
+}
+
 export interface DumpStarted {
   token: string;
   fileName: string;

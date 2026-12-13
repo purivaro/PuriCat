@@ -694,6 +694,18 @@ impl PgSession {
         Ok(out)
     }
 
+    /// Rows loaded as a SQL export loads them ([`super::dump`]): in `database`, in one
+    /// transaction, with standard strings (a backslash is only a backslash) set for it.
+    pub async fn load_rows(&self, database: &str, sql: &str) -> Result<()> {
+        let pool = self.pool(database).await?;
+        let mut tx = pool.begin().await.map_err(Error::database)?;
+        tx.execute("SET LOCAL standard_conforming_strings = on")
+            .await
+            .map_err(Error::database)?;
+        tx.execute(sql).await.map_err(Error::database)?;
+        tx.commit().await.map_err(Error::database)
+    }
+
     /// Like [`Self::query_text`], with the settings that shape the text pinned for this one
     /// query, as `pg_dump` pins them: dates in ISO, intervals in PostgreSQL's style, floats
     /// with every digit (before PostgreSQL 12 the default dropped some). `SET LOCAL` in a
@@ -874,28 +886,18 @@ impl PgDefinition {
     }
 
     fn around_rows(&self) -> super::dump::Definition {
-        let mut before = vec![self.create(false)];
-        if !self.comments.is_empty() {
-            before.push(self.comments.join("\n"));
-        }
-        let mut after: Vec<String> = Vec::new();
-        if !self.foreign_keys.is_empty() {
-            after.push(
-                self.foreign_keys
-                    .iter()
-                    .map(|fk| format!("ALTER TABLE {} ADD {fk};", self.name))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            );
-        }
-        for group in [&self.indexes, &self.triggers] {
-            if !group.is_empty() {
-                after.push(group.join("\n"));
-            }
-        }
+        let mut before_rows = vec![self.create(false)];
+        before_rows.extend(self.comments.iter().cloned());
+        let mut after_rows: Vec<String> = self
+            .foreign_keys
+            .iter()
+            .map(|fk| format!("ALTER TABLE {} ADD {fk};", self.name))
+            .collect();
+        after_rows.extend(self.indexes.iter().cloned());
+        after_rows.extend(self.triggers.iter().cloned());
         super::dump::Definition {
-            before_rows: before.join("\n\n"),
-            after_rows: after.join("\n\n"),
+            before_rows,
+            after_rows,
         }
     }
 }

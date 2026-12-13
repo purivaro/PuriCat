@@ -23,6 +23,7 @@ pub mod script;
 pub mod smart;
 mod sqlite;
 mod sqlserver;
+pub mod table_copy;
 pub mod table_design;
 pub mod users;
 pub mod write;
@@ -1104,12 +1105,37 @@ impl Session {
     ) -> Result<dump::Definition> {
         match self {
             Session::SqlServer(_) => Err(not_for_sqlserver()),
-            Session::MySql(s) => Ok(dump::Definition {
-                before_rows: s.table_definition(table, kind).await?,
-                after_rows: String::new(),
-            }),
+            Session::MySql(s) => {
+                let text = s.table_definition(table, kind).await?;
+                Ok(dump::Definition {
+                    before_rows: vec![format!("{};", text.trim_end().trim_end_matches(';'))],
+                    after_rows: Vec::new(),
+                })
+            }
             Session::Postgres(s) => s.table_definition_around_rows(table, kind).await,
             Session::Sqlite(s) => s.table_definition_around_rows(table, kind).await,
+        }
+    }
+
+    /// Rows as a SQL export writes them ([`dump::inserts`]), loaded into `database` under
+    /// the export's settings, in one transaction.
+    pub async fn load_rows(&self, database: &str, sql: &str) -> Result<()> {
+        match self {
+            Session::SqlServer(_) => Err(not_for_sqlserver()),
+            Session::MySql(s) => s.load_rows(database, sql).await,
+            Session::Postgres(s) => s.load_rows(database, sql).await,
+            Session::Sqlite(s) => s.load_rows(database, sql).await,
+        }
+    }
+
+    /// One statement of a definition ([`dump::Definition`]) run in `database`: a table, a
+    /// foreign key, an index, a trigger (whose body may hold semicolons) or a comment.
+    pub async fn run_definition(&self, database: &str, sql: &str) -> Result<()> {
+        match self {
+            Session::SqlServer(_) => Err(not_for_sqlserver()),
+            Session::MySql(s) => s.execute_in(database, sql).await,
+            Session::Postgres(s) => s.execute_on(database, sql).await,
+            Session::Sqlite(s) => s.execute_statement(database, sql).await,
         }
     }
 
