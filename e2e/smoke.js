@@ -524,7 +524,7 @@
     }
     await stage("table-load-stopped", firstStop);
     // A page on screen while the next one is slow: Stop in the status bar
-    const pageSize = document.querySelector(`${panelSel} select[aria-label="Page size"]`);
+    const pageSize = document.querySelector(`${panelSel} select[aria-label="Rows per page"]`);
     Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(pageSize, "100");
     pageSize.dispatchEvent(new Event("change", { bubbles: true }));
     await waitFor(() => !loadStopped() && footer()?.includes("Rows 1–100"), "the first 100 rows, at once", 15000);
