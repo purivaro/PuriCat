@@ -496,6 +496,12 @@
       "CREATE VIEW e2e_slow AS WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 300) SELECT n, IF(n > 150, SLEEP(30), 0) AS waited FROM c",
     );
     await dbMenu("Demo MySQL", "puricat_e2e", "Refresh");
+    // The Views group is closed: opened for this stage, and closed again after it.
+    const mysqlViews = () => {
+      const rows = all("[data-tree-row]");
+      return rows.slice(rows.indexOf(treeRow("Demo MySQL")) + 1).find((r) => rowLabel(r).startsWith("Views ("));
+    };
+    await click(await waitFor(mysqlViews, "MySQL's views group"), "open the views group");
     await click(await waitFor(() => dbRowOf("Demo MySQL", "e2e_slow"), "the slow view in the explorer"), "open the slow view");
     const loadStop = () => document.querySelector(`${panelSel} [data-load-stop]`);
     const loadStopped = () => document.querySelector(`${panelSel} [data-load-stopped]`);
@@ -532,6 +538,8 @@
     log.push({ stage: "table-load-stop-next", ...nextStop });
     await click(document.querySelector('[role="tab"][aria-selected="true"] button'), "close the slow view's tab");
     await scratchSql("DROP VIEW e2e_slow");
+    await click(mysqlViews(), "close the views group again");
+    await waitFor(() => mysqlViews().getAttribute("aria-expanded") === "false", "the views group closed");
 
     await scratchSql("CREATE TABLE e2e_scratch (id INT PRIMARY KEY AUTO_INCREMENT, note VARCHAR(40) NOT NULL); INSERT INTO e2e_scratch (note) VALUES ('หนึ่ง'), ('two')");
     await dbMenu("Demo MySQL", "puricat_e2e", "Refresh");
