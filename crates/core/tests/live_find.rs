@@ -53,6 +53,7 @@ async fn rows_shown(
             op,
             value: Some(text.into()),
             values: Vec::new(),
+            group: None,
         })
         .collect();
     session

@@ -1137,6 +1137,51 @@
     await click(panelButton("Clear filter"), "clear filter");
     await waitFor(() => filterCount() === "0" && filterRows().length === 1 && rowsShown(200), "every row again");
 
+    // 6b. Conditions in brackets (ADR 0045): Cancelled orders of 9,000 or more or on the list,
+    //     then the other reading, Cancelled or (9,000 or more and on the list). The numbers come
+    //     from the database.
+    const shownMatches = async (expected, what) => {
+      if (expected === 0) await waitFor(() => document.querySelector(`${panelSel} [data-filter-empty]`), what);
+      else if (expected <= 200) await waitFor(() => rowsShown(expected) && !document.querySelector(`${panelSel} [data-filter-empty]`), what);
+      else {
+        await click(await waitFor(countButton, "the count button"), "count matches");
+        await waitFor(() => rowCount()?.includes(expected.toLocaleString("en-US")), what);
+      }
+    };
+    await condition(0, "status", "equals", "Cancelled");
+    await click(panelButton("Add condition"), "add condition");
+    await condition(1, "total_amount", "greaterOrEqual", "9000");
+    await click(panelButton("Add condition"), "add condition");
+    await choose(filterRows()[2].querySelectorAll("select")[0], "order_no");
+    await choose(filterRows()[2].querySelectorAll("select")[1], "in");
+    await type(filterRows()[2].querySelector("input"), "SO-10113, SO-10001, SO-10002");
+    await click(filterRows()[2].querySelector("[data-filter-bracket]"), "the list in brackets with the amount");
+    const bracketed = () =>
+      filterRows().map((r) => {
+        const spans = [...r.querySelectorAll(":scope > span")].map((x) => x.textContent.trim());
+        return `${spans[0]} ${spans[1]}…${spans[spans.length - 1]}`.replace(/\s+/g, " ").trim();
+      });
+    const groupedAll = bracketed();
+    if (groupedAll.join(" | ") !== "Where … | and (… | or …)") throw new Error(`the brackets: ${groupedAll.join(" | ")}`);
+    await click(panelButton("Apply"), "apply");
+    const listed = "order_no IN ('SO-10113', 'SO-10001', 'SO-10002')";
+    const allTruth = await truth(`SELECT count(*) FROM shop.orders WHERE status = 'Cancelled' AND (total_amount >= 9000 OR ${listed})`);
+    await waitFor(() => filterCount() === "3", "three conditions applied");
+    await shownMatches(allTruth, "Cancelled, and 9,000 or more or on the list");
+    await click(matchChoice("any"), "match any");
+    const groupedAny = bracketed();
+    if (groupedAny.join(" | ") !== "Where … | or (… | and …)") throw new Error(`the brackets, any: ${groupedAny.join(" | ")}`);
+    await click(panelButton("Apply"), "apply");
+    const anyTruth = await truth(`SELECT count(*) FROM shop.orders WHERE status = 'Cancelled' OR (total_amount >= 9000 AND ${listed})`);
+    if (anyTruth === allTruth) throw new Error(`the two readings give the same number, ${anyTruth}: the stage would not tell them apart`);
+    await shownMatches(anyTruth, "Cancelled, or 9,000 or more and on the list");
+    await stage("table-filter-group", { groupedAll, groupedAny, allTruth, anyTruth, footer: footer() });
+    // Out of the brackets again, then cleared.
+    await click(filterRows()[2].querySelector("[data-filter-bracket]"), "the list out of the brackets");
+    if (filterRows().some((r) => r.dataset.filterGroup)) throw new Error("a group of one row is left");
+    await click(panelButton("Clear filter"), "clear filter");
+    await waitFor(() => filterCount() === "0" && filterRows().length === 1 && rowsShown(200), "every row again, after the brackets");
+
     // 7. From the grid: hide the rows that hold a cell's value; show those that hold any of several.
     const hidden = cellText(0, STATUS).trim();
     await selectCell(0, STATUS);

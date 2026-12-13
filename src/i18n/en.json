@@ -475,6 +475,7 @@
     "changedDeleted_other": "{{count}} rows deleted"
   },
   "filter": {
+    "bracket": "In brackets with the condition above: joined the other way",
     "title": "Filter",
     "open": "Filter rows",
     "where": "Where",
