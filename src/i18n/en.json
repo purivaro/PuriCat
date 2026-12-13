@@ -92,6 +92,28 @@
     "stopped_one": "Stopped. “{{name}}” was made in {{place}} and holds the {{formatted}} row copied so far; its foreign keys, indexes and triggers were not added. Drop it from its menu to start again.",
     "stopped_other": "Stopped. “{{name}}” was made in {{place}} and holds the {{formatted}} rows copied so far; its foreign keys, indexes and triggers were not added. Drop it from its menu to start again."
   },
+  "databaseCopy": {
+    "menu": "Copy tables to…",
+    "title": "Copy the tables of “{{place}}”",
+    "about": "Makes every table of this database again in another database of the same kind, on this server or another one, under the same names: their columns, keys, indexes and triggers, then their rows. Views are not copied.",
+    "aboutSchema": "Makes every table of this schema again in the same schema of another database of the same kind, on this server or another one: their columns, keys, indexes and triggers, then their rows. Views are not copied.",
+    "rowsHint": "Every row of every table. Off: the tables only, empty",
+    "production": "The target connection is labelled Production: this makes tables there and writes rows into them.",
+    "tables_one": "{{count}} table to make in {{there}}",
+    "tables_other": "{{count}} tables to make in {{there}}",
+    "rowsAbout_one": "about {{formatted}} row",
+    "rowsAbout_other": "about {{formatted}} rows",
+    "leftOut": "Not copied: {{names}}",
+    "statements_one": "The statement that will run ({{count}})",
+    "statements_other": "The statements that will run ({{count}})",
+    "copying": "Copying {{name}} ({{at}} of {{of}})",
+    "copy": "Copy tables",
+    "done_one": "{{count}} table of {{place}} copied to {{there}}",
+    "done_other": "{{count}} tables of {{place}} copied to {{there}}",
+    "doneBody_one": "{{count}} table is in {{there}}, with {{rows}}.",
+    "doneBody_other": "{{count}} tables are in {{there}}, with {{rows}}.",
+    "stopped": "Stopped. The tables were made in {{there}} and hold the {{rows}} copied so far; their foreign keys, indexes and triggers were not added. Drop them to start again."
+  },
   "routines": {
     "routines": "Routines",
     "triggers": "Triggers",

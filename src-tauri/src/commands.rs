@@ -2318,15 +2318,105 @@ pub async fn table_copy_start(
         token.clone(),
         crate::state::TableCopyJob {
             source_id,
-            table,
             target_id,
-            plan,
+            plans: vec![plan],
         },
     );
     Ok(TableCopyStarted {
         token,
         estimated_rows,
     })
+}
+
+/// What copying every table of a database (on PostgreSQL, of a schema) into another database
+/// of the same kind would run ([ADR 0043](../../docs/adr/0043-copy-a-database.md)), and the
+/// views it leaves behind. Runs nothing.
+#[tauri::command]
+pub async fn plan_database_copy(
+    state: State<'_, AppState>,
+    source_id: String,
+    database: String,
+    schema: Option<String>,
+    target_id: String,
+    target_database: String,
+    data: bool,
+) -> Result<puricat_core::db::table_copy::DatabasePlan> {
+    let source = state.session(&source_id).await?;
+    let target = state.session(&target_id).await?;
+    puricat_core::db::table_copy::plan_database(
+        &source,
+        &database,
+        schema.as_deref(),
+        &target,
+        &target_database,
+        data,
+    )
+    .await
+}
+
+/// The copy of every table of a database, begun: all the tables are made on the target, and a
+/// token returned for their rows (`table_copy_page` with each table's index), with the tables
+/// in that order: planned again here, they are what the pages follow. A table the target
+/// refuses stops it; the tables made before it stay.
+#[tauri::command]
+pub async fn database_copy_start(
+    state: State<'_, AppState>,
+    source_id: String,
+    database: String,
+    schema: Option<String>,
+    target_id: String,
+    target_database: String,
+    data: bool,
+) -> Result<DatabaseCopyStarted> {
+    use puricat_core::db::table_copy;
+    refuse_read_only(&state, &target_id, "copy tables into it").await?;
+    let source = state.session(&source_id).await?;
+    let target = state.session(&target_id).await?;
+    let plan = table_copy::plan_database(
+        &source,
+        &database,
+        schema.as_deref(),
+        &target,
+        &target_database,
+        data,
+    )
+    .await?;
+    for (made, table) in plan.tables.iter().enumerate() {
+        if let Err(e) = table_copy::create(&target, table).await {
+            let before: Vec<&str> = plan.tables[..made]
+                .iter()
+                .map(|t| t.target.name.as_str())
+                .collect();
+            return Err(Error::Invalid(if before.is_empty() {
+                format!("{} could not be made there: {e}", table.target.name)
+            } else {
+                format!(
+                    "{} could not be made there: {e}. Made before it, and left there empty: {}",
+                    table.target.name,
+                    before.join(", ")
+                )
+            }));
+        }
+    }
+    let token = table_file::new_token();
+    let tables = plan.tables.iter().map(|t| t.source.name.clone()).collect();
+    state.table_copies.lock().unwrap().insert(
+        token.clone(),
+        crate::state::TableCopyJob {
+            source_id,
+            target_id,
+            plans: plan.tables,
+        },
+    );
+    Ok(DatabaseCopyStarted { token, tables })
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseCopyStarted {
+    token: String,
+    /// The tables copied, in the order of their indexes.
+    tables: Vec<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -2342,24 +2432,25 @@ pub struct TableCopyStarted {
 pub async fn table_copy_page(
     state: State<'_, AppState>,
     token: String,
+    index: Option<usize>,
     offset: u64,
     limit: usize,
 ) -> Result<usize> {
-    let (source_id, table, target_id, plan) = {
+    let (source_id, target_id, plan) = {
         let jobs = state.table_copies.lock().unwrap();
         let job = jobs
             .get(&token)
             .ok_or_else(|| Error::NotFound("This copy (start it again)".into()))?;
-        (
-            job.source_id.clone(),
-            job.table.clone(),
-            job.target_id.clone(),
-            job.plan.clone(),
-        )
+        let plan = job
+            .plans
+            .get(index.unwrap_or(0))
+            .ok_or_else(|| Error::Invalid("No such table in this copy".into()))?;
+        (job.source_id.clone(), job.target_id.clone(), plan.clone())
     };
     let source = state.session(&source_id).await?;
     let target = state.session(&target_id).await?;
-    puricat_core::db::table_copy::copy_page(&source, &table, &target, &plan, offset, limit).await
+    puricat_core::db::table_copy::copy_page(&source, &plan.source, &target, &plan, offset, limit)
+        .await
 }
 
 /// The end of a table's copy: its foreign keys, indexes and triggers, each on its own.
@@ -2376,7 +2467,11 @@ pub async fn table_copy_finish(
         .remove(&token)
         .ok_or_else(|| Error::NotFound("This copy (start it again)".into()))?;
     let target = state.session(&job.target_id).await?;
-    Ok(puricat_core::db::table_copy::finish(&target, &job.plan).await)
+    let mut refused = Vec::new();
+    for plan in &job.plans {
+        refused.extend(puricat_core::db::table_copy::finish(&target, plan).await);
+    }
+    Ok(refused)
 }
 
 /// A copy stopped: forgotten. The table made on the target stays, with the rows copied so far.

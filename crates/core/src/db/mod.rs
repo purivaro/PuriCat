@@ -1133,7 +1133,8 @@ impl Session {
     pub async fn run_definition(&self, database: &str, sql: &str) -> Result<()> {
         match self {
             Session::SqlServer(_) => Err(not_for_sqlserver()),
-            Session::MySql(s) => s.execute_in(database, sql).await,
+            // Foreign key checks off: tables that refer to each other are made in any order.
+            Session::MySql(s) => s.define_in(database, sql).await,
             Session::Postgres(s) => s.execute_on(database, sql).await,
             Session::Sqlite(s) => s.execute_statement(database, sql).await,
         }

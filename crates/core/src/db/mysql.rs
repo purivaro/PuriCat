@@ -438,6 +438,31 @@ impl MySqlSession {
         result.map_err(Error::database)
     }
 
+    /// A statement of a table's definition, run in `database` with foreign key checks off,
+    /// so that tables that refer to each other can be made in any order. On a connection of
+    /// its own that is closed afterwards, as [`Self::execute_in`].
+    pub async fn define_in(&self, database: &str, sql: &str) -> Result<()> {
+        let use_database = format!("USE {}", ident::mysql(database)?);
+        let mut conn = self.pool.acquire().await.map_err(Error::database)?.detach();
+        let mut result = Ok(());
+        for step in [use_database.as_str(), "SET SESSION foreign_key_checks = 0"] {
+            if let Err(e) = conn.execute(step).await {
+                result = Err(Error::database(e));
+                break;
+            }
+        }
+        if result.is_ok() {
+            result = sqlx::query(sql)
+                .persistent(false)
+                .execute(&mut conn)
+                .await
+                .map(|_| ())
+                .map_err(Error::database);
+        }
+        let _ = sqlx::Connection::close(conn).await;
+        result
+    }
+
     /// Rows loaded as a SQL export loads them ([`super::dump`]): in `database`, under the
     /// export's session settings ([`super::dump::MYSQL_LOAD_SETTINGS`]), in one transaction.
     /// On a connection of its own that is closed afterwards, so that neither the settings nor

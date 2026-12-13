@@ -98,12 +98,12 @@ pub struct DumpJob {
     pub partial: std::path::PathBuf,
 }
 
-/// A table being copied: where from, where to, and what runs on the target.
+/// Tables being copied: where from, where to, and what runs on the target for each (one for
+/// a table, every table for a database).
 pub struct TableCopyJob {
     pub source_id: String,
-    pub table: puricat_core::db::TableRef,
     pub target_id: String,
-    pub plan: puricat_core::db::table_copy::Plan,
+    pub plans: Vec<puricat_core::db::table_copy::Plan>,
 }
 
 pub struct FileRows {

@@ -17,6 +17,8 @@ use crate::{Error, Result};
 #[derive(Serialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
+    /// The table copied.
+    pub source: TableRef,
     /// Where the table goes: its own name, in the target database (and in the same schema).
     pub target: TableRef,
     /// Run first: on PostgreSQL the sequences its defaults draw from, then the table with its
@@ -52,6 +54,69 @@ pub async fn plan(
     database: &str,
     with_data: bool,
 ) -> Result<Plan> {
+    let mut plans = plan_tables(
+        source,
+        std::slice::from_ref(table),
+        target,
+        database,
+        with_data,
+    )
+    .await?;
+    Ok(plans.remove(0))
+}
+
+/// A copy of every table of a database (on PostgreSQL, of a schema): the plans, made
+/// together ([`plan_tables`]), and the views and materialized views a copy of tables leaves
+/// behind, by name.
+#[derive(Serialize, Clone, Debug)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabasePlan {
+    pub tables: Vec<Plan>,
+    pub left_out: Vec<String>,
+}
+
+/// The plan of copying every table of `database` (and `schema`) into `target_database`.
+pub async fn plan_database(
+    source: &Session,
+    database: &str,
+    schema: Option<&str>,
+    target: &Session,
+    target_database: &str,
+    with_data: bool,
+) -> Result<DatabasePlan> {
+    let objects = source.list_objects(database, schema).await?;
+    let (tables, others): (Vec<_>, Vec<_>) = objects
+        .into_iter()
+        .partition(|o| o.kind == ObjectKind::Table);
+    let tables: Vec<TableRef> = tables
+        .into_iter()
+        .map(|o| TableRef {
+            database: database.to_string(),
+            schema: schema.map(str::to_string),
+            name: o.name,
+        })
+        .collect();
+    if tables.is_empty() {
+        let place = schema.map_or(database.to_string(), |s| format!("{database}.{s}"));
+        return Err(Error::Invalid(format!("{place} has no tables to copy")));
+    }
+    Ok(DatabasePlan {
+        tables: plan_tables(source, &tables, target, target_database, with_data).await?,
+        left_out: others.into_iter().map(|o| o.name).collect(),
+    })
+}
+
+/// The plans of copying several tables of one database (and schema) together, in their
+/// order. Their foreign keys may refer to each other: they are all made before any foreign
+/// key is added. Every name already taken, and every table referred to that is neither among
+/// them nor on the target, is said at once.
+pub async fn plan_tables(
+    source: &Session,
+    tables: &[TableRef],
+    target: &Session,
+    database: &str,
+    with_data: bool,
+) -> Result<Vec<Plan>> {
     let engine = source.engine();
     if engine == Engine::Sqlserver || target.engine() == Engine::Sqlserver {
         return Err(super::not_for_sqlserver());
@@ -62,49 +127,64 @@ pub async fn plan(
             engine_name(engine)
         )));
     }
-    let to = TableRef {
+    let into = |table: &TableRef| TableRef {
         database: database.to_string(),
         schema: table.schema.clone(),
         name: table.name.clone(),
     };
-    let place = place(&to);
-    if let Some(schema) = &to.schema {
-        let schemas = target.list_schemas(database).await?;
-        if !schemas.iter().any(|s| &s.name == schema) {
-            return Err(Error::Invalid(format!(
-                "{database} has no schema {schema}. The table keeps its schema: create it there first"
-            )));
+    let mut schemas_checked: Vec<String> = Vec::new();
+    let mut listed: HashMap<(String, Option<String>), Vec<String>> = HashMap::new();
+    let mut taken = Vec::new();
+    for table in tables {
+        if let Some(schema) = &table.schema {
+            if !schemas_checked.contains(schema) {
+                let schemas = target.list_schemas(database).await?;
+                if !schemas.iter().any(|s| &s.name == schema) {
+                    return Err(Error::Invalid(format!(
+                        "{database} has no schema {schema}. The tables keep their schema: create it there first"
+                    )));
+                }
+                schemas_checked.push(schema.clone());
+            }
+        }
+        let to = into(table);
+        if has(target, &mut listed, &to).await? {
+            taken.push(to.name);
         }
     }
-    let mut listed: HashMap<(String, Option<String>), Vec<String>> = HashMap::new();
-    if has(target, &mut listed, &to).await? {
+    if !taken.is_empty() {
         return Err(Error::Invalid(format!(
-            "{place} already has {}. To add rows to a table that is there, use Copy rows to…",
-            to.name
+            "{} already has {}. To add rows to a table that is there, use Copy rows to…",
+            place(&into(&tables[0])),
+            taken.join(", ")
         )));
     }
 
-    // The tables its foreign keys refer to must be there; the table itself is made here.
-    let mut missing = Vec::new();
-    for referred in referred_tables(source, table).await? {
-        if &referred == table {
-            continue;
-        }
-        let there = TableRef {
-            database: if referred.database == table.database {
-                database.to_string()
-            } else {
-                referred.database.clone()
-            },
-            ..referred
-        };
-        if !has(target, &mut listed, &there).await? {
-            missing.push(place_of_table(&there));
+    // The tables their foreign keys refer to must be there, or be among those copied.
+    let mut missing: Vec<String> = Vec::new();
+    for table in tables {
+        for referred in referred_tables(source, table).await? {
+            if tables.contains(&referred) {
+                continue;
+            }
+            let there = TableRef {
+                database: if referred.database == table.database {
+                    database.to_string()
+                } else {
+                    referred.database.clone()
+                },
+                ..referred
+            };
+            let named = place_of_table(&there);
+            if !missing.contains(&named) && !has(target, &mut listed, &there).await? {
+                missing.push(named);
+            }
         }
     }
     if !missing.is_empty() {
         return Err(Error::Invalid(format!(
-            "Its foreign keys refer to {}, which the target does not have. Copy {} first",
+            "{} foreign keys refer to {}, which the target does not have. Copy {} first",
+            if tables.len() == 1 { "Its" } else { "Their" },
             missing.join(", "),
             if missing.len() == 1 {
                 "that table"
@@ -114,33 +194,39 @@ pub async fn plan(
         )));
     }
 
-    let definition = source
-        .table_definition_around_rows(table, ObjectKind::Table)
-        .await?;
-    let meta = source.describe_table(table).await?;
-    let computed = if with_data {
-        source.computed_columns(table).await?
-    } else {
-        Vec::new()
-    };
-    let mut before_rows = dump::sequence_statements(engine, &meta);
-    before_rows.extend(definition.before_rows);
-    let mut after_rows = definition.after_rows;
-    if with_data {
-        after_rows.extend(dump::sequence_resets(engine, &to, &meta, &computed)?);
-    }
-    Ok(Plan {
-        estimated_rows: if with_data {
-            meta.estimated_rows
+    let mut plans = Vec::with_capacity(tables.len());
+    for table in tables {
+        let to = into(table);
+        let definition = source
+            .table_definition_around_rows(table, ObjectKind::Table)
+            .await?;
+        let meta = source.describe_table(table).await?;
+        let computed = if with_data {
+            source.computed_columns(table).await?
         } else {
-            Some(0)
-        },
-        target: to,
-        before_rows,
-        after_rows,
-        meta,
-        computed,
-    })
+            Vec::new()
+        };
+        let mut before_rows = dump::sequence_statements(engine, &meta);
+        before_rows.extend(definition.before_rows);
+        let mut after_rows = definition.after_rows;
+        if with_data {
+            after_rows.extend(dump::sequence_resets(engine, &to, &meta, &computed)?);
+        }
+        plans.push(Plan {
+            estimated_rows: if with_data {
+                meta.estimated_rows
+            } else {
+                Some(0)
+            },
+            source: table.clone(),
+            target: to,
+            before_rows,
+            after_rows,
+            meta,
+            computed,
+        });
+    }
+    Ok(plans)
 }
 
 /// Make the table on the target. On PostgreSQL the statements run as one, so a failure

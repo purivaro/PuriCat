@@ -409,3 +409,247 @@ async fn sqlite_table_copies_into_another_file() {
     }
     result.unwrap();
 }
+
+/// A whole database (or schema) copied as the window runs it: every table made, then every
+/// table's rows, then everything after the rows.
+async fn copy_database(
+    from: &Session,
+    database: &str,
+    schema: Option<&str>,
+    to: &Session,
+    target_database: &str,
+) -> (Vec<String>, Vec<String>, Vec<table_copy::Unapplied>) {
+    let plan = table_copy::plan_database(from, database, schema, to, target_database, true)
+        .await
+        .unwrap_or_else(|e| panic!("plan of {database}: {e}"));
+    for table in &plan.tables {
+        table_copy::create(to, table).await.unwrap();
+    }
+    for table in &plan.tables {
+        let mut offset = 0u64;
+        loop {
+            let read = table_copy::copy_page(from, &table.source, to, table, offset, 5)
+                .await
+                .unwrap();
+            offset += read as u64;
+            if read < 5 {
+                break;
+            }
+        }
+    }
+    let mut refused = Vec::new();
+    for table in &plan.tables {
+        refused.extend(table_copy::finish(to, table).await);
+    }
+    let names = plan.tables.iter().map(|t| t.source.name.clone()).collect();
+    (names, plan.left_out, refused)
+}
+
+#[tokio::test]
+async fn mysql_database_copies_with_tables_that_refer_to_each_other() {
+    let Some((profile, password)) = target(Engine::Mysql, "PURICAT_TEST_MYSQL") else {
+        eprintln!("skipped: PURICAT_TEST_MYSQL is not set");
+        return;
+    };
+    let mut opts = sqlx::mysql::MySqlConnectOptions::new()
+        .host(&profile.host)
+        .port(profile.port)
+        .username(&profile.username);
+    if let Some(pw) = &password {
+        opts = opts.password(pw);
+    }
+    let mut admin = sqlx::MySqlConnection::connect_with(&opts).await.unwrap();
+    let (a, b) = (scratch_name(), scratch_name());
+    for db in [&a, &b] {
+        admin
+            .execute(format!("CREATE DATABASE `{db}` CHARACTER SET utf8mb4").as_str())
+            .await
+            .unwrap();
+    }
+    let (da, db_) = (a.clone(), b.clone());
+    let outcome = tokio::spawn(async move {
+        let mut conn = sqlx::MySqlConnection::connect_with(&opts.clone().database(&da)).await.unwrap();
+        // `people` and `teams` refer to each other: no order of tables makes both keys.
+        conn.execute(
+            "SET FOREIGN_KEY_CHECKS = 0; \
+             CREATE TABLE people (id INT PRIMARY KEY, name VARCHAR(40) NOT NULL, team INT NULL, \
+               CONSTRAINT fk_team FOREIGN KEY (team) REFERENCES teams (id)); \
+             CREATE TABLE teams (id INT PRIMARY KEY, name VARCHAR(40) NOT NULL, leader INT NULL, \
+               CONSTRAINT fk_lead FOREIGN KEY (leader) REFERENCES people (id)); \
+             INSERT INTO people VALUES (1, 'หนึ่ง', 10), (2, 'two', 20), (3, 'three', NULL); \
+             INSERT INTO teams VALUES (10, 'red', 1), (20, 'blue', 2); \
+             SET FOREIGN_KEY_CHECKS = 1; \
+             CREATE VIEW leads AS SELECT t.name AS team, p.name AS leader FROM teams t JOIN people p ON p.id = t.leader;",
+        )
+        .await
+        .unwrap();
+        for i in 0..12 {
+            conn.execute(format!("INSERT INTO people VALUES ({}, 'p{i}', 10)", 100 + i).as_str()).await.unwrap();
+        }
+        let session = Session::connect(&profile, password.as_deref()).await.unwrap();
+        let (tables, left_out, refused) = copy_database(&session, &da, None, &session, &db_).await;
+        assert_eq!((tables, left_out, refused), (vec!["people".to_string(), "teams".to_string()], vec!["leads".to_string()], vec![]));
+        for name in ["people", "teams"] {
+            let from = TableRef { database: da.clone(), schema: None, name: name.into() };
+            let to = TableRef { database: db_.clone(), ..from.clone() };
+            assert_eq!(all_rows(&session, &to).await, all_rows(&session, &from).await, "{name}");
+        }
+        let mut into = sqlx::MySqlConnection::connect_with(&opts.clone().database(&db_)).await.unwrap();
+        assert!(into.execute("INSERT INTO people VALUES (99, 'x', 77)").await.is_err(), "the foreign key to teams holds");
+        // Once copied, every table there is named at once.
+        let again = table_copy::plan_database(&session, &da, None, &session, &db_, true).await.unwrap_err().to_string();
+        assert!(again.contains("already has people, teams"), "{again}");
+        session.close().await;
+    })
+    .await;
+    for db in [&a, &b] {
+        admin
+            .execute(format!("DROP DATABASE IF EXISTS `{db}`").as_str())
+            .await
+            .unwrap();
+    }
+    outcome.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_schema_copies_with_tables_that_refer_to_each_other() {
+    let Some((profile, password)) = target(Engine::Postgres, "PURICAT_TEST_POSTGRES") else {
+        eprintln!("skipped: PURICAT_TEST_POSTGRES is not set");
+        return;
+    };
+    let opts = |database: &str| {
+        let mut o = sqlx::postgres::PgConnectOptions::new()
+            .host(&profile.host)
+            .port(profile.port)
+            .username(&profile.username)
+            .database(database);
+        if let Some(pw) = &password {
+            o = o.password(pw);
+        }
+        o
+    };
+    let mut admin = sqlx::PgConnection::connect_with(&opts("postgres"))
+        .await
+        .unwrap();
+    let (a, b) = (scratch_name(), scratch_name());
+    for db in [&a, &b] {
+        admin
+            .execute(format!("CREATE DATABASE \"{db}\"").as_str())
+            .await
+            .unwrap();
+    }
+    let (oa, ob, da, db_) = (opts(&a), opts(&b), a.clone(), b.clone());
+    let (p, pw) = (profile.clone(), password.clone());
+    let outcome = tokio::spawn(async move {
+        let mut conn = sqlx::PgConnection::connect_with(&oa).await.unwrap();
+        conn.execute(
+            "CREATE SCHEMA app; \
+             CREATE TABLE app.people (id serial PRIMARY KEY, name text NOT NULL, team int); \
+             CREATE TABLE app.teams (id int PRIMARY KEY, name text NOT NULL, lead int REFERENCES app.people (id)); \
+             INSERT INTO app.people (name, team) VALUES ('หนึ่ง', 10), ('two', 20), ('three', NULL); \
+             INSERT INTO app.teams VALUES (10, 'red', 1), (20, 'blue', 2); \
+             ALTER TABLE app.people ADD CONSTRAINT people_team_fkey FOREIGN KEY (team) REFERENCES app.teams (id); \
+             CREATE VIEW app.leads AS SELECT t.name AS team, p.name AS lead FROM app.teams t JOIN app.people p ON p.id = t.lead;",
+        )
+        .await
+        .unwrap();
+        let session = Session::connect(&p, pw.as_deref()).await.unwrap();
+        let mut into = sqlx::PgConnection::connect_with(&ob).await.unwrap();
+        into.execute("CREATE SCHEMA app").await.unwrap();
+        let (tables, left_out, refused) = copy_database(&session, &da, Some("app"), &session, &db_).await;
+        assert_eq!((tables, left_out, refused), (vec!["people".to_string(), "teams".to_string()], vec!["leads".to_string()], vec![]));
+        for name in ["people", "teams"] {
+            let from = TableRef { database: da.clone(), schema: Some("app".into()), name: name.into() };
+            let to = TableRef { database: db_.clone(), ..from.clone() };
+            assert_eq!(all_rows(&session, &to).await, all_rows(&session, &from).await, "{name}");
+        }
+        assert!(into.execute("UPDATE app.people SET team = 77 WHERE id = 3").await.is_err(), "the foreign key to teams holds");
+        into.execute("INSERT INTO app.people (name) VALUES ('next')").await.unwrap();
+        let next: (i32,) = sqlx::query_as("SELECT id FROM app.people WHERE name = 'next'").fetch_one(&mut into).await.unwrap();
+        assert_eq!(next.0, 4, "the serial's sequence follows the rows");
+        session.close().await;
+    })
+    .await;
+    for db in [&a, &b] {
+        admin
+            .execute(format!("DROP DATABASE IF EXISTS \"{db}\" WITH (FORCE)").as_str())
+            .await
+            .unwrap();
+    }
+    outcome.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_file_copies_with_tables_that_refer_to_each_other() {
+    use sqlx::sqlite::SqliteConnectOptions;
+    let dir = std::env::temp_dir();
+    let (a, b) = (
+        dir.join(format!("{}.sqlite", scratch_name())),
+        dir.join(format!("{}.sqlite", scratch_name())),
+    );
+    let open = |path: &std::path::Path| {
+        SqliteConnectOptions::new()
+            .filename(path)
+            .create_if_missing(true)
+    };
+    let profile = |path: &std::path::Path| {
+        serde_json::from_value::<ConnectionProfile>(json!({
+            "name": "file", "engine": "sqlite", "file": path.to_string_lossy(), "connectTimeoutSecs": 1,
+        }))
+        .unwrap()
+        .normalized()
+        .unwrap()
+    };
+    let (pa, pb) = (a.clone(), b.clone());
+    let outcome = async move {
+        let mut conn = sqlx::SqliteConnection::connect_with(&open(&pa))
+            .await
+            .unwrap();
+        conn.execute(
+            "PRAGMA foreign_keys = OFF; \
+             CREATE TABLE people (id INTEGER PRIMARY KEY, name TEXT NOT NULL, team INTEGER REFERENCES teams (id)); \
+             CREATE TABLE teams (id INTEGER PRIMARY KEY, name TEXT NOT NULL, lead INTEGER REFERENCES people (id)); \
+             INSERT INTO people VALUES (1, 'หนึ่ง', 10), (2, 'two', 20), (3, 'three', NULL); \
+             INSERT INTO teams VALUES (10, 'red', 1), (20, 'blue', 2); \
+             CREATE VIEW leads AS SELECT t.name AS team, p.name AS lead FROM teams t JOIN people p ON p.id = t.lead;",
+        )
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+        drop(
+            sqlx::SqliteConnection::connect_with(&open(&pb))
+                .await
+                .unwrap(),
+        );
+        let from = Session::connect(&profile(&pa), None).await.unwrap();
+        let to = Session::connect(&profile(&pb), None).await.unwrap();
+        let (tables, left_out, refused) = copy_database(&from, "main", None, &to, "main").await;
+        assert_eq!(
+            (tables, left_out, refused),
+            (
+                vec!["people".to_string(), "teams".to_string()],
+                vec!["leads".to_string()],
+                vec![]
+            )
+        );
+        for name in ["people", "teams"] {
+            let table = TableRef {
+                database: "main".into(),
+                schema: None,
+                name: name.into(),
+            };
+            assert_eq!(
+                all_rows(&to, &table).await,
+                all_rows(&from, &table).await,
+                "{name}"
+            );
+        }
+        from.close().await;
+        to.close().await;
+    };
+    let result = tokio::spawn(outcome).await;
+    for path in [&a, &b] {
+        let _ = std::fs::remove_file(path);
+    }
+    result.unwrap();
+}
