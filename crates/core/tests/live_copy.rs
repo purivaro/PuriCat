@@ -163,6 +163,23 @@ async fn copy_between_mysql_and_postgres() {
         assert_eq!(total, 2502);
         let (count, born): (i64, String) = sqlx::query_as("SELECT COUNT(*), CAST(MAX(born) AS CHAR) FROM back").fetch_one(&mut m).await.unwrap();
         assert_eq!((count, born.as_str()), (2502, "2032-11-08"));
+
+        // A FLOAT keeps every digit: MySQL's text of one has six (1234567.875 is 1234570).
+        for sql in [
+            "CREATE TABLE src_f (id INT PRIMARY KEY, ratio FLOAT)",
+            "INSERT INTO src_f VALUES (1, 1234567.875), (2, 13.7563309)",
+            "CREATE TABLE dst_f (id INT PRIMARY KEY, ratio FLOAT)",
+        ] {
+            m.execute(sql).await.unwrap();
+        }
+        let (src_f, dst_f) = (
+            TableRef { database: d.clone(), schema: None, name: "src_f".into() },
+            TableRef { database: d.clone(), schema: None, name: "dst_f".into() },
+        );
+        let two = ["id", "ratio"];
+        copy::batch(&mysql, &src_f, &names(&two), &mysql, &dst_f, &upsert(&two), OnProblem::Stop, 0, 1000, &go).await.unwrap();
+        let (same,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM dst_f d JOIN src_f s USING (id) WHERE d.ratio = s.ratio").fetch_one(&mut m).await.unwrap();
+        assert_eq!(same, 2, "the FLOATs copied whole");
         mysql.close().await;
         postgres.close().await;
     })

@@ -72,13 +72,23 @@ pub(crate) fn page_sql(
                 col.data_type
             )));
         }
-        select.push(write::rendered(
-            engine,
-            col,
-            &write::quote(engine, &col.name)?,
-        ));
+        let quoted = write::quote(engine, &col.name)?;
+        select.push(if engine == Engine::Mysql && col.base_type == "float" {
+            // A FLOAT as text keeps six digits (1234567.875 is 1234570); as a DOUBLE, every
+            // digit of the stored value.
+            format!("CAST(CAST({quoted} AS DOUBLE) AS CHAR)")
+        } else {
+            write::rendered(engine, col, &quoted)
+        });
     }
-    let order = if meta.primary_key.is_empty() {
+    let order = if meta.primary_key.is_empty() && engine == Engine::Mysql {
+        // Without a key, every column read; by its bytes: in a case-insensitive collation
+        // 'Apple' and 'apple' tie, and a page could repeat one and leave the other out.
+        select
+            .iter()
+            .map(|s| format!("CAST({s} AS BINARY)"))
+            .collect::<Vec<_>>()
+    } else if meta.primary_key.is_empty() {
         (1..=select.len())
             .map(|i| i.to_string())
             .collect::<Vec<_>>()

@@ -1013,6 +1013,17 @@ For the SQL console it covers MySQL only, with the text set programmatically. No
 - The unit tests of the agent chat use a shell script written to a fresh directory under the system temporary directory as the CLI, and remove it. Only the ignored `real_claude_cli_answers` starts the real Claude Code CLI: it sends one prompt ("Reply with exactly the word: pong") with the `haiku` alias on the account that CLI is signed in to, in a temporary working directory it removes. It sends no schema and touches no database.
 - Never point `PURICAT_TEST_*` at a server that holds real data. The tests need broad privileges and the guarantees above are only as good as the code.
 
+## Results — 2026-12-13 (copy rows: FLOAT and tables without a key)
+
+macOS, local MySQL 9.3.0 and PostgreSQL 16.13. A review of the new SQL export found that MySQL renders a `FLOAT` as text with six significant digits (1234567.875 → `1234570`, 13.7563309 → `13.7563`, seen with the local server), and Copy rows to… read values that way ([ADR 0028](docs/adr/0028-copy-rows-between-connections.md)).
+
+| Check | Result |
+|---|---|
+| `live_copy`: `copy_between_mysql_and_postgres` | Pass, with a new part: `src_f` with `FLOAT`s 1234567.875 and 13.7563309 copied MySQL to MySQL, then compared as `FLOAT`s in SQL: both equal. With the page reading `FLOAT` as before, none is equal: tried |
+| `copy::tests` | Pass, unchanged |
+
+Changed: a MySQL `FLOAT` is read through `DOUBLE`; a MySQL table without a key is paged in the order of its columns' bytes (a case-insensitive tie such as `Apple` / `apple` could be read twice and the other row not at all; not reproduced in a test). Not changed: the grid still shows a MySQL `FLOAT` with six digits; showing every digit (0.1 as 0.10000000149011612) is a choice of display left open.
+
 ## Results — 2026-12-13 (form view, routines, SQL export, table and database copy, data compare, filter brackets)
 
 macOS on Apple Silicon; local MySQL 9.3.0, PostgreSQL 16.13 and SQL Server 2022 in a container. Seven pieces built one on another (#53 to #59; designs: ADR 0039 to 0045). One end-to-end run covered all of them, on the top of the stack. The live tests of each piece ran on its own branch and are described under "What each suite covers".
