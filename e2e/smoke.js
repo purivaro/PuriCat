@@ -2240,6 +2240,9 @@
       throw new Error(`the sync script (${dataScriptDatabase}): ${dataScript}`);
     }
     const dataScriptTab = frontTab().title;
+    // The tab enables Run on its next render after the editor has the text: a click before
+    // that lands on a disabled button and runs nothing (seen on 13 Dec 2026).
+    await waitFor(() => sqlButton("Run") && !sqlButton("Run").disabled, "the Run button enabled");
     await click(sqlButton("Run"), "run the sync script");
     await sleep(600);
     await showMessages();
