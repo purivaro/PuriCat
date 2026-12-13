@@ -60,6 +60,12 @@ pub struct AppState {
     /// Undecided AI proposals, by id. What is approved is what is stored here, not text
     /// the web view sends back.
     pub proposals: std::sync::Mutex<HashMap<String, Proposal>>,
+    /// SQL dumps being written, by token: the files were chosen in a native dialog here,
+    /// and the web view only names the token.
+    pub dumps: std::sync::Mutex<HashMap<String, DumpJob>>,
+    /// Tables being copied into another database, by token: the table is made, the rows
+    /// come a page at a time ([ADR 0042](../../docs/adr/0042-copy-a-table.md)).
+    pub table_copies: std::sync::Mutex<HashMap<String, TableCopyJob>>,
     /// The file last chosen in the native Open dialog, under the token the web view was
     /// given for it. The web view never names a path to read.
     pub picked_file: std::sync::Mutex<Option<(String, std::path::PathBuf)>>,
@@ -77,6 +83,29 @@ pub struct AppState {
 }
 
 /// The rows of a file read for a large import, and how it was read.
+/// A SQL dump being written. The rows go to `partial`, next to the file chosen; `target`
+/// is written only when the dump is finished, by renaming `partial` over it.
+pub struct DumpJob {
+    pub connection_id: String,
+    pub table: puricat_core::db::TableRef,
+    pub meta: puricat_core::db::TableMeta,
+    /// Columns the server computes, left out of the rows.
+    pub computed: Vec<String>,
+    /// The table's foreign keys, indexes and triggers, written after the rows.
+    pub after_rows: Vec<String>,
+    pub data: bool,
+    pub target: std::path::PathBuf,
+    pub partial: std::path::PathBuf,
+}
+
+/// Tables being copied: where from, where to, and what runs on the target for each (one for
+/// a table, every table for a database).
+pub struct TableCopyJob {
+    pub source_id: String,
+    pub target_id: String,
+    pub plans: Vec<puricat_core::db::table_copy::Plan>,
+}
+
 pub struct FileRows {
     pub token: String,
     pub options: puricat_core::table_file::ReadOptions,
@@ -94,6 +123,8 @@ impl AppState {
             jobs: Default::default(),
             agent_scratch: data_dir.join("agent-scratch"),
             proposals: Default::default(),
+            dumps: Default::default(),
+            table_copies: Default::default(),
             picked_file: Default::default(),
             file_rows: Default::default(),
             update: Default::default(),

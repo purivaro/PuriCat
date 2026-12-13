@@ -233,6 +233,35 @@
     await click(document.querySelector('[role="tab"][aria-selected="true"] button'), "close the view's tab");
     await waitFor(() => tabInFront()?.title.startsWith("orders") && infoSection("facts"), "back on orders' structure");
 
+    // Routines and triggers: listed under the database, their text read in a dialog.
+    const routineGroup = (id) => document.querySelector(`[data-routine-group="${id}"]`);
+    const routineRows = (id) => [...(routineGroup(id)?.querySelectorAll("[data-tree-row]") ?? [])].slice(1);
+    const routineDialog = () => document.querySelector("[data-routine-dialog]");
+    await waitFor(() => routineGroup("routines") && routineGroup("triggers"), "the routines of the MySQL database", 15000);
+    const routineGroups = ["routines", "triggers"].map((id) => rowLabel(routineGroup(id).querySelector("[data-tree-row]")));
+    await click(routineGroup("routines").querySelector("[data-tree-row]"), "open Routines");
+    await waitFor(() => routineRows("routines").length === 2, "the function and the procedure");
+    const routineNames = routineRows("routines").map(rowLabel);
+    await click(routineRows("routines").find((r) => rowLabel(r).startsWith("recent_orders")), "the procedure");
+    const procedureText = await waitFor(() => routineDialog()?.querySelector("[data-routine-definition]")?.textContent, "the procedure's text", 15000);
+    if (!procedureText.includes("PROCEDURE `recent_orders`") || !procedureText.includes("LIMIT how_many")) throw new Error(`the procedure: ${procedureText}`);
+    const procedureTitle = routineDialog().querySelector("h2").textContent.trim();
+    await stage("routines", { routineGroups, routineNames, procedureTitle, procedureText: procedureText.slice(0, 120) });
+    await click(exact("[data-routine-dialog] button", "Close"), "close the procedure");
+    await waitFor(() => !routineDialog(), "the procedure's dialog closed");
+    await click(routineGroup("triggers").querySelector("[data-tree-row]"), "open Triggers");
+    await waitFor(() => routineRows("triggers").length === 1, "the trigger");
+    const triggerRow = rowLabel(routineRows("triggers")[0]);
+    await click(routineRows("triggers")[0], "the trigger");
+    const triggerText = await waitFor(() => routineDialog()?.querySelector("[data-routine-definition]")?.textContent, "the trigger's text", 15000);
+    if (!triggerText.includes("audit_log_trim") || !triggerText.includes("TRIM(NEW.message)")) throw new Error(`the trigger: ${triggerText}`);
+    await click(exact("[data-routine-dialog] button", "Close"), "close the trigger");
+    await waitFor(() => !routineDialog(), "the trigger's dialog closed");
+    // Folded again, so the tree is as the later stages expect it.
+    await click(routineGroup("routines").querySelector("[data-tree-row]"), "fold Routines");
+    await click(routineGroup("triggers").querySelector("[data-tree-row]"), "fold Triggers");
+    log.push({ stage: "routines-trigger", triggerRow, triggerText: triggerText.slice(0, 120) });
+
     await click(exact('[role="tabpanel"]:not([hidden]) [role="radio"]', "Data"), "data");
 
     // ---- browse PostgreSQL at the same time -----------------------------------------
@@ -485,6 +514,99 @@
     if (!pgDefinitionSource.includes("pg_dump")) throw new Error(`postgres definition note: ${pgDefinitionSource}`);
     await click(tableButton("Close"), "close the definition");
     await waitFor(() => !tableDialog(), "definition dialog to close");
+
+    // Export as SQL: the definition and the rows in one file, which makes the same table in
+    // another database when it is opened and run there
+    await tableMenu("Demo MySQL", "e2e_scratch", "Export as SQL…");
+    await waitFor(() => tableDialog("dump") && all('[data-dump-option] [role="switch"]').length === 2, "the export form");
+    const dumpOptions = all("[data-dump-option]").map((o) => `${o.dataset.dumpOption}:${o.querySelector('[role="switch"]').getAttribute("aria-checked")}`);
+    if (dumpOptions.join() !== "structure:true,data:true") throw new Error(`export options: ${dumpOptions}`);
+    await click(tableButton("Export…"), "export as SQL");
+    const dumpDone = await waitFor(() => tableDialog("dump")?.querySelector("[data-dump-done]")?.textContent.trim(), "the export written", 20000);
+    if (dumpDone !== "2 rows written to __WORK__/dump.sql") throw new Error(`export: ${dumpDone}`);
+    await stage("table-dump", { dumpOptions, dumpDone });
+    await click(tableButton("Close"), "close the export");
+    await waitFor(() => !tableDialog(), "export dialog to close");
+    await dbMenu("Demo MySQL", "puricat_e2e_made", "Open SQL file…");
+    const dumpFile = await waitFor(() => document.querySelector(`${panelSel} [data-sql-tab]`)?.__editor?.getValue(), "the export in a query tab", 30000);
+    if (!dumpFile.includes("CREATE TABLE `e2e_scratch` (") || !dumpFile.includes("INSERT INTO `e2e_scratch` (`id`, `note`) VALUES\n  (1, 'หนึ่ง'),\n  (2, 'two');")) {
+      throw new Error(`the exported file: ${dumpFile}`);
+    }
+    await click(document.querySelector('[role="tab"][aria-selected="true"] button'), "close the export's tab");
+    const madeSql = async (sql) => {
+      const outcome = await invoke("run_sql", { id: scratchId, tab: "e2e-made", database: "puricat_e2e_made", sql, options: { maxRows: 10, changeLimit: null } });
+      await invoke("close_console", { tab: "e2e-made" });
+      const failed = outcome.statements.find((s) => s.status !== "ok");
+      if (failed) throw new Error(`statement in puricat_e2e_made ${failed.status}: ${JSON.stringify(failed).slice(0, 300)}`);
+      return outcome;
+    };
+    await madeSql(dumpFile);
+    const dumpLoaded = (await madeSql("SELECT id, note FROM e2e_scratch ORDER BY id")).statements[0].results[0].rows.map((r) => r.join(" "));
+    if (dumpLoaded.join() !== "1 หนึ่ง,2 two") throw new Error(`the export loaded as ${dumpLoaded}`);
+    await madeSql("DROP TABLE e2e_scratch");
+    log.push({ stage: "table-dump-loaded", dumpLoaded });
+
+    // Copy table to…: the same table made in another database of the server, its rows with
+    // it; what will run there is shown first, and the table's own database is not offered
+    await tableMenu("Demo MySQL", "e2e_scratch", "Copy table to…");
+    const copyForm = () => tableDialog("copyTable");
+    const intoSelect = await waitFor(
+      () => copyForm()?.querySelector('[data-table-copy-database] option[value="puricat_e2e_made"]') && copyForm().querySelector("[data-table-copy-database]"),
+      "the databases to copy into",
+      20000,
+    );
+    const copyOffered = [...intoSelect.options].map((o) => o.value).filter(Boolean);
+    if (copyOffered.includes("puricat_e2e")) throw new Error(`the table's own database was offered: ${copyOffered}`);
+    await setChoice(intoSelect, "puricat_e2e_made");
+    const copyPlan = await waitFor(() => copyForm()?.querySelector("[data-table-copy-plan]")?.textContent, "what the copy will run", 20000);
+    if (!copyPlan.startsWith("CREATE TABLE `e2e_scratch` (") || !copyPlan.includes("-- then its rows")) throw new Error(`the copy's plan: ${copyPlan}`);
+    await stage("table-copy-plan", { copyOffered, copyPlan: copyPlan.slice(0, 160) });
+    await click(tableButton("Copy table"), "copy the table");
+    const copyDone = await waitFor(() => copyForm()?.querySelector("[data-table-copy-done]")?.textContent.trim(), "the table copied", 30000);
+    if (copyDone !== "“e2e_scratch” is in puricat_e2e_made with 2 rows.") throw new Error(`the copy: ${copyDone}`);
+    if (copyForm().querySelector("[data-table-copy-unapplied]")) throw new Error("a statement after the rows was refused");
+    const copiedRows = (await madeSql("SELECT id, note FROM e2e_scratch ORDER BY id")).statements[0].results[0].rows.map((r) => r.join(" "));
+    if (copiedRows.join() !== "1 หนึ่ง,2 two") throw new Error(`the copied rows: ${copiedRows}`);
+    await stage("table-copy", { copyDone, copiedRows });
+    await click(tableButton("Close"), "close the copy");
+    await waitFor(() => !tableDialog(), "copy dialog to close");
+    // The copy goes again, so that the later stages find one e2e_scratch in the explorer.
+    await madeSql("DROP TABLE e2e_scratch");
+    await dbMenu("Demo MySQL", "puricat_e2e_made", "Refresh");
+    await waitFor(() => treeRows("e2e_scratch").length === 1, "one e2e_scratch in the explorer again", 15000);
+
+    // Copy tables to…: every table of the database made again in another one, with its rows
+    // (views left out, and said so); all made first, then the rows, then the foreign keys
+    await dbMenu("Demo MySQL", "puricat_e2e", "Copy tables to…");
+    const dbCopy = () => document.querySelector("[data-database-copy]");
+    const dbCopyInto = await waitFor(
+      () => dbCopy()?.querySelector('[data-database-copy-database] option[value="puricat_e2e_made"]') && dbCopy().querySelector("[data-database-copy-database]"),
+      "the databases to copy the tables into",
+      20000,
+    );
+    await setChoice(dbCopyInto, "puricat_e2e_made");
+    const dbCopyTables = (await waitFor(() => dbCopy()?.querySelectorAll("[data-database-copy-table]").length && all("[data-database-copy-table]"), "the tables to copy", 30000)).map(
+      (li) => li.dataset.databaseCopyTable,
+    );
+    const dbCopyLeftOut = dbCopy().querySelector("[data-database-copy-left-out]")?.textContent.trim() ?? "";
+    if (!["customers", "orders", "e2e_scratch"].every((n) => dbCopyTables.includes(n)) || !dbCopyLeftOut.includes("order_totals")) {
+      throw new Error(`the tables to copy: ${dbCopyTables} / ${dbCopyLeftOut}`);
+    }
+    await stage("database-copy-plan", { dbCopyTables, dbCopyLeftOut });
+    await click(exact("[data-database-copy] button", "Copy tables"), "copy the tables");
+    const dbCopyDone = await waitFor(() => dbCopy()?.querySelector("[data-database-copy-done]")?.textContent.trim(), "the tables copied", 120000);
+    if (!dbCopyDone.startsWith(`${dbCopyTables.length} tables are in puricat_e2e_made, with `)) throw new Error(`the copy of the tables: ${dbCopyDone}`);
+    if (dbCopy().querySelector("[data-database-copy-unapplied]")) throw new Error("a statement after the rows was refused");
+    const countIn = async (run) => Number((await run("SELECT COUNT(*) FROM orders")).statements[0].results[0].rows[0][0]);
+    const dbCopyOrders = [await countIn(scratchSql), await countIn(madeSql)];
+    if (dbCopyOrders[0] !== dbCopyOrders[1] || dbCopyOrders[0] === 0) throw new Error(`orders here and there: ${dbCopyOrders}`);
+    await stage("database-copy", { dbCopyDone, dbCopyOrders });
+    await click(exact("[data-database-copy] button", "Close"), "close the copy of the tables");
+    await waitFor(() => !dbCopy(), "the copy of the tables closed");
+    // The copies go again, so that the later stages find each table once in the explorer.
+    await madeSql(`SET FOREIGN_KEY_CHECKS = 0; DROP TABLE ${dbCopyTables.map((n) => "`" + n + "`").join(", ")}; SET FOREIGN_KEY_CHECKS = 1`);
+    await dbMenu("Demo MySQL", "puricat_e2e_made", "Refresh");
+    await waitFor(() => treeRows("e2e_scratch").length === 1, "each table once in the explorer again", 15000);
 
     // Rename: nothing to run until the name differs, then the exact statement
     await tableMenu("Demo MySQL", "e2e_scratch", "Rename…");
@@ -1015,6 +1137,51 @@
     await click(panelButton("Clear filter"), "clear filter");
     await waitFor(() => filterCount() === "0" && filterRows().length === 1 && rowsShown(200), "every row again");
 
+    // 6b. Conditions in brackets (ADR 0045): Cancelled orders of 9,000 or more or on the list,
+    //     then the other reading, Cancelled or (9,000 or more and on the list). The numbers come
+    //     from the database.
+    const shownMatches = async (expected, what) => {
+      if (expected === 0) await waitFor(() => document.querySelector(`${panelSel} [data-filter-empty]`), what);
+      else if (expected <= 200) await waitFor(() => rowsShown(expected) && !document.querySelector(`${panelSel} [data-filter-empty]`), what);
+      else {
+        await click(await waitFor(countButton, "the count button"), "count matches");
+        await waitFor(() => rowCount()?.includes(expected.toLocaleString("en-US")), what);
+      }
+    };
+    await condition(0, "status", "equals", "Cancelled");
+    await click(panelButton("Add condition"), "add condition");
+    await condition(1, "total_amount", "greaterOrEqual", "9000");
+    await click(panelButton("Add condition"), "add condition");
+    await choose(filterRows()[2].querySelectorAll("select")[0], "order_no");
+    await choose(filterRows()[2].querySelectorAll("select")[1], "in");
+    await type(filterRows()[2].querySelector("input"), "SO-10113, SO-10001, SO-10002");
+    await click(filterRows()[2].querySelector("[data-filter-bracket]"), "the list in brackets with the amount");
+    const bracketed = () =>
+      filterRows().map((r) => {
+        const spans = [...r.querySelectorAll(":scope > span")].map((x) => x.textContent.trim());
+        return `${spans[0]} ${spans[1]}…${spans[spans.length - 1]}`.replace(/\s+/g, " ").trim();
+      });
+    const groupedAll = bracketed();
+    if (groupedAll.join(" | ") !== "Where … | and (… | or …)") throw new Error(`the brackets: ${groupedAll.join(" | ")}`);
+    await click(panelButton("Apply"), "apply");
+    const listed = "order_no IN ('SO-10113', 'SO-10001', 'SO-10002')";
+    const allTruth = await truth(`SELECT count(*) FROM shop.orders WHERE status = 'Cancelled' AND (total_amount >= 9000 OR ${listed})`);
+    await waitFor(() => filterCount() === "3", "three conditions applied");
+    await shownMatches(allTruth, "Cancelled, and 9,000 or more or on the list");
+    await click(matchChoice("any"), "match any");
+    const groupedAny = bracketed();
+    if (groupedAny.join(" | ") !== "Where … | or (… | and …)") throw new Error(`the brackets, any: ${groupedAny.join(" | ")}`);
+    await click(panelButton("Apply"), "apply");
+    const anyTruth = await truth(`SELECT count(*) FROM shop.orders WHERE status = 'Cancelled' OR (total_amount >= 9000 AND ${listed})`);
+    if (anyTruth === allTruth) throw new Error(`the two readings give the same number, ${anyTruth}: the stage would not tell them apart`);
+    await shownMatches(anyTruth, "Cancelled, or 9,000 or more and on the list");
+    await stage("table-filter-group", { groupedAll, groupedAny, allTruth, anyTruth, footer: footer() });
+    // Out of the brackets again, then cleared.
+    await click(filterRows()[2].querySelector("[data-filter-bracket]"), "the list out of the brackets");
+    if (filterRows().some((r) => r.dataset.filterGroup)) throw new Error("a group of one row is left");
+    await click(panelButton("Clear filter"), "clear filter");
+    await waitFor(() => filterCount() === "0" && filterRows().length === 1 && rowsShown(200), "every row again, after the brackets");
+
     // 7. From the grid: hide the rows that hold a cell's value; show those that hold any of several.
     const hidden = cellText(0, STATUS).trim();
     await selectCell(0, STATUS);
@@ -1124,6 +1291,52 @@
     await click(treeRow("customers"), "mysql customers");
     await waitFor(() => cellText(0, 1) === "สมชาย ใจดี", "customers rows");
     if (editState() !== "editable") throw new Error("customers should be editable");
+
+    // Form view: one row at a time, on the same staged edits as the grid.
+    const formView = () => document.querySelector(`${panelSel} [data-form-view]`);
+    const formField = (name) => formView()?.querySelector(`[data-form-field="${name}"]`);
+    const formPosition = () => formView()?.querySelector("[data-form-position]")?.textContent.trim();
+    await click(exact(`${panelSel} [role="radio"]`, "Form"), "the form view");
+    await waitFor(() => formView() && formPosition() === "Row 1 of 5", "the first customer as a form");
+    const formFirst = { name: formField("name").value, city: formField("city").value, fields: formView().querySelectorAll("[data-form-field]").length };
+    if (formFirst.name !== "สมชาย ใจดี" || formFirst.fields !== 5) throw new Error(`the form: ${JSON.stringify(formFirst)}`);
+    if (!formField("id").readOnly || !formField("created_at") || formField("name").readOnly) throw new Error("the form's read-only fields");
+    await click(formView().querySelector('button[aria-label^="Next row"]'), "next row");
+    await waitFor(() => formPosition() === "Row 2 of 5" && formField("name").value === "Ananya Wong", "the second customer");
+    // Edit a field: staged when it loses focus, marked, counted, and seen in the grid.
+    formField("city").focus();
+    await type(formField("city"), "เชียงใหม่");
+    formField("city").blur();
+    await waitFor(() => dirtySummary()?.includes("1 cell") && formView().textContent.includes("Edited"), "the form's edit staged");
+    // ⌥↑ goes back a row; the city of row 1 is untouched.
+    formField("name").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", altKey: true, bubbles: true, cancelable: true }));
+    await waitFor(() => formPosition() === "Row 1 of 5" && formField("city").value === "กรุงเทพฯ", "back to row 1 with ⌥↑");
+    // Escape gives the typing up: nothing more is staged.
+    formField("name").focus();
+    await type(formField("name"), "typed, then given up");
+    formField("name").dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    await sleep(150);
+    if (formField("name").value !== "สมชาย ใจดี" || !dirtySummary()?.includes("1 cell")) {
+      throw new Error(`Escape in the form kept the typing: ${formField("name").value} / ${dirtySummary()}`);
+    }
+    // NULL from its button, on the first customer's e-mail.
+    await click(formView().querySelector('[data-form-null="email"]'), "email to NULL");
+    await waitFor(() => formField("email").value === "" && formField("email").placeholder === "NULL" && dirtySummary()?.includes("2 cells"), "email staged as NULL");
+    // ⌥↓ from a field being typed in stages it on the way, and the same field has the
+    // keyboard on the next row.
+    formField("city").focus();
+    await type(formField("city"), "ลำปาง");
+    formField("city").dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", altKey: true, bubbles: true, cancelable: true }));
+    await waitFor(
+      () => formPosition() === "Row 2 of 5" && dirtySummary()?.includes("3 cells") && document.activeElement === formField("city"),
+      "the typing staged on the way to row 2",
+    );
+    const formEdits = { summary: dirtySummary(), position: formPosition() };
+    await stage("form-view", { formFirst, formEdits });
+    await click(exact(`${panelSel} [role="radio"]`, "Data"), "back to the grid");
+    await waitFor(() => cellText(1, 2) === "เชียงใหม่" && cellAt(1, 2)?.dataset.edited === "true", "the form's edit in the grid");
+    await click(all(`${panelSel} [data-dirty-bar] button`).find((b) => b.textContent.trim() === "Discard"), "discard the form's edits");
+    await waitFor(() => !dirtySummary() && cellText(1, 2) === "Chiang Mai", "the form's edits discarded");
 
     // 0. Escape leaves the cell as it was: nothing is staged
     const cityBefore = cellText(0, 2);
@@ -1980,6 +2193,72 @@
     }
     await sqlOn(mysqlConnId, "DROP DATABASE puricat_e2e_cmp", "e2e-cmp-drop");
     log.push({ stage: "compare-done", compareCounts, differs, cmpCount, cmpDiffers });
+
+    // Compare data with…: MySQL's customers against a copy in another database with a row
+    // missing, one changed and one of its own. The script, run in its tab, leaves only that
+    // one (its delete is a comment).
+    const idRange = (await scratchSql("SELECT MIN(id), MAX(id), COUNT(*) FROM customers")).statements[0].results[0].rows[0].map(Number);
+    await madeSql(
+      "DROP TABLE IF EXISTS customers; CREATE TABLE customers LIKE puricat_e2e.customers; INSERT INTO customers SELECT * FROM puricat_e2e.customers; " +
+        `DELETE FROM customers WHERE id = ${idRange[1]}; UPDATE customers SET city = 'เก่า' WHERE id = ${idRange[0]}; ` +
+        `INSERT INTO customers (id, name) VALUES (${idRange[1] + 1000}, 'only there')`,
+    );
+    await tableMenu("Demo MySQL", "customers", "Compare data with…");
+    const dataCmp = () => document.querySelector("[data-data-compare]");
+    await setChoice(
+      await waitFor(
+        () => dataCmp()?.querySelector('[data-data-compare-database] option[value="puricat_e2e_made"]') && dataCmp().querySelector("[data-data-compare-database]"),
+        "the databases to compare the rows with",
+        20000,
+      ),
+      "puricat_e2e_made",
+    );
+    await waitFor(() => dataCmp().querySelector("[data-data-compare-table]")?.value === "customers", "the table of the same name chosen", 20000);
+    await click(dataCmp().querySelector("[data-data-compare-run]"), "compare the rows");
+    await waitFor(() => dataCmp()?.querySelector("[data-data-compare-counts]"), "the rows compared", 30000);
+    const dataCounts = Object.fromEntries(
+      all("[data-data-compare-count]").map((c) => [c.dataset.dataCompareCount, Number(c.querySelector("div").textContent.replace(/[^0-9]/g, ""))]),
+    );
+    const sampleOf = (kind) => all(`[data-data-compare-samples="${kind}"] code`).map((c) => c.textContent);
+    const dataSamples = { onlyInSource: sampleOf("onlyInSource"), onlyInTarget: sampleOf("onlyInTarget"), different: sampleOf("different") };
+    if (
+      JSON.stringify(dataCounts) !== JSON.stringify({ same: idRange[2] - 2, onlyInSource: 1, onlyInTarget: 1, different: 1 }) ||
+      JSON.stringify(dataSamples) !== JSON.stringify({ onlyInSource: [String(idRange[1])], onlyInTarget: [String(idRange[1] + 1000)], different: [String(idRange[0])] })
+    ) {
+      throw new Error(`the rows compared: ${JSON.stringify({ dataCounts, dataSamples })}`);
+    }
+    await stage("data-compare", { dataCounts, dataSamples });
+    await click(dataCmp().querySelector("[data-data-compare-script]"), "open the sync script");
+    await waitFor(() => !dataCmp(), "the comparison closed for its script");
+    const dataScript = await waitFor(
+      () => sqlTab()?.__editor?.getValue().startsWith("-- Make puricat_e2e_made.customers like puricat_e2e.customers") && sqlTab().__editor.getValue(),
+      "the sync script in a query tab",
+      20000,
+    );
+    const dataScriptDatabase = document.querySelector(`${panelSel} select[aria-label="Database"]`)?.value;
+    if (dataScriptDatabase !== "puricat_e2e_made" || !dataScript.includes(`-- DELETE FROM \`customers\` WHERE \`id\` = ${idRange[1] + 1000};`)) {
+      throw new Error(`the sync script (${dataScriptDatabase}): ${dataScript}`);
+    }
+    const dataScriptTab = frontTab().title;
+    // The tab enables Run on its next render after the editor has the text: a click before
+    // that lands on a disabled button and runs nothing (seen on 13 Dec 2026).
+    await waitFor(() => sqlButton("Run") && !sqlButton("Run").disabled, "the Run button enabled");
+    await click(sqlButton("Run"), "run the sync script");
+    await sleep(600);
+    await showMessages();
+    await waitFor(() => sqlStatus() && sqlStatus().split(",").every((x) => x === "ok"), "the sync script ran", 30000);
+    const dataAfter = await invoke("compare_data", {
+      sourceId: mysqlConnId,
+      from: { database: "puricat_e2e", schema: null, name: "customers" },
+      targetId: mysqlConnId,
+      to: { database: "puricat_e2e_made", schema: null, name: "customers" },
+      job: "e2e-data-compare",
+    });
+    if (dataAfter.onlyInSource !== 0 || dataAfter.different !== 0 || dataAfter.onlyInTarget !== 1) throw new Error(`after the sync script: ${JSON.stringify(dataAfter)}`);
+    await stage("data-compare-synced", { dataRan: sqlStatus(), dataAfter: { same: dataAfter.same, onlyInTarget: dataAfter.onlyInTarget } });
+    await click(all('[role="tab"]').find((t) => t.title === dataScriptTab).querySelector("button"), "close the sync script's tab");
+    await waitFor(() => !all('[role="tab"]').some((t) => t.title === dataScriptTab), "the sync script's tab closed");
+    await madeSql("DROP TABLE customers");
 
     await click(all('[role="tab"]').find((t) => t.title === mysqlQueryTitle), "back to the MySQL query tab");
     await waitFor(() => frontTab()?.title === mysqlQueryTitle && sqlTab()?.__editor, "the MySQL query tab in front");

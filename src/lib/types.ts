@@ -150,6 +150,11 @@ export interface RowFilter {
   value: string | null;
   /** The list of "is one of" / "is not one of", or the two ends of "is between". */
   values?: string[];
+  /**
+   * Conditions with the same number are in brackets together, joined the other way: "or"
+   * when the rows must meet all conditions, "and" when any one (ADR 0045).
+   */
+  group?: number;
 }
 
 /** The rows of a table, or those a filter leaves: counted on the server, not estimated. */
@@ -457,6 +462,66 @@ export interface TableColumns {
   estimatedRows: number | null;
 }
 
+export type RoutineKind = "procedure" | "function" | "trigger";
+
+/** A procedure, a function or a trigger (`db::routines::Routine`). */
+export interface Routine {
+  /** What the server is asked for again: a name, or an object id. */
+  id: string;
+  name: string;
+  kind: RoutineKind;
+  /** PostgreSQL's arguments, which tell overloads apart. */
+  arguments: string | null;
+  /** The table a trigger fires on. */
+  table: string | null;
+}
+
+/** A SQL dump that has begun: the file was chosen, its header and definition written. */
+/** Two tables' rows compared by their primary key, and a script to sync them (ADR 0044). */
+export interface DataComparison {
+  key: string[];
+  columns: string[];
+  leftOut: string[];
+  same: number;
+  onlyInSource: number;
+  onlyInTarget: number;
+  different: number;
+  samples: { onlyInSource: string[]; onlyInTarget: string[]; different: string[] };
+  script: string | null;
+}
+
+/** What copying a table into another database of the same kind runs there (ADR 0042). */
+export interface TableCopyPlan {
+  source: TableRef;
+  target: TableRef;
+  beforeRows: string[];
+  afterRows: string[];
+  estimatedRows: number | null;
+}
+
+/** Every table of a database (or schema) to copy, and the views a copy of tables leaves behind (ADR 0043). */
+export interface DatabaseCopyPlan {
+  tables: TableCopyPlan[];
+  leftOut: string[];
+}
+
+export interface TableCopyStarted {
+  token: string;
+  estimatedRows: number | null;
+}
+
+/** A statement after the rows that the target refused; the table and its rows are there. */
+export interface Unapplied {
+  statement: string;
+  error: string;
+}
+
+export interface DumpStarted {
+  token: string;
+  fileName: string;
+  estimatedRows: number | null;
+}
+
 /** What the server keeps about a table, each only where the engine has it (`db::info::Facts`). */
 export interface TableFacts {
   engine: string | null;
@@ -518,7 +583,7 @@ export interface TableDefinition {
    * file, a SQL Server view's own text ("module"), or text put together from SQL Server's
    * catalogue ("sqlserver").
    */
-  source: "server" | "catalogue" | "file" | "module" | "sqlserver";
+  source: "server" | "catalogue" | "file" | "module" | "sqlserver" | "routine";
 }
 
 /** A change to one table or view, from a form of the explorer's table menu. */

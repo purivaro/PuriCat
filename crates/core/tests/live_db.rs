@@ -198,6 +198,39 @@ async fn filter_checks(session: &Session, items: &TableRef) {
     .unwrap();
     assert_eq!(session.fetch_rows(items, &any).await.unwrap().rows.len(), 3);
 
+    // Conditions in brackets (ADR 0045): A AND (B OR C), and A OR (B AND C), counted against
+    // the same conditions without brackets, by inclusion and exclusion.
+    let a = json!({"column": "id", "op": "in", "values": ["1", "2"]});
+    let b = json!({"column": "doc", "op": "isNull"});
+    let c = json!({"column": "id", "op": "in", "values": ["1", "3"]});
+    let grouped = |v: &serde_json::Value| {
+        let mut v = v.clone();
+        v["group"] = json!(1);
+        v
+    };
+    let count = |list: serde_json::Value, any: bool| {
+        let conditions: Vec<puricat_core::db::filter::Filter> =
+            serde_json::from_value(list).unwrap();
+        let idle = std::sync::atomic::AtomicBool::new(false);
+        async move {
+            session
+                .count_rows(items, &conditions, any, &idle)
+                .await
+                .unwrap()
+                .count
+        }
+    };
+    let a_and = count(json!([a, grouped(&b), grouped(&c)]), false).await;
+    let ab = count(json!([a, b]), false).await;
+    let ac = count(json!([a, c]), false).await;
+    let abc = count(json!([a, b, c]), false).await;
+    assert_eq!(a_and, ab + ac - abc, "A AND (B OR C)");
+    let a_or = count(json!([a, grouped(&b), grouped(&c)]), true).await;
+    let a_only = count(json!([a]), false).await;
+    let bc = count(json!([b, c]), false).await;
+    assert_eq!(a_or, a_only + bc - abc, "A OR (B AND C)");
+    assert_ne!(a_and, a_or, "the two readings differ on this table");
+
     // Refused before anything is sent.
     for filters in [
         one("nope", "equals", "1"),

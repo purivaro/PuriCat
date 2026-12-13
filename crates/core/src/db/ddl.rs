@@ -333,6 +333,8 @@ pub enum DefinitionSource {
     /// Put together from SQL Server's catalogue: it has no statement that prints a table.
     #[serde(rename = "sqlserver")]
     SqlServer,
+    /// A procedure's, a function's or a trigger's text as the server gives it.
+    Routine,
 }
 
 /// The statements that would create a table or a view as it is now. Read, never run.

@@ -1,4 +1,4 @@
-import { Check, ChevronUp, Plus, X } from "lucide-react";
+import { Check, ChevronUp, Parentheses, Plus, X } from "lucide-react";
 import { type ClipboardEvent, type KeyboardEvent, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -10,6 +10,7 @@ import {
   formatValues,
   MAX_VALUES,
   newDraft,
+  normalizeGroups,
   opsForColumn,
   parseValues,
   sameFilters,
@@ -17,6 +18,8 @@ import {
   takesNoValue,
   toDrafts,
   toFilters,
+  toggleGroup,
+  withAbove,
   withColumn,
 } from "./filter";
 
@@ -56,7 +59,7 @@ export function FilterBar({ columns, engine, applied, appliedAny, onApply, onClo
   const { t } = useTranslation();
   const root = useRef<HTMLDivElement>(null);
   const blank = () => newDraft(columns.find((c) => c.name === suggested) ?? columns[0]!, engine);
-  const [drafts, setDrafts] = useState<Draft[]>(() => (applied.length > 0 ? toDrafts(applied) : [blank()]));
+  const [drafts, setDrafts] = useState<Draft[]>(() => (applied.length > 0 ? normalizeGroups(toDrafts(applied)) : [blank()]));
   const [any, setAny] = useState(appliedAny);
 
   // Conditions set from elsewhere (a cell's menu, "Clear filter") replace what is being
@@ -64,7 +67,9 @@ export function FilterBar({ columns, engine, applied, appliedAny, onApply, onClo
   useEffect(() => {
     if (sameFilters(applied, toFilters(drafts))) return;
     const off = drafts.filter((d) => d.off);
-    setDrafts(applied.length > 0 || off.length > 0 ? [...toDrafts(applied), ...off] : [blank()]);
+    // The applied rows are numbered again: an old number on a row switched off must not
+    // join it to a group it is not next to.
+    setDrafts(applied.length > 0 || off.length > 0 ? normalizeGroups([...toDrafts(applied), ...off]) : [blank()]);
     // Only a change of the applied conditions matters here, not every keystroke in a draft.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [applied]);
@@ -118,8 +123,13 @@ export function FilterBar({ columns, engine, applied, appliedAny, onApply, onClo
         const ops = column ? opsForColumn(column, engine) : [d.op];
         const listed = takesList(d.op) ? parseValues(d.value).length : 0;
         const dim = d.off && "opacity-45";
+        // In brackets with the row above: joined the other way, and the bracket drawn.
+        const inside = withAbove(drafts, i);
+        const opens = d.group !== undefined && !inside;
+        const closes = d.group !== undefined && drafts[i + 1]?.group !== d.group;
+        const joiner = i === 0 ? "filter.where" : inside !== any ? "filter.or" : "filter.and";
         return (
-          <div key={d.id} data-filter-row data-off={d.off || undefined} className="flex items-center gap-1.5">
+          <div key={d.id} data-filter-row data-off={d.off || undefined} data-filter-group={d.group} className="flex items-center gap-1.5">
             <button
               type="button"
               role="checkbox"
@@ -136,7 +146,30 @@ export function FilterBar({ columns, engine, applied, appliedAny, onApply, onClo
             >
               {!d.off && <Check className="size-3" strokeWidth={3} />}
             </button>
-            <span className={cn("w-11 shrink-0 text-right text-xs text-fg-subtle", dim)}>{t(i === 0 ? "filter.where" : any ? "filter.or" : "filter.and")}</span>
+            {i === 0 ? (
+              <div aria-hidden className="w-5 shrink-0" />
+            ) : (
+              <button
+                type="button"
+                data-filter-bracket
+                aria-pressed={inside}
+                aria-label={t("filter.bracket")}
+                title={t("filter.bracket")}
+                disabled={locked}
+                onClick={() => setDrafts((list) => toggleGroup(list, i))}
+                className={cn(
+                  "flex size-5 shrink-0 items-center justify-center rounded-md outline-none transition-colors",
+                  "focus-visible:ring-3 focus-visible:ring-accent-soft disabled:opacity-50",
+                  inside ? "bg-accent-soft text-accent-text" : "text-fg-subtle hover:bg-raised hover:text-fg",
+                )}
+              >
+                <Parentheses className="size-3.5" />
+              </button>
+            )}
+            <span className={cn("w-11 shrink-0 text-right text-xs", inside ? "font-medium text-accent-text" : "text-fg-subtle", dim)}>{t(joiner)}</span>
+            <span aria-hidden className="w-2 shrink-0 text-center text-sm font-semibold text-accent-text">
+              {opens ? "(" : ""}
+            </span>
             <select
               aria-label={t("filter.column")}
               value={d.column}
@@ -229,14 +262,17 @@ export function FilterBar({ columns, engine, applied, appliedAny, onApply, onClo
                 className={cn(fieldClass, "max-w-96 flex-1", dim)}
               />
             )}
-            <IconButton label={t("filter.remove")} disabled={locked} onClick={() => setDrafts((list) => list.filter((x) => x.id !== d.id))}>
+            <span aria-hidden className="w-2 shrink-0 text-center text-sm font-semibold text-accent-text">
+              {closes ? ")" : ""}
+            </span>
+            <IconButton label={t("filter.remove")} disabled={locked} onClick={() => setDrafts((list) => normalizeGroups(list.filter((x) => x.id !== d.id)))}>
               <X className="size-3.5" />
             </IconButton>
           </div>
         );
       })}
 
-      <div className="flex items-center gap-1.5 pl-[72px]">
+      <div className="flex items-center gap-1.5 pl-[112px]">
         <Button
           size="sm"
           variant="ghost"

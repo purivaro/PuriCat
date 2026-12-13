@@ -7,7 +7,9 @@ pub mod compare;
 pub mod compare_script;
 pub mod console;
 pub mod copy;
+pub mod data_compare;
 pub mod ddl;
+pub mod dump;
 pub mod explain;
 pub mod export;
 pub mod filter;
@@ -17,10 +19,12 @@ pub mod info;
 pub mod monitor;
 mod mysql;
 mod postgres;
+pub mod routines;
 pub mod script;
 pub mod smart;
 mod sqlite;
 mod sqlserver;
+pub mod table_copy;
 pub mod table_design;
 pub mod users;
 pub mod write;
@@ -1092,6 +1096,51 @@ impl Session {
         Ok(ddl::Definition { sql, source })
     }
 
+    /// A table's definition split around its rows ([`dump::Definition`]), for loading rows
+    /// into it. MySQL's `SHOW CREATE TABLE` keeps its foreign keys (the file turns their checks
+    /// off) and has no triggers: they are not written.
+    pub async fn table_definition_around_rows(
+        &self,
+        table: &TableRef,
+        kind: ObjectKind,
+    ) -> Result<dump::Definition> {
+        match self {
+            Session::SqlServer(_) => Err(not_for_sqlserver()),
+            Session::MySql(s) => {
+                let text = s.table_definition(table, kind).await?;
+                Ok(dump::Definition {
+                    before_rows: vec![format!("{};", text.trim_end().trim_end_matches(';'))],
+                    after_rows: Vec::new(),
+                })
+            }
+            Session::Postgres(s) => s.table_definition_around_rows(table, kind).await,
+            Session::Sqlite(s) => s.table_definition_around_rows(table, kind).await,
+        }
+    }
+
+    /// Rows as a SQL export writes them ([`dump::inserts`]), loaded into `database` under
+    /// the export's settings, in one transaction.
+    pub async fn load_rows(&self, database: &str, sql: &str) -> Result<()> {
+        match self {
+            Session::SqlServer(_) => Err(not_for_sqlserver()),
+            Session::MySql(s) => s.load_rows(database, sql).await,
+            Session::Postgres(s) => s.load_rows(database, sql).await,
+            Session::Sqlite(s) => s.load_rows(database, sql).await,
+        }
+    }
+
+    /// One statement of a definition ([`dump::Definition`]) run in `database`: a table, a
+    /// foreign key, an index, a trigger (whose body may hold semicolons) or a comment.
+    pub async fn run_definition(&self, database: &str, sql: &str) -> Result<()> {
+        match self {
+            Session::SqlServer(_) => Err(not_for_sqlserver()),
+            // Foreign key checks off: tables that refer to each other are made in any order.
+            Session::MySql(s) => s.define_in(database, sql).await,
+            Session::Postgres(s) => s.execute_on(database, sql).await,
+            Session::Sqlite(s) => s.execute_statement(database, sql).await,
+        }
+    }
+
     /// What a table or a view is tied to, and the facts the server keeps about it.
     pub async fn table_info(&self, table: &TableRef, kind: ObjectKind) -> Result<info::TableInfo> {
         match self {
@@ -1100,6 +1149,103 @@ impl Session {
             Session::Sqlite(s) => info::sqlite(s, table, kind).await,
             Session::SqlServer(s) => s.table_info(table, kind).await,
         }
+    }
+
+    /// One page of a table's rows for a SQL dump ([`dump::page_sql`]): every value whole.
+    pub async fn dump_page(
+        &self,
+        table: &TableRef,
+        meta: &TableMeta,
+        computed: &[String],
+        offset: u64,
+        limit: usize,
+    ) -> Result<Vec<Vec<Option<String>>>> {
+        self.refuse_sqlserver()?;
+        let sql = dump::page_sql(self.engine(), table, meta, computed, offset, limit)?;
+        self.read_exact(&table.database, &sql).await
+    }
+
+    /// A query of the export's reader ([`dump::rows_by_keys_sql`], [`dump::page_sql`]) run in
+    /// `database`: on PostgreSQL with dates, intervals and floats in a text every server reads
+    /// back the same.
+    pub async fn read_exact(&self, database: &str, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
+        self.refuse_sqlserver()?;
+        match self {
+            Session::Postgres(s) => s.query_text_portable(database, sql).await,
+            Session::MySql(s) => s.query_text_settled(sql).await,
+            _ => self.query_text(database, sql, &[]).await,
+        }
+    }
+
+    /// The columns of a table the server computes from an expression, which refuse a value:
+    /// not identity, serial or auto-increment columns, which a dump writes.
+    pub async fn computed_columns(&self, table: &TableRef) -> Result<Vec<String>> {
+        let name = Some(table.name.clone());
+        let rows = match self {
+            Session::SqlServer(_) => return Err(not_for_sqlserver()),
+            Session::MySql(s) => {
+                s.query_text(
+                    "SELECT COLUMN_NAME FROM information_schema.COLUMNS \
+                     WHERE TABLE_SCHEMA = ? AND TABLE_NAME = ? AND GENERATION_EXPRESSION <> ''",
+                    &[Some(table.database.clone()), name],
+                )
+                .await?
+            }
+            Session::Postgres(s) => {
+                s.query_text(
+                    &table.database,
+                    "SELECT a.attname::text FROM pg_attribute a JOIN pg_class c ON c.oid = a.attrelid \
+                     JOIN pg_namespace n ON n.oid = c.relnamespace \
+                     WHERE n.nspname = $1 AND c.relname = $2 AND a.attnum > 0 AND NOT a.attisdropped \
+                       AND a.attgenerated <> ''",
+                    &[Some(require_schema(table.schema.as_deref())?.to_string()), name],
+                )
+                .await?
+            }
+            Session::Sqlite(s) => {
+                s.query_text("SELECT name FROM pragma_table_xinfo(?) WHERE hidden IN (2, 3)", &[name])
+                    .await?
+            }
+        };
+        Ok(rows
+            .into_iter()
+            .filter_map(|r| r.into_iter().next().flatten())
+            .collect())
+    }
+
+    /// The procedures, functions and triggers of a database (on PostgreSQL and SQL Server, of
+    /// a schema of it).
+    pub async fn list_routines(
+        &self,
+        database: &str,
+        schema: Option<&str>,
+    ) -> Result<Vec<routines::Routine>> {
+        match self {
+            Session::MySql(s) => routines::mysql_list(s, database).await,
+            Session::Postgres(s) => {
+                routines::postgres_list(s, database, require_schema(schema)?).await
+            }
+            Session::Sqlite(s) => routines::sqlite_list(s, database).await,
+            Session::SqlServer(s) => s.list_routines(database, require_schema(schema)?).await,
+        }
+    }
+
+    /// The text of a procedure, a function or a trigger the listing gave. Read, never run.
+    pub async fn routine_definition(
+        &self,
+        database: &str,
+        routine: &routines::Routine,
+    ) -> Result<ddl::Definition> {
+        let sql = match self {
+            Session::MySql(s) => routines::mysql_definition(s, database, routine).await?,
+            Session::Postgres(s) => routines::postgres_definition(s, database, routine).await?,
+            Session::Sqlite(s) => routines::sqlite_definition(s, database, routine).await?,
+            Session::SqlServer(s) => s.routine_definition(database, routine).await?,
+        };
+        Ok(ddl::Definition {
+            sql,
+            source: ddl::DefinitionSource::Routine,
+        })
     }
 
     /// The exact statement `table_change` would run, for the form's preview.

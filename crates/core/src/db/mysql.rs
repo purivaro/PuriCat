@@ -438,6 +438,56 @@ impl MySqlSession {
         result.map_err(Error::database)
     }
 
+    /// A statement of a table's definition, run in `database` with foreign key checks off,
+    /// so that tables that refer to each other can be made in any order. On a connection of
+    /// its own that is closed afterwards, as [`Self::execute_in`].
+    pub async fn define_in(&self, database: &str, sql: &str) -> Result<()> {
+        let use_database = format!("USE {}", ident::mysql(database)?);
+        let mut conn = self.pool.acquire().await.map_err(Error::database)?.detach();
+        let mut result = Ok(());
+        for step in [use_database.as_str(), "SET SESSION foreign_key_checks = 0"] {
+            if let Err(e) = conn.execute(step).await {
+                result = Err(Error::database(e));
+                break;
+            }
+        }
+        if result.is_ok() {
+            result = sqlx::query(sql)
+                .persistent(false)
+                .execute(&mut conn)
+                .await
+                .map(|_| ())
+                .map_err(Error::database);
+        }
+        let _ = sqlx::Connection::close(conn).await;
+        result
+    }
+
+    /// Rows loaded as a SQL export loads them ([`super::dump`]): in `database`, under the
+    /// export's session settings ([`super::dump::MYSQL_LOAD_SETTINGS`]), in one transaction.
+    /// On a connection of its own that is closed afterwards, so that neither the settings nor
+    /// the default database stay behind in the pool.
+    pub async fn load_rows(&self, database: &str, sql: &str) -> Result<()> {
+        let use_database = format!("USE {}", ident::mysql(database)?);
+        let mut conn = self.pool.acquire().await.map_err(Error::database)?.detach();
+        // Closed without a COMMIT, the transaction is rolled back by the server.
+        let mut result = Ok(());
+        for step in [
+            use_database.as_str(),
+            super::dump::MYSQL_LOAD_SETTINGS,
+            "START TRANSACTION",
+            sql,
+            "COMMIT",
+        ] {
+            if let Err(e) = conn.execute(step).await {
+                result = Err(Error::database(e));
+                break;
+            }
+        }
+        let _ = sqlx::Connection::close(conn).await;
+        result
+    }
+
     /// What the statements of the user forms depend on, as one connection of the pool has
     /// it. For a preview: a statement that runs asks the connection it runs on (see
     /// `account_connection`).
@@ -508,6 +558,30 @@ impl MySqlSession {
             query = query.bind(param.as_deref());
         }
         let rows = query.fetch_all(&pool).await.map_err(Error::database)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let mut cells = Vec::with_capacity(r.len());
+            for i in 0..r.len() {
+                cells.push(text(r, i)?);
+            }
+            out.push(cells);
+        }
+        Ok(out)
+    }
+
+    /// [`Self::query_text`] under the settings the export's literals are written for
+    /// ([`super::dump::MYSQL_LOAD_SETTINGS`]: UTC, backslashes as escapes), on a connection
+    /// of its own that is closed afterwards, so that a literal in the query (a key looked
+    /// up by the data compare) means what it was written to mean, whatever the server's
+    /// defaults.
+    pub async fn query_text_settled(&self, sql: &str) -> Result<Vec<Vec<Option<String>>>> {
+        let mut conn = self.pool.acquire().await.map_err(Error::database)?.detach();
+        let result = match conn.execute(super::dump::MYSQL_LOAD_SETTINGS).await {
+            Ok(_) => sqlx::query(sql).fetch_all(&mut conn).await,
+            Err(e) => Err(e),
+        };
+        let _ = sqlx::Connection::close(conn).await;
+        let rows = result.map_err(Error::database)?;
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
             let mut cells = Vec::with_capacity(r.len());

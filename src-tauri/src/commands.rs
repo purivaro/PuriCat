@@ -498,6 +498,36 @@ pub async fn table_definition(
         .await
 }
 
+/// The procedures, functions and triggers of a database or a schema, for the explorer.
+#[tauri::command]
+pub async fn list_routines(
+    state: State<'_, AppState>,
+    id: String,
+    database: String,
+    schema: Option<String>,
+) -> Result<Vec<puricat_core::db::routines::Routine>> {
+    state
+        .session(&id)
+        .await?
+        .list_routines(&database, schema.as_deref())
+        .await
+}
+
+/// The text of a procedure, a function or a trigger the explorer listed.
+#[tauri::command]
+pub async fn routine_definition(
+    state: State<'_, AppState>,
+    id: String,
+    database: String,
+    routine: puricat_core::db::routines::Routine,
+) -> Result<Definition> {
+    state
+        .session(&id)
+        .await?
+        .routine_definition(&database, &routine)
+        .await
+}
+
 /// What a table or a view is tied to, for the table tab's information view.
 #[tauri::command]
 pub async fn table_info(
@@ -1532,6 +1562,214 @@ pub async fn pick_sql_file(
     Ok(Some(SqlFile { name, text }))
 }
 
+/// What `dump_start` began: the token the other calls name, and the file's name.
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DumpStarted {
+    token: String,
+    file_name: String,
+    /// The server's estimate of the rows, for a progress bar; `None` when it has none.
+    estimated_rows: Option<i64>,
+}
+
+/// A table (or a view's definition) as a SQL file: ask where to save it, then write the
+/// header and, if asked, the definition. The rows follow with `dump_page`, and nothing is
+/// at the chosen path until `dump_finish`.
+#[tauri::command]
+pub async fn dump_start(
+    window: tauri::WebviewWindow,
+    state: State<'_, AppState>,
+    id: String,
+    table: TableRef,
+    kind: ObjectKind,
+    structure: bool,
+    data: bool,
+) -> Result<Option<DumpStarted>> {
+    use puricat_core::db::dump;
+    if !structure && !data {
+        return Err(Error::Invalid(
+            "Choose the structure, the data, or both".into(),
+        ));
+    }
+    let data = data && kind == ObjectKind::Table;
+    let session = state.session(&id).await?;
+    let engine = session.engine();
+    let meta = session.describe_table(&table).await?;
+    if meta.columns.is_empty() {
+        return Err(Error::NotFound(format!("Table {}", table.name)));
+    }
+    // Asked before the dialog, so that a dump the engine cannot make asks for no file.
+    let computed = if data {
+        let computed = session.computed_columns(&table).await?;
+        session.dump_page(&table, &meta, &computed, 0, 1).await?;
+        computed
+    } else {
+        Vec::new()
+    };
+    let definition = if structure {
+        Some(session.table_definition_around_rows(&table, kind).await?)
+    } else {
+        None
+    };
+    let path = match e2e_pick(&state) {
+        Some(answer) => answer,
+        None => {
+            use tauri_plugin_dialog::DialogExt;
+            let (chosen, answer) = tokio::sync::oneshot::channel();
+            window
+                .dialog()
+                .file()
+                .set_parent(&window)
+                .set_file_name(format!("{}.sql", table.name))
+                .add_filter("SQL", &["sql"])
+                .save_file(move |file| {
+                    let _ = chosen.send(file);
+                });
+            match answer.await {
+                Ok(Some(file)) => Some(
+                    file.into_path()
+                        .map_err(|e| Error::Invalid(format!("This file cannot be written: {e}")))?,
+                ),
+                _ => None,
+            }
+        }
+    };
+    let Some(target) = path else { return Ok(None) };
+    let file_name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let partial = target.with_file_name(format!(".{file_name}.puricat-partial"));
+    let mut text = dump::header(
+        engine,
+        &table,
+        &chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+        env!("CARGO_PKG_VERSION"),
+    );
+    if let Some(definition) = &definition {
+        text.push_str(&dump::sequences(engine, &meta));
+        text.push_str(&dump::statements(&definition.before_rows));
+    }
+    tokio::fs::write(&partial, text)
+        .await
+        .map_err(|e| Error::Invalid(format!("“{file_name}” cannot be written: {e}")))?;
+    let token = table_file::new_token();
+    let estimated_rows = if data { meta.estimated_rows } else { Some(0) };
+    state.dumps.lock().unwrap().insert(
+        token.clone(),
+        crate::state::DumpJob {
+            connection_id: id,
+            table,
+            meta,
+            computed,
+            after_rows: definition.map(|d| d.after_rows).unwrap_or_default(),
+            data,
+            target,
+            partial,
+        },
+    );
+    Ok(Some(DumpStarted {
+        token,
+        file_name,
+        estimated_rows,
+    }))
+}
+
+/// The next page of a dump's rows, as `INSERT` statements. Returns how many rows it read:
+/// fewer than `limit` means there are no more.
+#[tauri::command]
+pub async fn dump_page(
+    state: State<'_, AppState>,
+    token: String,
+    offset: u64,
+    limit: usize,
+    per_insert: usize,
+) -> Result<usize> {
+    use puricat_core::db::dump;
+    use std::io::Write;
+    let (connection_id, table, meta, computed, data, partial) = {
+        let dumps = state.dumps.lock().unwrap();
+        let job = dumps
+            .get(&token)
+            .ok_or_else(|| Error::NotFound("This dump (start it again)".into()))?;
+        (
+            job.connection_id.clone(),
+            job.table.clone(),
+            job.meta.clone(),
+            job.computed.clone(),
+            job.data,
+            job.partial.clone(),
+        )
+    };
+    if !data {
+        return Ok(0);
+    }
+    let session = state.session(&connection_id).await?;
+    let rows = session
+        .dump_page(&table, &meta, &computed, offset, limit)
+        .await?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let text = dump::inserts(
+        session.engine(),
+        &table,
+        &meta,
+        &computed,
+        &rows,
+        per_insert,
+    )?;
+    tokio::task::block_in_place(|| {
+        let mut file = std::fs::OpenOptions::new().append(true).open(&partial)?;
+        file.write_all(text.as_bytes())
+    })
+    .map_err(|e| Error::Invalid(format!("The dump cannot be written: {e}")))?;
+    Ok(rows.len())
+}
+
+/// End a dump: its footer, then the file at the chosen path. Returns that path.
+#[tauri::command]
+pub async fn dump_finish(state: State<'_, AppState>, token: String) -> Result<String> {
+    use puricat_core::db::dump;
+    use std::io::Write;
+    let job = state
+        .dumps
+        .lock()
+        .unwrap()
+        .remove(&token)
+        .ok_or_else(|| Error::NotFound("This dump (start it again)".into()))?;
+    let session = state.session(&job.connection_id).await?;
+    // The foreign keys, indexes and triggers once the rows are in, then the footer.
+    let footer = dump::ending(
+        session.engine(),
+        &job.table,
+        &job.meta,
+        &job.computed,
+        &job.after_rows,
+        job.data,
+    )?;
+    tokio::task::block_in_place(|| {
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&job.partial)?;
+        file.write_all(footer.as_bytes())?;
+        drop(file);
+        std::fs::rename(&job.partial, &job.target)
+    })
+    .map_err(|e| Error::Invalid(format!("The dump cannot be written: {e}")))?;
+    Ok(job.target.to_string_lossy().into_owned())
+}
+
+/// Give a dump up: its partial file is removed, and the chosen path is left as it was.
+#[tauri::command]
+pub async fn dump_abandon(state: State<'_, AppState>, token: String) -> Result<()> {
+    let job = state.dumps.lock().unwrap().remove(&token);
+    if let Some(job) = job {
+        let _ = tokio::fs::remove_file(&job.partial).await;
+    }
+    Ok(())
+}
+
 /// The end-to-end test cannot click in a native dialog. A debug build started with
 /// `PURICAT_E2E_PICK` (paths separated by `:`) answers each request with the next path
 /// instead of showing one, and every request after the last path as a cancelled dialog
@@ -2038,4 +2276,233 @@ mod tests {
         moved.host = "db2".into();
         assert!(!same_endpoint(&base, &moved));
     }
+}
+
+/// What copying a table into another database of the same kind would run there
+/// ([ADR 0042](../../docs/adr/0042-copy-a-table.md)): the statements before and after its
+/// rows. Runs nothing; refused when the copy cannot be made (`table_copy::plan` says why).
+#[tauri::command]
+pub async fn plan_table_copy(
+    state: State<'_, AppState>,
+    source_id: String,
+    table: TableRef,
+    target_id: String,
+    database: String,
+    data: bool,
+) -> Result<puricat_core::db::table_copy::Plan> {
+    let source = state.session(&source_id).await?;
+    let target = state.session(&target_id).await?;
+    puricat_core::db::table_copy::plan(&source, &table, &target, &database, data).await
+}
+
+/// The copy of a table, begun: the table is made on the target, and a token returned for its
+/// rows (`table_copy_page`). Refused when the target connection is read-only.
+#[tauri::command]
+pub async fn table_copy_start(
+    state: State<'_, AppState>,
+    source_id: String,
+    table: TableRef,
+    target_id: String,
+    database: String,
+    data: bool,
+) -> Result<TableCopyStarted> {
+    use puricat_core::db::table_copy;
+    refuse_read_only(&state, &target_id, "copy a table into it").await?;
+    let source = state.session(&source_id).await?;
+    let target = state.session(&target_id).await?;
+    let plan = table_copy::plan(&source, &table, &target, &database, data).await?;
+    table_copy::create(&target, &plan).await?;
+    let token = table_file::new_token();
+    let estimated_rows = plan.estimated_rows;
+    state.table_copies.lock().unwrap().insert(
+        token.clone(),
+        crate::state::TableCopyJob {
+            source_id,
+            target_id,
+            plans: vec![plan],
+        },
+    );
+    Ok(TableCopyStarted {
+        token,
+        estimated_rows,
+    })
+}
+
+/// What copying every table of a database (on PostgreSQL, of a schema) into another database
+/// of the same kind would run ([ADR 0043](../../docs/adr/0043-copy-a-database.md)), and the
+/// views it leaves behind. Runs nothing.
+#[tauri::command]
+pub async fn plan_database_copy(
+    state: State<'_, AppState>,
+    source_id: String,
+    database: String,
+    schema: Option<String>,
+    target_id: String,
+    target_database: String,
+    data: bool,
+) -> Result<puricat_core::db::table_copy::DatabasePlan> {
+    let source = state.session(&source_id).await?;
+    let target = state.session(&target_id).await?;
+    puricat_core::db::table_copy::plan_database(
+        &source,
+        &database,
+        schema.as_deref(),
+        &target,
+        &target_database,
+        data,
+    )
+    .await
+}
+
+/// The copy of every table of a database, begun: all the tables are made on the target, and a
+/// token returned for their rows (`table_copy_page` with each table's index), with the tables
+/// in that order: planned again here, they are what the pages follow. A table the target
+/// refuses stops it; the tables made before it stay.
+#[tauri::command]
+pub async fn database_copy_start(
+    state: State<'_, AppState>,
+    source_id: String,
+    database: String,
+    schema: Option<String>,
+    target_id: String,
+    target_database: String,
+    data: bool,
+) -> Result<DatabaseCopyStarted> {
+    use puricat_core::db::table_copy;
+    refuse_read_only(&state, &target_id, "copy tables into it").await?;
+    let source = state.session(&source_id).await?;
+    let target = state.session(&target_id).await?;
+    let plan = table_copy::plan_database(
+        &source,
+        &database,
+        schema.as_deref(),
+        &target,
+        &target_database,
+        data,
+    )
+    .await?;
+    for (made, table) in plan.tables.iter().enumerate() {
+        if let Err(e) = table_copy::create(&target, table).await {
+            let before: Vec<&str> = plan.tables[..made]
+                .iter()
+                .map(|t| t.target.name.as_str())
+                .collect();
+            return Err(Error::Invalid(if before.is_empty() {
+                format!("{} could not be made there: {e}", table.target.name)
+            } else {
+                format!(
+                    "{} could not be made there: {e}. Made before it, and left there empty: {}",
+                    table.target.name,
+                    before.join(", ")
+                )
+            }));
+        }
+    }
+    let token = table_file::new_token();
+    let tables = plan.tables.iter().map(|t| t.source.name.clone()).collect();
+    state.table_copies.lock().unwrap().insert(
+        token.clone(),
+        crate::state::TableCopyJob {
+            source_id,
+            target_id,
+            plans: plan.tables,
+        },
+    );
+    Ok(DatabaseCopyStarted { token, tables })
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DatabaseCopyStarted {
+    token: String,
+    /// The tables copied, in the order of their indexes.
+    tables: Vec<String>,
+}
+
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TableCopyStarted {
+    token: String,
+    estimated_rows: Option<i64>,
+}
+
+/// The next page of a table's rows, copied. Returns how many rows it read: fewer than `limit`
+/// means there are no more.
+#[tauri::command]
+pub async fn table_copy_page(
+    state: State<'_, AppState>,
+    token: String,
+    index: Option<usize>,
+    offset: u64,
+    limit: usize,
+) -> Result<usize> {
+    let (source_id, target_id, plan) = {
+        let jobs = state.table_copies.lock().unwrap();
+        let job = jobs
+            .get(&token)
+            .ok_or_else(|| Error::NotFound("This copy (start it again)".into()))?;
+        let plan = job
+            .plans
+            .get(index.unwrap_or(0))
+            .ok_or_else(|| Error::Invalid("No such table in this copy".into()))?;
+        (job.source_id.clone(), job.target_id.clone(), plan.clone())
+    };
+    let source = state.session(&source_id).await?;
+    let target = state.session(&target_id).await?;
+    puricat_core::db::table_copy::copy_page(&source, &plan.source, &target, &plan, offset, limit)
+        .await
+}
+
+/// The end of a table's copy: its foreign keys, indexes and triggers, each on its own.
+/// Returns those the target refused; the table and its rows are there either way.
+#[tauri::command]
+pub async fn table_copy_finish(
+    state: State<'_, AppState>,
+    token: String,
+) -> Result<Vec<puricat_core::db::table_copy::Unapplied>> {
+    let job = state
+        .table_copies
+        .lock()
+        .unwrap()
+        .remove(&token)
+        .ok_or_else(|| Error::NotFound("This copy (start it again)".into()))?;
+    let target = state.session(&job.target_id).await?;
+    let mut refused = Vec::new();
+    for plan in &job.plans {
+        refused.extend(puricat_core::db::table_copy::finish(&target, plan).await);
+    }
+    Ok(refused)
+}
+
+/// A copy stopped: forgotten. The table made on the target stays, with the rows copied so far.
+#[tauri::command]
+pub async fn table_copy_abandon(state: State<'_, AppState>, token: String) -> Result<()> {
+    state.table_copies.lock().unwrap().remove(&token);
+    Ok(())
+}
+
+/// Two tables' rows compared by their primary key ([ADR 0044](../../docs/adr/0044-data-sync.md)),
+/// with a script that would make the target like the source. Reads only; `cancel_job(job)`
+/// stops it between pages.
+#[tauri::command]
+pub async fn compare_data(
+    state: State<'_, AppState>,
+    source_id: String,
+    from: TableRef,
+    target_id: String,
+    to: TableRef,
+    job: String,
+) -> Result<puricat_core::db::data_compare::DataComparison> {
+    if source_id == target_id && from == to {
+        return Err(Error::Invalid(
+            "Choose another table to compare this one with".into(),
+        ));
+    }
+    let source = state.session(&source_id).await?;
+    let target = state.session(&target_id).await?;
+    let stop = Arc::new(AtomicBool::new(false));
+    state.jobs.lock().unwrap().insert(job.clone(), stop.clone());
+    let result = puricat_core::db::data_compare::compare(&source, &from, &target, &to, &stop).await;
+    state.jobs.lock().unwrap().remove(&job);
+    result
 }

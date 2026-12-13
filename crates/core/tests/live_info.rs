@@ -3,6 +3,7 @@
 //! and triggers. Every database created here is named `puricat_it_<random>` and dropped.
 
 use puricat_core::db::info::{DependencyKind, TableInfo};
+use puricat_core::db::routines::{Routine, RoutineKind};
 use puricat_core::db::{ObjectKind, Session, TableRef};
 use puricat_core::model::{ConnectionProfile, Engine};
 use serde_json::json;
@@ -92,6 +93,8 @@ async fn mysql_table_information() {
             "CREATE VIEW recent_names AS SELECT name FROM recent",
             "CREATE TRIGGER orders_stamp BEFORE INSERT ON orders FOR EACH ROW SET NEW.note = COALESCE(NEW.note, '')",
             "CREATE TRIGGER orders_touch BEFORE UPDATE ON orders FOR EACH ROW SET NEW.note = COALESCE(NEW.note, '')",
+            "CREATE FUNCTION order_label(code VARCHAR(20)) RETURNS VARCHAR(30) DETERMINISTIC RETURN CONCAT('#', code)",
+            "CREATE PROCEDURE recent_orders(IN how_many INT) SELECT id FROM orders ORDER BY id DESC LIMIT how_many",
         ] {
             conn.execute(sql).await.unwrap();
         }
@@ -141,6 +144,31 @@ async fn mysql_table_information() {
         let lines = info("order_lines", ObjectKind::Table).await;
         assert!(lines.referenced_by.is_empty() && lines.used_by.is_empty() && lines.triggers.is_empty());
         assert_eq!(lines.references.len(), 1);
+
+        // Routines and triggers of the database, and their text.
+        let routines = session.list_routines(&d, None).await.unwrap();
+        assert_eq!(
+            routines.iter().map(|r| (r.name.as_str(), r.kind, r.table.as_deref())).collect::<Vec<_>>(),
+            [
+                ("order_label", RoutineKind::Function, None),
+                ("recent_orders", RoutineKind::Procedure, None),
+                ("orders_stamp", RoutineKind::Trigger, Some("orders")),
+                ("orders_touch", RoutineKind::Trigger, Some("orders")),
+            ]
+        );
+        for (name, part) in [
+            ("order_label", "FUNCTION `order_label`(code VARCHAR(20)) RETURNS varchar(30)"),
+            ("recent_orders", "PROCEDURE `recent_orders`(IN how_many INT)"),
+            ("orders_stamp", "TRIGGER `orders_stamp` BEFORE INSERT ON `orders`"),
+        ] {
+            let routine = routines.iter().find(|r| r.name == name).unwrap();
+            let text = session.routine_definition(&d, routine).await.unwrap();
+            assert!(text.sql.contains(part), "{name}: {}", text.sql);
+            assert_eq!(serde_json::to_value(text.source).unwrap(), "routine");
+        }
+        // A name the listing did not give is not found, and a quote in it is only a name.
+        let ghost = Routine { id: "no`pe".into(), name: "no`pe".into(), kind: RoutineKind::Procedure, arguments: None, table: None };
+        assert!(session.routine_definition(&d, &ghost).await.is_err());
         session.close().await;
     })
     .await;
@@ -247,6 +275,38 @@ async fn postgres_table_information() {
             .table_info(&t("shop", "nope"), ObjectKind::Table)
             .await
             .is_err());
+
+        // Routines: the trigger function, an overload told apart by its arguments, the trigger.
+        conn.execute(
+            "CREATE FUNCTION shop.twice(n int) RETURNS int LANGUAGE sql AS 'SELECT n * 2'; \
+             CREATE FUNCTION shop.twice(t text) RETURNS text LANGUAGE sql AS 'SELECT t || t'; \
+             CREATE PROCEDURE shop.touch() LANGUAGE sql AS 'SELECT 1';",
+        )
+        .await
+        .unwrap();
+        let routines = session.list_routines(&d, Some("shop")).await.unwrap();
+        assert_eq!(
+            routines
+                .iter()
+                .map(|r| (r.name.as_str(), r.kind, r.arguments.as_deref(), r.table.as_deref()))
+                .collect::<Vec<_>>(),
+            [
+                ("stamp", RoutineKind::Function, Some(""), None),
+                ("touch", RoutineKind::Procedure, Some(""), None),
+                ("twice", RoutineKind::Function, Some("n integer"), None),
+                ("twice", RoutineKind::Function, Some("t text"), None),
+                ("orders_stamp", RoutineKind::Trigger, None, Some("orders")),
+            ]
+        );
+        let text_twice = routines.iter().find(|r| r.arguments.as_deref() == Some("t text")).unwrap();
+        let text = session.routine_definition(&d, text_twice).await.unwrap();
+        assert!(text.sql.starts_with("CREATE OR REPLACE FUNCTION shop.twice(t text)"), "{}", text.sql);
+        let trigger = routines.iter().find(|r| r.kind == RoutineKind::Trigger).unwrap();
+        let text = session.routine_definition(&d, trigger).await.unwrap();
+        assert_eq!(text.sql, "CREATE TRIGGER orders_stamp BEFORE INSERT OR UPDATE ON shop.orders FOR EACH ROW EXECUTE FUNCTION shop.stamp();");
+        // An id is an oid: anything else is refused before the server is asked.
+        let forged = Routine { id: "1; DROP TABLE x".into(), ..text_twice.clone() };
+        assert!(matches!(session.routine_definition(&d, &forged).await, Err(puricat_core::Error::Invalid(_))));
         session.close().await;
     })
     .await;

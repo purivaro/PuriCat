@@ -18,12 +18,15 @@ import { LinkDialog } from "./features/agent/LinkDialog";
 import { BackupDialog } from "./features/backup/BackupDialog";
 import { ConnectionDialog } from "./features/connections/ConnectionDialog";
 import { GroupDialog } from "./features/connections/GroupDialog";
+import { RoutineDialog } from "./features/schema/RoutineDialog";
 import { DatabaseDialogs } from "./features/schema/DatabaseDialogs";
 import { NewDatabaseDialog } from "./features/schema/NewDatabaseDialog";
 import { TableDialogs } from "./features/schema/TableDialogs";
 import { AlterTableDialog } from "./features/schema/AlterTableDialog";
 import { CompareDialog } from "./features/schema/CompareDialog";
 import { CopyRowsDialog } from "./features/schema/CopyRowsDialog";
+import { DatabaseCopyDialog } from "./features/schema/DatabaseCopyDialog";
+import { DataCompareDialog } from "./features/schema/DataCompareDialog";
 import { FindDialog } from "./features/schema/FindDialog";
 import { NewTableDialog } from "./features/schema/NewTableDialog";
 import { SessionsDialog } from "./features/schema/SessionsDialog";
@@ -362,6 +365,7 @@ export default function App() {
       <ConnectionDialog />
       <DeleteConnectionDialog />
       <GroupDialog />
+      <RoutineDialog />
       <NewDatabaseDialog />
       <DatabaseDialogs />
       <TableDialogs />
@@ -372,6 +376,8 @@ export default function App() {
       <AlterTableDialog />
       <FindDialog />
       <CopyRowsDialog />
+      <DatabaseCopyDialog />
+      <DataCompareDialog />
       <CompareDialog />
       <BackupDialog />
       <UpdateDialog />

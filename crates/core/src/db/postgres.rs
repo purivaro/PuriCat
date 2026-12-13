@@ -504,12 +504,25 @@ impl PgSession {
         .ok_or_else(|| Error::NotFound(format!("View {}", table.name)))
     }
 
-    /// The statements that would create a table or a view as it is now. PostgreSQL has no
-    /// statement that prints them: a view's is its stored query under a `CREATE VIEW` line,
-    /// and a table's is put together from the catalogue with the server's own `pg_get_…`
-    /// functions. Not included: owner, grants, row-level-security policies, storage
-    /// parameters, inheritance and the options of identity sequences.
+    /// The definition of a table or a view, as the Definition dialog shows it: the
+    /// `CREATE` statement with its constraints, then its indexes, triggers and comments.
     pub async fn table_definition(&self, table: &TableRef, kind: ObjectKind) -> Result<String> {
+        Ok(self.definition_parts(table, kind).await?.joined())
+    }
+
+    /// The definition split around a table's rows ([`super::dump::Definition`]): the table
+    /// with its keys, checks and comments before them; its foreign keys (as `ALTER TABLE`),
+    /// indexes and triggers after, so that loading the rows neither checks them against
+    /// rows not loaded yet nor runs the table's triggers on them.
+    pub async fn table_definition_around_rows(
+        &self,
+        table: &TableRef,
+        kind: ObjectKind,
+    ) -> Result<super::dump::Definition> {
+        Ok(self.definition_parts(table, kind).await?.around_rows())
+    }
+
+    async fn definition_parts(&self, table: &TableRef, kind: ObjectKind) -> Result<PgDefinition> {
         let schema = super::require_schema(table.schema.as_deref())?;
         let name = format!(
             "{}.{}",
@@ -556,13 +569,15 @@ impl PgSession {
                     .collect::<Vec<_>>(),
             )
         };
-        let ended = |s: String| format!("{};", s.trim_end().trim_end_matches(';'));
 
-        let mut parts: Vec<String> = Vec::new();
         let word = match relkind.as_str() {
             "v" => "VIEW",
             "m" => "MATERIALIZED VIEW",
             _ => "TABLE",
+        };
+        let mut out = PgDefinition {
+            name: name.clone(),
+            ..PgDefinition::default()
         };
         if kind == ObjectKind::Table {
             let columns = self
@@ -583,7 +598,6 @@ impl PgSession {
                     &oid,
                 )
                 .await?;
-            let mut body: Vec<String> = Vec::with_capacity(columns.len());
             for c in columns {
                 let cell = |i: usize| c.get(i).cloned().flatten().unwrap_or_default();
                 let mut line = format!("    {} {}", cell(0), cell(1));
@@ -596,57 +610,71 @@ impl PgSession {
                     (_, "s") => {
                         line.push_str(&format!(" GENERATED ALWAYS AS ({}) STORED", cell(5)))
                     }
+                    // PostgreSQL 18's virtual generated column.
+                    (_, "v") => {
+                        line.push_str(&format!(" GENERATED ALWAYS AS ({}) VIRTUAL", cell(5)))
+                    }
                     _ if !cell(5).is_empty() => line.push_str(&format!(" DEFAULT {}", cell(5))),
                     _ => {}
                 }
                 if cell(6) == "true" {
                     line.push_str(" NOT NULL");
                 }
-                body.push(line);
+                out.body.push(line);
             }
-            // Primary key, unique, check and exclusion constraints, then foreign keys.
-            body.extend(
+            // Primary key, unique, check and exclusion constraints; foreign keys apart.
+            out.body.extend(
                 lines(
                     "SELECT '    CONSTRAINT ' || quote_ident(conname) || ' ' || pg_get_constraintdef(oid, true)
                      FROM pg_constraint
-                     WHERE conrelid = $1::oid AND contype IN ('p', 'u', 'c', 'x', 'f')
-                     ORDER BY array_position(ARRAY['p', 'u', 'c', 'x', 'f'], contype::text), conname",
+                     WHERE conrelid = $1::oid AND contype IN ('p', 'u', 'c', 'x')
+                     ORDER BY array_position(ARRAY['p', 'u', 'c', 'x'], contype::text), conname",
                 )
                 .await?,
             );
+            out.foreign_keys = lines(
+                "SELECT 'CONSTRAINT ' || quote_ident(conname) || ' ' || pg_get_constraintdef(oid, true)
+                 FROM pg_constraint WHERE conrelid = $1::oid AND contype = 'f' ORDER BY conname",
+            )
+            .await?;
             let unlogged = if persistence == "u" { "UNLOGGED " } else { "" };
-            let mut create = format!("CREATE {unlogged}TABLE {name} (\n{}\n)", body.join(",\n"));
+            out.head = format!("CREATE {unlogged}TABLE {name} (");
             if let Some(key) = partition_key {
-                create.push_str(&format!("\nPARTITION BY {key}"));
+                out.tail = format!("\nPARTITION BY {key}");
             }
-            parts.push(ended(create));
         } else {
             let query = lines("SELECT pg_get_viewdef($1::oid, true)").await?;
-            parts.push(ended(format!(
+            out.view = Some(ended(format!(
                 "CREATE {word} {name} AS\n{}",
                 query.concat()
             )));
         }
 
         // Indexes that are not the ones a constraint above creates by itself.
-        let indexes = lines(
+        out.indexes = lines(
             "SELECT pg_get_indexdef(i.indexrelid)
              FROM pg_index i JOIN pg_class ic ON ic.oid = i.indexrelid
              WHERE i.indrelid = $1::oid
-               AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = i.indexrelid)
+               AND NOT EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conindid = i.indexrelid AND k.conrelid = i.indrelid)
              ORDER BY ic.relname",
         )
-        .await?;
-        let triggers = lines(
+        .await?
+        .into_iter()
+        .map(ended)
+        .collect();
+        out.triggers = lines(
             "SELECT pg_get_triggerdef(oid, true) FROM pg_trigger
              WHERE tgrelid = $1::oid AND NOT tgisinternal ORDER BY tgname",
         )
-        .await?;
-        let mut comments: Vec<String> = comment
+        .await?
+        .into_iter()
+        .map(ended)
+        .collect();
+        out.comments = comment
             .into_iter()
             .map(|text| format!("COMMENT ON {word} {name} IS {text};"))
             .collect();
-        comments.extend(
+        out.comments.extend(
             self.query_text(
                 &table.database,
                 "SELECT quote_ident(a.attname), quote_literal(col_description(a.attrelid, a.attnum))
@@ -663,15 +691,53 @@ impl PgSession {
                 _ => None,
             }),
         );
-        for group in [indexes, triggers] {
-            if !group.is_empty() {
-                parts.push(group.into_iter().map(ended).collect::<Vec<_>>().join("\n"));
+        Ok(out)
+    }
+
+    /// Rows loaded as a SQL export loads them ([`super::dump`]): in `database`, in one
+    /// transaction, with standard strings (a backslash is only a backslash) set for it.
+    pub async fn load_rows(&self, database: &str, sql: &str) -> Result<()> {
+        let pool = self.pool(database).await?;
+        let mut tx = pool.begin().await.map_err(Error::database)?;
+        tx.execute("SET LOCAL standard_conforming_strings = on")
+            .await
+            .map_err(Error::database)?;
+        tx.execute(sql).await.map_err(Error::database)?;
+        tx.commit().await.map_err(Error::database)
+    }
+
+    /// Like [`Self::query_text`], with the settings that shape the text pinned for this one
+    /// query, as `pg_dump` pins them: dates in ISO, intervals in PostgreSQL's style, floats
+    /// with every digit (before PostgreSQL 12 the default dropped some). `SET LOCAL` in a
+    /// transaction that is then ended, so the pooled connection keeps its own settings.
+    pub async fn query_text_portable(
+        &self,
+        database: &str,
+        sql: &str,
+    ) -> Result<Vec<Vec<Option<String>>>> {
+        let pool = self.pool(database).await?;
+        let mut tx = pool.begin().await.map_err(Error::database)?;
+        tx.execute(
+            "SET LOCAL datestyle = 'ISO'; SET LOCAL intervalstyle = 'postgres'; \
+             SET LOCAL extra_float_digits = 3; SET LOCAL standard_conforming_strings = on; \
+             SET LOCAL row_security = off",
+        )
+        .await
+        .map_err(Error::database)?;
+        let rows = sqlx::query(sql)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(Error::database)?;
+        tx.rollback().await.map_err(Error::database)?;
+        let mut out = Vec::with_capacity(rows.len());
+        for r in &rows {
+            let mut cells = Vec::with_capacity(r.len());
+            for i in 0..r.len() {
+                cells.push(r.try_get::<Option<String>, _>(i).map_err(Error::database)?);
             }
+            out.push(cells);
         }
-        if !comments.is_empty() {
-            parts.push(comments.join("\n"));
-        }
-        Ok(parts.join("\n\n"))
+        Ok(out)
     }
 
     /// Run a read-only query whose columns are all text.
@@ -762,6 +828,77 @@ fn value_kind(typcategory: &str, typname: &str) -> ValueKind {
         ("B", _) => ValueKind::Bool,
         ("D" | "T", _) => ValueKind::Temporal,
         _ => ValueKind::Other,
+    }
+}
+
+/// A statement with exactly one `;` at its end.
+fn ended(s: String) -> String {
+    format!("{};", s.trim_end().trim_end_matches(';'))
+}
+
+/// A table's or a view's definition in its parts ([`PostgresSession::table_definition`]).
+#[derive(Default)]
+struct PgDefinition {
+    /// The quoted, schema-qualified name.
+    name: String,
+    /// A table: `CREATE TABLE name (`, its column and constraint lines, and what follows `)`.
+    head: String,
+    body: Vec<String>,
+    tail: String,
+    /// `CONSTRAINT name FOREIGN KEY …`, each.
+    foreign_keys: Vec<String>,
+    /// A view: its whole statement.
+    view: Option<String>,
+    indexes: Vec<String>,
+    triggers: Vec<String>,
+    comments: Vec<String>,
+}
+
+impl PgDefinition {
+    fn create(&self, with_foreign_keys: bool) -> String {
+        if let Some(view) = &self.view {
+            return view.clone();
+        }
+        let mut body = self.body.clone();
+        if with_foreign_keys {
+            body.extend(self.foreign_keys.iter().map(|fk| format!("    {fk}")));
+        }
+        ended(format!(
+            "{}\n{}\n){}",
+            self.head,
+            body.join(",\n"),
+            self.tail
+        ))
+    }
+
+    /// As the Definition dialog shows it: the foreign keys inside the `CREATE TABLE`.
+    fn joined(&self) -> String {
+        let mut parts = vec![self.create(true)];
+        for group in [&self.indexes, &self.triggers] {
+            if !group.is_empty() {
+                parts.push(group.join("\n"));
+            }
+        }
+        if !self.comments.is_empty() {
+            parts.push(self.comments.join("\n"));
+        }
+        parts.join("\n\n")
+    }
+
+    fn around_rows(&self) -> super::dump::Definition {
+        let mut before_rows = vec![self.create(false)];
+        before_rows.extend(self.comments.iter().cloned());
+        let mut after_rows: Vec<String> = self
+            .foreign_keys
+            .iter()
+            .map(|fk| format!("ALTER TABLE {} ADD {fk};", self.name))
+            .collect();
+        after_rows.extend(self.indexes.iter().cloned());
+        after_rows.extend(self.triggers.iter().cloned());
+        super::dump::Definition {
+            before_rows,
+            after_rows,
+        }
     }
 }
 

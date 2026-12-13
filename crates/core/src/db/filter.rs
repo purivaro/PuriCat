@@ -63,12 +63,20 @@ pub enum FilterOp {
     IsNotEmpty,
 }
 
-/// One condition. The conditions of a request must all hold, or any one of them.
+/// One condition. The conditions of a request must all hold, or any one of them; those that
+/// share a `group` are one condition of that kind, in brackets, joined the other way.
 #[derive(Deserialize, Clone, Debug)]
 #[serde(rename_all = "camelCase")]
 pub struct Filter {
     pub column: String,
     pub op: FilterOp,
+    /// Conditions with the same number are in brackets together ([ADR 0045]). Inside them
+    /// "or" joins when the request matches all, "and" when it matches any:
+    /// `a AND (b OR c)`, `a OR (b AND c)`.
+    ///
+    /// [ADR 0045]: ../../../../docs/adr/0045-filter-groups.md
+    #[serde(default)]
+    pub group: Option<u32>,
     /// What the operators that compare with one value compare with.
     #[serde(default)]
     pub value: Option<String>,
@@ -98,11 +106,33 @@ pub(crate) fn where_clause(
             filters.len()
         )));
     }
-    let mut params = Vec::new();
-    let mut parts = Vec::with_capacity(filters.len());
+    // The conditions in the order the text names them: a group where its first condition
+    // is. Built in that order, so that positional placeholders (`?`) meet their values.
+    let mut items: Vec<(Option<u32>, Vec<&Filter>)> = Vec::new();
     for filter in filters {
-        let col = write::column(meta, &filter.column)?;
-        parts.push(condition(engine, col, filter, &mut params)?);
+        match filter.group {
+            Some(g) => match items.iter_mut().find(|(k, _)| *k == Some(g)) {
+                Some((_, members)) => members.push(filter),
+                None => items.push((Some(g), vec![filter])),
+            },
+            None => items.push((None, vec![filter])),
+        }
+    }
+    let inner = if match_any { " AND " } else { " OR " };
+    let mut params = Vec::new();
+    let mut parts = Vec::with_capacity(items.len());
+    for (_, members) in items {
+        let mut each = Vec::with_capacity(members.len());
+        for filter in &members {
+            let col = write::column(meta, &filter.column)?;
+            each.push(condition(engine, col, filter, &mut params)?);
+        }
+        parts.push(if each.len() == 1 {
+            each.remove(0)
+        } else {
+            let each: Vec<String> = each.iter().map(|p| format!("({p})")).collect();
+            format!("({})", each.join(inner))
+        });
     }
     if params.len() > MAX_PARAMS {
         return Err(Error::Invalid(format!(
@@ -507,6 +537,7 @@ mod tests {
             op,
             value: value.map(str::to_string),
             values: Vec::new(),
+            group: None,
         }
     }
 
@@ -516,6 +547,7 @@ mod tests {
             op,
             value: None,
             values: values.iter().map(|v| v.to_string()).collect(),
+            group: None,
         }
     }
 
@@ -525,6 +557,48 @@ mod tests {
 
     fn postgres(filters: &[Filter]) -> Result<Where> {
         where_clause(Engine::Postgres, &meta(), filters, false)
+    }
+
+    #[test]
+    fn groups_are_bracketed_and_joined_the_other_way() {
+        let grouped = |f: Filter, g: u32| Filter {
+            group: Some(g),
+            ..f
+        };
+        // a AND (b OR c), the group's conditions apart in the list: the text names them
+        // together, and the positional values follow the text.
+        let filters = [
+            grouped(filter("price", FilterOp::Greater, Some("5")), 1),
+            filter("na`me", FilterOp::Equals, Some("x")),
+            grouped(filter("id", FilterOp::Less, Some("3")), 1),
+        ];
+        let all = where_clause(Engine::Mysql, &meta(), &filters, false).unwrap();
+        assert_eq!(
+            all.sql,
+            " WHERE ((`price` > CAST(? AS DECIMAL(65,30))) OR (`id` < CAST(? AS UNSIGNED))) AND `na``me` = ?"
+        );
+        assert_eq!(all.params, ["5", "3", "x"]);
+        // a OR (b AND c)
+        let any = where_clause(Engine::Postgres, &meta(), &filters, true).unwrap();
+        assert!(
+            any.sql.starts_with(" WHERE ((")
+                && any.sql.contains(") AND (")
+                && any.sql.contains(")) OR ("),
+            "{}",
+            any.sql
+        );
+        // A group of one is the condition alone.
+        let one = where_clause(
+            Engine::Mysql,
+            &meta(),
+            &[grouped(filter("id", FilterOp::Equals, Some("1")), 7)],
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            one,
+            mysql(&[filter("id", FilterOp::Equals, Some("1"))]).unwrap()
+        );
     }
 
     #[test]

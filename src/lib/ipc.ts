@@ -72,11 +72,18 @@ import type {
   SqlStatement,
   Statement,
   TableChange,
+  TableCopyPlan,
+  TableCopyStarted,
   TableColumns,
   TableDefinition,
   TableInfo,
+  DatabaseCopyPlan,
+  DataComparison,
+  DumpStarted,
+  Routine,
   TableRef,
   UniqueKey,
+  Unapplied,
   UpdateInfo,
   UpdateProgress,
   UserSpec,
@@ -221,6 +228,29 @@ export const ipc = {
   dropDatabase: (id: string, name: string, typed: string) => invoke<string>("drop_database", { id, name, typed }),
   tableDefinition: (id: string, table: TableRef, kind: ObjectKind) => invoke<TableDefinition>("table_definition", { id, table, kind }),
   tableInfo: (id: string, table: TableRef, kind: ObjectKind) => invoke<TableInfo>("table_info", { id, table, kind }),
+  /** Asks where to save in a native dialog; `null` when it was cancelled. */
+  dumpStart: (id: string, table: TableRef, kind: ObjectKind, structure: boolean, data: boolean) =>
+    invoke<DumpStarted | null>("dump_start", { id, table, kind, structure, data }),
+  dumpPage: (token: string, offset: number, limit: number, perInsert: number) => invoke<number>("dump_page", { token, offset, limit, perInsert }),
+  dumpFinish: (token: string) => invoke<string>("dump_finish", { token }),
+  dumpAbandon: (token: string) => invoke<void>("dump_abandon", { token }),
+  /** Two tables' rows compared by key; `cancelJob(job)` stops it between pages. */
+  compareData: (sourceId: string, from: TableRef, targetId: string, to: TableRef, job: string) =>
+    invoke<DataComparison>("compare_data", { sourceId, from, targetId, to, job }),
+  planTableCopy: (sourceId: string, table: TableRef, targetId: string, database: string, data: boolean) =>
+    invoke<TableCopyPlan>("plan_table_copy", { sourceId, table, targetId, database, data }),
+  tableCopyStart: (sourceId: string, table: TableRef, targetId: string, database: string, data: boolean) =>
+    invoke<TableCopyStarted>("table_copy_start", { sourceId, table, targetId, database, data }),
+  /** A page of a copy's rows: of its one table, or of the table at `index` of a database's copy. */
+  tableCopyPage: (token: string, offset: number, limit: number, index = 0) => invoke<number>("table_copy_page", { token, index, offset, limit }),
+  planDatabaseCopy: (sourceId: string, database: string, schema: string | null, targetId: string, targetDatabase: string, data: boolean) =>
+    invoke<DatabaseCopyPlan>("plan_database_copy", { sourceId, database, schema, targetId, targetDatabase, data }),
+  databaseCopyStart: (sourceId: string, database: string, schema: string | null, targetId: string, targetDatabase: string, data: boolean) =>
+    invoke<{ token: string; tables: string[] }>("database_copy_start", { sourceId, database, schema, targetId, targetDatabase, data }),
+  tableCopyFinish: (token: string) => invoke<Unapplied[]>("table_copy_finish", { token }),
+  tableCopyAbandon: (token: string) => invoke<void>("table_copy_abandon", { token }),
+  listRoutines: (id: string, database: string, schema: string | null) => invoke<Routine[]>("list_routines", { id, database, schema }),
+  routineDefinition: (id: string, database: string, routine: Routine) => invoke<TableDefinition>("routine_definition", { id, database, routine }),
   /** The exact statement `applyTableChange` would run. Runs nothing. */
   planTableChange: (id: string, change: TableChange) => invoke<string>("plan_table_change", { id, change }),
   /** `typed` is what the user typed to confirm emptying or dropping; the backend checks it against the name. */

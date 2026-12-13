@@ -126,6 +126,7 @@ pub(crate) fn table_sql(
             op: mode.op(),
             value: Some(text.to_string()),
             values: Vec::new(),
+            group: None,
         };
         let before = params.len();
         match filter::condition(engine, col, &f, &mut params) {
