@@ -259,7 +259,8 @@ function Comparer({ connection, table, onBusy, onDone }: { connection: Connectio
               {counts.map(([kind, count]) => (
                 <div key={kind} data-data-compare-count={kind} className="rounded-lg border border-border bg-sunken px-3 py-2">
                   <div className="text-lg font-semibold tabular-nums">{number.format(count)}</div>
-                  <div className="text-xs text-fg-muted">{t(`dataCompare.${kind}`, { where })}</div>
+                  {/* "only in <database>.<table>" has no spaces to wrap at: it wraps anywhere rather than being cut at the tile's edge. */}
+                  <div className="text-xs text-fg-muted [overflow-wrap:anywhere]">{t(`dataCompare.${kind}`, { where })}</div>
                 </div>
               ))}
             </div>
