@@ -287,8 +287,7 @@ pub async fn fetch_rows(
     let Some(job) = job else {
         return session.fetch_rows(&table, &page).await;
     };
-    let stop = Arc::new(AtomicBool::new(false));
-    state.jobs.lock().unwrap().insert(job.clone(), stop.clone());
+    let stop = job_flag(&state.jobs, &job);
     let result = session.fetch_rows_until_stopped(&table, &page, &stop).await;
     state.jobs.lock().unwrap().remove(&job);
     result
@@ -306,8 +305,7 @@ pub async fn count_rows(
     job: String,
 ) -> Result<RowCount> {
     let session = state.session(&id).await?;
-    let stop = Arc::new(AtomicBool::new(false));
-    state.jobs.lock().unwrap().insert(job.clone(), stop.clone());
+    let stop = job_flag(&state.jobs, &job);
     let result = session
         .count_rows(&table, &filters, match_any.unwrap_or(false), &stop)
         .await;
@@ -1145,9 +1143,31 @@ pub async fn structure_script(
 /// Ask a running job to stop. It rolls back at the next statement boundary.
 #[tauri::command]
 pub fn cancel_job(state: State<'_, AppState>, job: String) {
-    if let Some(flag) = state.jobs.lock().unwrap().get(&job) {
-        flag.store(true, Ordering::Relaxed);
-    }
+    stop_job(&state.jobs, &job);
+}
+
+type Jobs = std::sync::Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>;
+
+/// The stop flag of `job`, for a run that starts now. When `cancel_job` came first, the flag
+/// is set already and the run stops before it begins: the request and its cancel can reach
+/// the backend in either order (a page read replaced at once, as React does in development
+/// when it runs an effect twice), and the read would otherwise run to its end.
+fn job_flag(jobs: &Jobs, job: &str) -> Arc<AtomicBool> {
+    jobs.lock()
+        .unwrap()
+        .entry(job.to_string())
+        .or_default()
+        .clone()
+}
+
+/// Stop `job`, or have it start stopped. A flag left for a run that had already ended stays,
+/// a few bytes; job ids are never used again.
+fn stop_job(jobs: &Jobs, job: &str) {
+    jobs.lock()
+        .unwrap()
+        .entry(job.to_string())
+        .or_default()
+        .store(true, Ordering::Relaxed);
 }
 
 // ---- SQL console -----------------------------------------------------------------------
@@ -2285,6 +2305,20 @@ mod tests {
         let mut moved = base.clone();
         moved.host = "db2".into();
         assert!(!same_endpoint(&base, &moved));
+    }
+
+    #[test]
+    fn a_job_stopped_before_it_starts_starts_stopped() {
+        let jobs = Jobs::default();
+        stop_job(&jobs, "early");
+        assert!(job_flag(&jobs, "early").load(Ordering::Relaxed));
+        let flag = job_flag(&jobs, "later");
+        assert!(!flag.load(Ordering::Relaxed));
+        stop_job(&jobs, "later");
+        assert!(
+            flag.load(Ordering::Relaxed),
+            "the running job's own flag is set"
+        );
     }
 }
 
