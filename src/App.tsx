@@ -26,6 +26,7 @@ import { AlterTableDialog } from "./features/schema/AlterTableDialog";
 import { CompareDialog } from "./features/schema/CompareDialog";
 import { CopyRowsDialog } from "./features/schema/CopyRowsDialog";
 import { DatabaseCopyDialog } from "./features/schema/DatabaseCopyDialog";
+import { DataCompareDialog } from "./features/schema/DataCompareDialog";
 import { FindDialog } from "./features/schema/FindDialog";
 import { NewTableDialog } from "./features/schema/NewTableDialog";
 import { SessionsDialog } from "./features/schema/SessionsDialog";
@@ -376,6 +377,7 @@ export default function App() {
       <FindDialog />
       <CopyRowsDialog />
       <DatabaseCopyDialog />
+      <DataCompareDialog />
       <CompareDialog />
       <BackupDialog />
       <UpdateDialog />

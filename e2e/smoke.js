@@ -2149,6 +2149,72 @@
     await sqlOn(mysqlConnId, "DROP DATABASE puricat_e2e_cmp", "e2e-cmp-drop");
     log.push({ stage: "compare-done", compareCounts, differs, cmpCount, cmpDiffers });
 
+    // Compare data with…: MySQL's customers against a copy in another database with a row
+    // missing, one changed and one of its own. The script, run in its tab, leaves only that
+    // one (its delete is a comment).
+    const idRange = (await scratchSql("SELECT MIN(id), MAX(id), COUNT(*) FROM customers")).statements[0].results[0].rows[0].map(Number);
+    await madeSql(
+      "DROP TABLE IF EXISTS customers; CREATE TABLE customers LIKE puricat_e2e.customers; INSERT INTO customers SELECT * FROM puricat_e2e.customers; " +
+        `DELETE FROM customers WHERE id = ${idRange[1]}; UPDATE customers SET city = 'เก่า' WHERE id = ${idRange[0]}; ` +
+        `INSERT INTO customers (id, name) VALUES (${idRange[1] + 1000}, 'only there')`,
+    );
+    await tableMenu("Demo MySQL", "customers", "Compare data with…");
+    const dataCmp = () => document.querySelector("[data-data-compare]");
+    await setChoice(
+      await waitFor(
+        () => dataCmp()?.querySelector('[data-data-compare-database] option[value="puricat_e2e_made"]') && dataCmp().querySelector("[data-data-compare-database]"),
+        "the databases to compare the rows with",
+        20000,
+      ),
+      "puricat_e2e_made",
+    );
+    await waitFor(() => dataCmp().querySelector("[data-data-compare-table]")?.value === "customers", "the table of the same name chosen", 20000);
+    await click(dataCmp().querySelector("[data-data-compare-run]"), "compare the rows");
+    await waitFor(() => dataCmp()?.querySelector("[data-data-compare-counts]"), "the rows compared", 30000);
+    const dataCounts = Object.fromEntries(
+      all("[data-data-compare-count]").map((c) => [c.dataset.dataCompareCount, Number(c.querySelector("div").textContent.replace(/[^0-9]/g, ""))]),
+    );
+    const sampleOf = (kind) => all(`[data-data-compare-samples="${kind}"] code`).map((c) => c.textContent);
+    const dataSamples = { onlyInSource: sampleOf("onlyInSource"), onlyInTarget: sampleOf("onlyInTarget"), different: sampleOf("different") };
+    if (
+      JSON.stringify(dataCounts) !== JSON.stringify({ same: idRange[2] - 2, onlyInSource: 1, onlyInTarget: 1, different: 1 }) ||
+      JSON.stringify(dataSamples) !== JSON.stringify({ onlyInSource: [String(idRange[1])], onlyInTarget: [String(idRange[1] + 1000)], different: [String(idRange[0])] })
+    ) {
+      throw new Error(`the rows compared: ${JSON.stringify({ dataCounts, dataSamples })}`);
+    }
+    await stage("data-compare", { dataCounts, dataSamples });
+    await click(dataCmp().querySelector("[data-data-compare-script]"), "open the sync script");
+    await waitFor(() => !dataCmp(), "the comparison closed for its script");
+    const dataScript = await waitFor(
+      () => sqlTab()?.__editor?.getValue().startsWith("-- Make puricat_e2e_made.customers like puricat_e2e.customers") && sqlTab().__editor.getValue(),
+      "the sync script in a query tab",
+      20000,
+    );
+    const dataScriptDatabase = document.querySelector(`${panelSel} select[aria-label="Database"]`)?.value;
+    if (dataScriptDatabase !== "puricat_e2e_made" || !dataScript.includes(`-- DELETE FROM \`customers\` WHERE \`id\` = ${idRange[1] + 1000};`)) {
+      throw new Error(`the sync script (${dataScriptDatabase}): ${dataScript}`);
+    }
+    const dataScriptTab = frontTab().title;
+    // The tab enables Run on its next render after the editor has the text: a click before
+    // that lands on a disabled button and runs nothing (seen on 13 Dec 2026).
+    await waitFor(() => sqlButton("Run") && !sqlButton("Run").disabled, "the Run button enabled");
+    await click(sqlButton("Run"), "run the sync script");
+    await sleep(600);
+    await showMessages();
+    await waitFor(() => sqlStatus() && sqlStatus().split(",").every((x) => x === "ok"), "the sync script ran", 30000);
+    const dataAfter = await invoke("compare_data", {
+      sourceId: mysqlConnId,
+      from: { database: "puricat_e2e", schema: null, name: "customers" },
+      targetId: mysqlConnId,
+      to: { database: "puricat_e2e_made", schema: null, name: "customers" },
+      job: "e2e-data-compare",
+    });
+    if (dataAfter.onlyInSource !== 0 || dataAfter.different !== 0 || dataAfter.onlyInTarget !== 1) throw new Error(`after the sync script: ${JSON.stringify(dataAfter)}`);
+    await stage("data-compare-synced", { dataRan: sqlStatus(), dataAfter: { same: dataAfter.same, onlyInTarget: dataAfter.onlyInTarget } });
+    await click(all('[role="tab"]').find((t) => t.title === dataScriptTab).querySelector("button"), "close the sync script's tab");
+    await waitFor(() => !all('[role="tab"]').some((t) => t.title === dataScriptTab), "the sync script's tab closed");
+    await madeSql("DROP TABLE customers");
+
     await click(all('[role="tab"]').find((t) => t.title === mysqlQueryTitle), "back to the MySQL query tab");
     await waitFor(() => frontTab()?.title === mysqlQueryTitle && sqlTab()?.__editor, "the MySQL query tab in front");
     log.push({ stage: "new-table-done", createdColumns });

@@ -114,6 +114,27 @@
     "doneBody_other": "{{count}} tables are in {{there}}, with {{rows}}.",
     "stopped": "Stopped. The tables were made in {{there}} and hold the {{rows}} copied so far; their foreign keys, indexes and triggers were not added. Drop them to start again."
   },
+  "dataCompare": {
+    "menu": "Compare data with…",
+    "title": "Compare the rows of “{{name}}”",
+    "about": "Matches this table's rows with another table's by their primary key: on this server or another one of the same kind. Nothing is changed; what would make the other table like this one is written as a script you read and run yourself.",
+    "sameTable": "Choose another table: this is the table itself.",
+    "running": "Comparing with {{where}}…",
+    "same": "the same",
+    "onlyInSource": "only here",
+    "onlyInTarget": "only in {{where}}",
+    "different": "different",
+    "byKey": "by {{key}}",
+    "firstOnly": "the first {{count}}",
+    "leftOut": "Not compared (on one side only, or set by the server): {{names}}",
+    "allSame_one": "The {{formatted}} row is the same in both tables.",
+    "allSame_other": "All {{formatted}} rows are the same in both tables.",
+    "tooMany": "More than {{max}} rows differ, so no script was written. Copy table to… or Copy rows to… move rows in bulk.",
+    "scriptHint": "The script adds and changes rows in {{where}}; the rows only there are deleted only by statements left as comments. It opens in a query tab and runs only when you run it.",
+    "openScript": "Open the script",
+    "compare": "Compare",
+    "again": "Compare again"
+  },
   "routines": {
     "routines": "Routines",
     "triggers": "Triggers",

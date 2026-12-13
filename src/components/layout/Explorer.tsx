@@ -1,5 +1,6 @@
 import {
   Activity,
+  ArrowLeftRight,
   Check,
   ChevronRight,
   Columns3,
@@ -313,6 +314,11 @@ function Objects({ connection, database, schema, depth, query }: ObjectsProps) {
                             {o.kind === "table" && connection.engine !== "sqlite" && (
                               <ContextMenu.Item className={menuItemClass} onSelect={() => useUi.getState().askAlterTable({ connection, table })}>
                                 <Columns3 className="size-3.5" /> {t("schema.alterTable")}
+                              </ContextMenu.Item>
+                            )}
+                            {o.kind === "table" && (
+                              <ContextMenu.Item className={menuItemClass} onSelect={() => useUi.getState().askDataCompare({ connection, table })}>
+                                <ArrowLeftRight className="size-3.5" /> {t("dataCompare.menu")}
                               </ContextMenu.Item>
                             )}
                             {o.kind === "table" && (

@@ -54,36 +54,10 @@ pub fn page_sql(
             table.name
         )));
     }
-    let mut select = Vec::with_capacity(columns.len());
-    for col in &columns {
-        let quoted = write::quote(engine, &col.name)?;
-        select.push(if engine == Engine::Sqlite {
-            // `quote()` gives the literal of the stored value, in its own storage class. For a
-            // REAL it checks that the text reads back as the same number, and writes more
-            // digits when it would not: `printf('%.17g')` does not (1e300 came back changed).
-            format!("quote({quoted})")
-        } else if engine == Engine::Mysql && col.base_type == "timestamp" {
-            // In UTC, which the file loads in: `CAST` would give the session's time zone, and
-            // the file would move every value when loaded where another zone is set. Taken
-            // from the stored seconds, so no zone (and no change of the clocks) is involved;
-            // the zero value is not a moment, and is kept as it is.
-            format!(
-                "CASE WHEN UNIX_TIMESTAMP({quoted}) = 0 THEN CAST({quoted} AS CHAR) \
-                 ELSE CAST(DATE_ADD(TIMESTAMP'1970-01-01 00:00:00', INTERVAL UNIX_TIMESTAMP({quoted}) SECOND) AS CHAR) END"
-            )
-        } else if as_hex(engine, col) {
-            match engine {
-                Engine::Postgres => format!("encode({quoted}, 'hex')"),
-                _ => format!("HEX({quoted})"),
-            }
-        } else if engine == Engine::Mysql && col.base_type == "float" {
-            // A FLOAT as text keeps six digits (1234567.875 is 1234570); as a DOUBLE, every
-            // digit of the stored value, which reads back as the same FLOAT.
-            format!("CAST(CAST({quoted} AS DOUBLE) AS CHAR)")
-        } else {
-            write::rendered(engine, col, &quoted)
-        });
-    }
+    let select = columns
+        .iter()
+        .map(|col| reader(engine, col))
+        .collect::<Result<Vec<_>>>()?;
     let order = if meta.primary_key.is_empty() && engine == Engine::Mysql {
         // Without a key, every column read; by its bytes: in a case-insensitive collation
         // 'Apple' and 'apple' tie, and a page could repeat one and leave the other out.
@@ -107,6 +81,82 @@ pub fn page_sql(
         write::table_name(engine, table)?,
         order.join(", ")
     ))
+}
+
+/// The rows of `table` whose key (`key`, columns of `columns`) is one of `keys`, as text the
+/// export reads ([`reader`]): `keys` holds each key's values as that reader gave them.
+pub fn rows_by_keys_sql(
+    engine: Engine,
+    table: &TableRef,
+    columns: &[&ColumnMeta],
+    key: &[&ColumnMeta],
+    keys: &[Vec<Option<String>>],
+) -> Result<String> {
+    if keys.is_empty() || key.is_empty() {
+        return Err(Error::Invalid("No keys to look up".into()));
+    }
+    let select = columns
+        .iter()
+        .map(|col| reader(engine, col))
+        .collect::<Result<Vec<_>>>()?;
+    let names = key
+        .iter()
+        .map(|c| write::quote(engine, &c.name))
+        .collect::<Result<Vec<_>>>()?;
+    let tuple = |values: &Vec<Option<String>>| {
+        let parts: Vec<String> = key
+            .iter()
+            .enumerate()
+            .map(|(i, col)| literal(engine, col, values.get(i).and_then(|v| v.as_deref())))
+            .collect();
+        if parts.len() == 1 {
+            parts[0].clone()
+        } else {
+            format!("({})", parts.join(", "))
+        }
+    };
+    let target = if names.len() == 1 {
+        names[0].clone()
+    } else {
+        format!("({})", names.join(", "))
+    };
+    Ok(format!(
+        "SELECT {} FROM {} WHERE {target} IN ({})",
+        select.join(", "),
+        write::table_name(engine, table)?,
+        keys.iter().map(tuple).collect::<Vec<_>>().join(", ")
+    ))
+}
+
+/// How the export reads a column: the text that writes the same value back ([`literal`]).
+fn reader(engine: Engine, col: &ColumnMeta) -> Result<String> {
+    let quoted = write::quote(engine, &col.name)?;
+    Ok(if engine == Engine::Sqlite {
+        // `quote()` gives the literal of the stored value, in its own storage class. For a
+        // REAL it checks that the text reads back as the same number, and writes more
+        // digits when it would not: `printf('%.17g')` does not (1e300 came back changed).
+        format!("quote({quoted})")
+    } else if engine == Engine::Mysql && col.base_type == "timestamp" {
+        // In UTC, which the file loads in: `CAST` would give the session's time zone, and
+        // the file would move every value when loaded where another zone is set. Taken
+        // from the stored seconds, so no zone (and no change of the clocks) is involved;
+        // the zero value is not a moment, and is kept as it is.
+        format!(
+                "CASE WHEN UNIX_TIMESTAMP({quoted}) = 0 THEN CAST({quoted} AS CHAR) \
+                 ELSE CAST(DATE_ADD(TIMESTAMP'1970-01-01 00:00:00', INTERVAL UNIX_TIMESTAMP({quoted}) SECOND) AS CHAR) END"
+            )
+    } else if as_hex(engine, col) {
+        match engine {
+            Engine::Postgres => format!("encode({quoted}, 'hex')"),
+            _ => format!("HEX({quoted})"),
+        }
+    } else if engine == Engine::Mysql && col.base_type == "float" {
+        // A FLOAT as text keeps six digits (1234567.875 is 1234570); as a DOUBLE, every
+        // digit of the stored value, which reads back as the same FLOAT.
+        format!("CAST(CAST({quoted} AS DOUBLE) AS CHAR)")
+    } else {
+        write::rendered(engine, col, &quoted)
+    })
 }
 
 /// Whether `text` is a number an engine reads as one, written in digits.
@@ -293,20 +343,30 @@ pub fn header(engine: Engine, table: &TableRef, written_at: &str, version: &str)
          -- Run it in the database to load the table into. It creates the table, then adds its rows.\n\n",
         table.name.replace(['\n', '\r'], " ")
     );
-    match engine {
-        // The session's own settings are put back at the end.
-        Engine::Mysql => {
-            out.push_str("SET NAMES utf8mb4;\n");
-            out.push_str(MYSQL_LOAD_SETTINGS);
-            out.push('\n');
-        }
-        Engine::Postgres => {
-            out.push_str("SET client_encoding = 'UTF8';\nSET standard_conforming_strings = on;\n\n")
-        }
-        Engine::Sqlite => out.push_str("PRAGMA foreign_keys = OFF;\nBEGIN;\n\n"),
-        Engine::Sqlserver => {}
-    }
+    out.push_str(&settings(engine));
     out
+}
+
+/// The session settings a file of the export's literals runs under, then a blank line. The
+/// session's own settings are put back by [`settings_back`].
+pub fn settings(engine: Engine) -> String {
+    match engine {
+        Engine::Mysql => format!("SET NAMES utf8mb4;\n{MYSQL_LOAD_SETTINGS}\n"),
+        Engine::Postgres => {
+            "SET client_encoding = 'UTF8';\nSET standard_conforming_strings = on;\n\n".into()
+        }
+        Engine::Sqlite => "PRAGMA foreign_keys = OFF;\nBEGIN;\n\n".into(),
+        Engine::Sqlserver => String::new(),
+    }
+}
+
+/// What ends a file of the export's literals: the session's own settings put back.
+pub fn settings_back(engine: Engine) -> String {
+    match engine {
+        Engine::Mysql => format!("\n{MYSQL_OWN_SETTINGS}"),
+        Engine::Sqlite => "\nCOMMIT;\nPRAGMA foreign_keys = ON;\n".into(),
+        _ => String::new(),
+    }
 }
 
 /// On PostgreSQL, the sequences the columns' defaults draw from (`serial`): the definition
@@ -367,14 +427,7 @@ pub fn footer(
             out.push('\n');
         }
     }
-    match engine {
-        Engine::Mysql => {
-            out.push('\n');
-            out.push_str(MYSQL_OWN_SETTINGS);
-        }
-        Engine::Sqlite => out.push_str("\nCOMMIT;\nPRAGMA foreign_keys = ON;\n"),
-        _ => {}
-    }
+    out.push_str(&settings_back(engine));
     Ok(out)
 }
 

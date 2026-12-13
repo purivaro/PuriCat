@@ -472,6 +472,19 @@ export interface Routine {
 }
 
 /** A SQL dump that has begun: the file was chosen, its header and definition written. */
+/** Two tables' rows compared by their primary key, and a script to sync them (ADR 0044). */
+export interface DataComparison {
+  key: string[];
+  columns: string[];
+  leftOut: string[];
+  same: number;
+  onlyInSource: number;
+  onlyInTarget: number;
+  different: number;
+  samples: { onlyInSource: string[]; onlyInTarget: string[]; different: string[] };
+  script: string | null;
+}
+
 /** What copying a table into another database of the same kind runs there (ADR 0042). */
 export interface TableCopyPlan {
   source: TableRef;
