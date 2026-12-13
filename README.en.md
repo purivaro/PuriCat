@@ -100,7 +100,7 @@ A MySQL or PostgreSQL connection's menu also has *Users and privileges…*: the 
 
 *Compare data with…* on a table does the same for rows: matched by the primary key with a table of the same kind on any connection, it counts the rows that are the same, only on one side, or different, shows their first keys, and opens a script that would make the other table like this one (inserts and updates; the deletes as comments) in a query tab, unrun.
 
-*Export as SQL…* in a table's menu writes the table to a SQL file: its definition and its rows as `INSERT` statements, every value whole, which makes the same table when it is run in another database of the same kind (MySQL, PostgreSQL or SQLite). The file is written in the background with Stop, and only a complete file is put where you chose.
+*Export as SQL…* in a table's menu writes the table to a SQL file: its definition and its rows as `INSERT` statements, every value whole, which makes the same table when it is run in another database of the same kind (MySQL, PostgreSQL or SQLite). The file is written in the background with Stop, and only a complete file is put where you chose. The export, the copies of tables and the data comparison read a large table by its key, so its last pages come as fast as its first.
 
 *Copy table to…* makes the table again, with its rows, in another database of the same kind, on the same server or another one: what will run there is shown first, and a copy that would clash with a table there or leave a foreign key pointing at nothing is refused before anything runs. *Copy tables to…* in a database's menu (a schema's, on PostgreSQL) does the same for every table at once, tables that refer to each other included; views are listed as not copied.
 
