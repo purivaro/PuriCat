@@ -98,6 +98,8 @@ A MySQL or PostgreSQL connection's menu also has *Users and privileges…*: the 
 
 *Compare structure…* on a database (on PostgreSQL, a schema) compares it with another of the same engine — local against production, say — and lists the tables each has alone and, for the tables both have, the columns, indexes and foreign keys that differ. Nothing is changed. To make one side like the other, *Script to make B like A* (or A like B) opens the statements in a query tab of the target, unrun, to be read and then run. The script adds and changes but drops no table or column; what only the target has is listed at its end, the drop statements commented out.
 
+*Export as SQL…* in a table's menu writes the table to a SQL file: its definition and its rows as `INSERT` statements, every value whole, which makes the same table when it is run in another database of the same kind (MySQL, PostgreSQL or SQLite). The file is written in the background with Stop, and only a complete file is put where you chose.
+
 *Copy rows to…* in a table's menu copies its rows into a table on any connection — another database, another server, even MySQL to PostgreSQL. Columns pair up by name, the first rows are checked against the target, and the rows are then written a thousand at a time, with the same choice and report as a large import.
 
 ### Backups, by hand and on a schedule, and a restore into a new database

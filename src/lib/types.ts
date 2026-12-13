@@ -471,6 +471,13 @@ export interface Routine {
   table: string | null;
 }
 
+/** A SQL dump that has begun: the file was chosen, its header and definition written. */
+export interface DumpStarted {
+  token: string;
+  fileName: string;
+  estimatedRows: number | null;
+}
+
 /** What the server keeps about a table, each only where the engine has it (`db::info::Facts`). */
 export interface TableFacts {
   engine: string | null;

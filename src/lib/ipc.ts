@@ -75,6 +75,7 @@ import type {
   TableColumns,
   TableDefinition,
   TableInfo,
+  DumpStarted,
   Routine,
   TableRef,
   UniqueKey,
@@ -222,6 +223,12 @@ export const ipc = {
   dropDatabase: (id: string, name: string, typed: string) => invoke<string>("drop_database", { id, name, typed }),
   tableDefinition: (id: string, table: TableRef, kind: ObjectKind) => invoke<TableDefinition>("table_definition", { id, table, kind }),
   tableInfo: (id: string, table: TableRef, kind: ObjectKind) => invoke<TableInfo>("table_info", { id, table, kind }),
+  /** Asks where to save in a native dialog; `null` when it was cancelled. */
+  dumpStart: (id: string, table: TableRef, kind: ObjectKind, structure: boolean, data: boolean) =>
+    invoke<DumpStarted | null>("dump_start", { id, table, kind, structure, data }),
+  dumpPage: (token: string, offset: number, limit: number, perInsert: number) => invoke<number>("dump_page", { token, offset, limit, perInsert }),
+  dumpFinish: (token: string) => invoke<string>("dump_finish", { token }),
+  dumpAbandon: (token: string) => invoke<void>("dump_abandon", { token }),
   listRoutines: (id: string, database: string, schema: string | null) => invoke<Routine[]>("list_routines", { id, database, schema }),
   routineDefinition: (id: string, database: string, routine: Routine) => invoke<TableDefinition>("routine_definition", { id, database, routine }),
   /** The exact statement `applyTableChange` would run. Runs nothing. */

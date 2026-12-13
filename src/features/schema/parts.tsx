@@ -88,15 +88,18 @@ export function Failure({ message }: { message: string | null }) {
   );
 }
 
-export function Footer({ busy, children }: { busy: boolean; children: ReactNode }) {
+/** `done`: the work is over and nothing is left to cancel, so only the form's own Close shows. */
+export function Footer({ busy, done = false, children }: { busy: boolean; done?: boolean; children: ReactNode }) {
   const { t } = useTranslation();
   return (
     <div className="flex shrink-0 items-center justify-end gap-2 border-t border-border px-5 py-3">
-      <Dialog.Close asChild>
-        <Button variant="ghost" disabled={busy}>
-          {t("common.cancel")}
-        </Button>
-      </Dialog.Close>
+      {!done && (
+        <Dialog.Close asChild>
+          <Button variant="ghost" disabled={busy}>
+            {t("common.cancel")}
+          </Button>
+        </Dialog.Close>
+      )}
       {children}
     </div>
   );

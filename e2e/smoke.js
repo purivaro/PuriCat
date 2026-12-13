@@ -515,6 +515,37 @@
     await click(tableButton("Close"), "close the definition");
     await waitFor(() => !tableDialog(), "definition dialog to close");
 
+    // Export as SQL: the definition and the rows in one file, which makes the same table in
+    // another database when it is opened and run there
+    await tableMenu("Demo MySQL", "e2e_scratch", "Export as SQL…");
+    await waitFor(() => tableDialog("dump") && all('[data-dump-option] [role="switch"]').length === 2, "the export form");
+    const dumpOptions = all("[data-dump-option]").map((o) => `${o.dataset.dumpOption}:${o.querySelector('[role="switch"]').getAttribute("aria-checked")}`);
+    if (dumpOptions.join() !== "structure:true,data:true") throw new Error(`export options: ${dumpOptions}`);
+    await click(tableButton("Export…"), "export as SQL");
+    const dumpDone = await waitFor(() => tableDialog("dump")?.querySelector("[data-dump-done]")?.textContent.trim(), "the export written", 20000);
+    if (dumpDone !== "2 rows written to __WORK__/dump.sql") throw new Error(`export: ${dumpDone}`);
+    await stage("table-dump", { dumpOptions, dumpDone });
+    await click(tableButton("Close"), "close the export");
+    await waitFor(() => !tableDialog(), "export dialog to close");
+    await dbMenu("Demo MySQL", "puricat_e2e_made", "Open SQL file…");
+    const dumpFile = await waitFor(() => document.querySelector(`${panelSel} [data-sql-tab]`)?.__editor?.getValue(), "the export in a query tab", 30000);
+    if (!dumpFile.includes("CREATE TABLE `e2e_scratch` (") || !dumpFile.includes("INSERT INTO `e2e_scratch` (`id`, `note`) VALUES\n  (1, 'หนึ่ง'),\n  (2, 'two');")) {
+      throw new Error(`the exported file: ${dumpFile}`);
+    }
+    await click(document.querySelector('[role="tab"][aria-selected="true"] button'), "close the export's tab");
+    const madeSql = async (sql) => {
+      const outcome = await invoke("run_sql", { id: scratchId, tab: "e2e-made", database: "puricat_e2e_made", sql, options: { maxRows: 10, changeLimit: null } });
+      await invoke("close_console", { tab: "e2e-made" });
+      const failed = outcome.statements.find((s) => s.status !== "ok");
+      if (failed) throw new Error(`statement in puricat_e2e_made ${failed.status}: ${JSON.stringify(failed).slice(0, 300)}`);
+      return outcome;
+    };
+    await madeSql(dumpFile);
+    const dumpLoaded = (await madeSql("SELECT id, note FROM e2e_scratch ORDER BY id")).statements[0].results[0].rows.map((r) => r.join(" "));
+    if (dumpLoaded.join() !== "1 หนึ่ง,2 two") throw new Error(`the export loaded as ${dumpLoaded}`);
+    await madeSql("DROP TABLE e2e_scratch");
+    log.push({ stage: "table-dump-loaded", dumpLoaded });
+
     // Rename: nothing to run until the name differs, then the exact statement
     await tableMenu("Demo MySQL", "e2e_scratch", "Rename…");
     await waitFor(() => tableDialog("rename") && field("New name").value === "e2e_scratch", "the rename form");
