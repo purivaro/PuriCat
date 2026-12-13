@@ -1151,17 +1151,19 @@ impl Session {
         }
     }
 
-    /// One page of a table's rows for a SQL dump ([`dump::page_sql`]): every value whole.
+    /// One page of a table's rows for a SQL dump ([`dump::page_sql`]): every value whole;
+    /// after the key `after` when it is given ([`dump::Cursor`]), else at `offset`.
     pub async fn dump_page(
         &self,
         table: &TableRef,
         meta: &TableMeta,
         computed: &[String],
         offset: u64,
+        after: Option<&[String]>,
         limit: usize,
     ) -> Result<Vec<Vec<Option<String>>>> {
         self.refuse_sqlserver()?;
-        let sql = dump::page_sql(self.engine(), table, meta, computed, offset, limit)?;
+        let sql = dump::page_sql(self.engine(), table, meta, computed, offset, after, limit)?;
         self.read_exact(&table.database, &sql).await
     }
 

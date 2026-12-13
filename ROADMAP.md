@@ -47,7 +47,7 @@ Done:
 | Procedures, functions, indexes in the explorer | Procedures, functions and triggers listed, their text in a dialog (2026-12-13, [ADR 0040](docs/adr/0040-routines-in-the-explorer.md)). Open: indexes in the tree (a table's are in its Structure view and definition), MySQL's events, creating or changing a routine from a form |
 | Query cancellation outside query tabs | A statement in a query tab can be stopped (Phase 4, done), and so can a page of a table tab, by Stop, by a newer page and by closing the tab (2026-12-13, [ADR 0046](docs/adr/0046-stopping-a-page.md)). Catalogue and Smart Paste lookup queries cannot |
 | Reconnect on dropped connections | A query tab reconnects its own connection on the next run (Phase 4, done). For the pooled session a dropped connection is still an error on the next action |
-| Keyset pagination | Replace `OFFSET` where a usable key exists |
+| Keyset pagination | Done where whole tables are read: the export, Copy table to… and Copy tables to…, and Compare data with… read the next page after the last primary key read (2026-12-13, [ADR 0047](docs/adr/0047-reading-a-table-by-its-key.md)). Still at an offset: tables without a primary key, Copy rows to…, and the grid's pages (Previous and Next only; the ADR says why) |
 | Per-connection session time zone (PostgreSQL) | The driver always starts sessions with `TimeZone=UTC`; let the user choose the server default or a named zone ([DATABASE_COMPATIBILITY.md](DATABASE_COMPATIBILITY.md), known limitations) |
 
 Smaller follow-ups found while documenting: a connect-timeout field in the dialog; display of the TLS state of an open session; a live test for wrong passwords (needs a server with password authentication); a tie-breaker or an "unstable order" flag when a keyless table is sorted.
@@ -84,7 +84,7 @@ Remaining:
 | Filter: follow-ups | Conditions in brackets, one level: built 2026-12-13 ([ADR 0045](docs/adr/0045-filter-groups.md)). Remaining: nested groups, NOT on a group, a free `WHERE` box; a second sort column; the filter kept with the tab across a restart, or remembered per table; typed comparison (and index use) for `uuid` and other PostgreSQL types that have an equality operator. Verification gaps, all through the UI: MySQL, ⌘F and Escape, a view, the lock while edits are unsaved; and of the 2026-11-20 additions "is not one of", is empty / is not empty, the "more than 200" hint and the refusal of more than 1,000 values, a real paste from the clipboard, "Show rows with these values" when greyed out, the new operators on MySQL and SQLite, the new texts in Thai and in the dark theme, the bundled app |
 | Column reorder / hide, pinned key columns | Not started |
 | Multi-range (non-contiguous) selection | Only one rectangular range today |
-| Keyset pagination | Also listed under Phase 2b |
+| Keyset pagination | Also listed under Phase 2b (done for whole-table reads, not for the grid) |
 | Editing across pages | Edits are limited to the loaded page; paging is locked while edits are pending |
 | Client-side type hints and validation before save | Today the server validates at Save |
 | Audit log of saves | Not started |

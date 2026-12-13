@@ -245,19 +245,29 @@ pub async fn create(target: &Session, plan: &Plan) -> Result<()> {
 }
 
 /// One page of the rows: read from the source with the export's reader, written to the
-/// target with its literals, in one transaction. Returns how many rows it read: fewer than
-/// `limit` means there are no more.
+/// target with its literals, in one transaction. `cursor` carries the key of the last row
+/// read from one page to the next ([`dump::Cursor`]). Returns how many rows it read: fewer
+/// than `limit` means there are no more.
 pub async fn copy_page(
     source: &Session,
     table: &TableRef,
     target: &Session,
     plan: &Plan,
     offset: u64,
+    cursor: &mut dump::Cursor,
     limit: usize,
 ) -> Result<usize> {
     let rows = source
-        .dump_page(table, &plan.meta, &plan.computed, offset, limit)
+        .dump_page(
+            table,
+            &plan.meta,
+            &plan.computed,
+            offset,
+            cursor.after(offset),
+            limit,
+        )
         .await?;
+    cursor.note(offset, &plan.meta, &plan.computed, &rows);
     if rows.is_empty() {
         return Ok(0);
     }

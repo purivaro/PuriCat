@@ -1631,7 +1631,9 @@ pub async fn dump_start(
     // Asked before the dialog, so that a dump the engine cannot make asks for no file.
     let computed = if data {
         let computed = session.computed_columns(&table).await?;
-        session.dump_page(&table, &meta, &computed, 0, 1).await?;
+        session
+            .dump_page(&table, &meta, &computed, 0, None, 1)
+            .await?;
         computed
     } else {
         Vec::new()
@@ -1696,6 +1698,7 @@ pub async fn dump_start(
             data,
             target,
             partial,
+            cursor: Default::default(),
         },
     );
     Ok(Some(DumpStarted {
@@ -1717,7 +1720,7 @@ pub async fn dump_page(
 ) -> Result<usize> {
     use puricat_core::db::dump;
     use std::io::Write;
-    let (connection_id, table, meta, computed, data, partial) = {
+    let (connection_id, table, meta, computed, data, partial, mut cursor) = {
         let dumps = state.dumps.lock().unwrap();
         let job = dumps
             .get(&token)
@@ -1729,6 +1732,7 @@ pub async fn dump_page(
             job.computed.clone(),
             job.data,
             job.partial.clone(),
+            job.cursor.clone(),
         )
     };
     if !data {
@@ -1736,8 +1740,19 @@ pub async fn dump_page(
     }
     let session = state.session(&connection_id).await?;
     let rows = session
-        .dump_page(&table, &meta, &computed, offset, limit)
+        .dump_page(
+            &table,
+            &meta,
+            &computed,
+            offset,
+            cursor.after(offset),
+            limit,
+        )
         .await?;
+    cursor.note(offset, &meta, &computed, &rows);
+    if let Some(job) = state.dumps.lock().unwrap().get_mut(&token) {
+        job.cursor = cursor;
+    }
     if rows.is_empty() {
         return Ok(0);
     }
@@ -2364,6 +2379,7 @@ pub async fn table_copy_start(
             source_id,
             target_id,
             plans: vec![plan],
+            cursors: Default::default(),
         },
     );
     Ok(TableCopyStarted {
@@ -2450,6 +2466,7 @@ pub async fn database_copy_start(
             source_id,
             target_id,
             plans: plan.tables,
+            cursors: Default::default(),
         },
     );
     Ok(DatabaseCopyStarted { token, tables })
@@ -2480,21 +2497,40 @@ pub async fn table_copy_page(
     offset: u64,
     limit: usize,
 ) -> Result<usize> {
-    let (source_id, target_id, plan) = {
+    let index = index.unwrap_or(0);
+    let (source_id, target_id, plan, mut cursor) = {
         let jobs = state.table_copies.lock().unwrap();
         let job = jobs
             .get(&token)
             .ok_or_else(|| Error::NotFound("This copy (start it again)".into()))?;
         let plan = job
             .plans
-            .get(index.unwrap_or(0))
+            .get(index)
             .ok_or_else(|| Error::Invalid("No such table in this copy".into()))?;
-        (job.source_id.clone(), job.target_id.clone(), plan.clone())
+        let cursor = job.cursors.get(&index).cloned().unwrap_or_default();
+        (
+            job.source_id.clone(),
+            job.target_id.clone(),
+            plan.clone(),
+            cursor,
+        )
     };
     let source = state.session(&source_id).await?;
     let target = state.session(&target_id).await?;
-    puricat_core::db::table_copy::copy_page(&source, &plan.source, &target, &plan, offset, limit)
-        .await
+    let read = puricat_core::db::table_copy::copy_page(
+        &source,
+        &plan.source,
+        &target,
+        &plan,
+        offset,
+        &mut cursor,
+        limit,
+    )
+    .await?;
+    if let Some(job) = state.table_copies.lock().unwrap().get_mut(&token) {
+        job.cursors.insert(index, cursor);
+    }
+    Ok(read)
 }
 
 /// The end of a table's copy: its foreign keys, indexes and triggers, each on its own.

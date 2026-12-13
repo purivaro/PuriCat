@@ -33,7 +33,7 @@ async fn all_rows(session: &Session, table: &TableRef) -> Vec<Vec<Option<String>
     let meta = session.describe_table(table).await.unwrap();
     let computed = session.computed_columns(table).await.unwrap();
     session
-        .dump_page(table, &meta, &computed, 0, dump::MAX_PAGE)
+        .dump_page(table, &meta, &computed, 0, None, dump::MAX_PAGE)
         .await
         .unwrap()
 }

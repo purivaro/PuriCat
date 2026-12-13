@@ -96,6 +96,8 @@ pub struct DumpJob {
     pub data: bool,
     pub target: std::path::PathBuf,
     pub partial: std::path::PathBuf,
+    /// Where the rows have got to: the next page starts after the last key read.
+    pub cursor: puricat_core::db::dump::Cursor,
 }
 
 /// Tables being copied: where from, where to, and what runs on the target for each (one for
@@ -104,6 +106,8 @@ pub struct TableCopyJob {
     pub source_id: String,
     pub target_id: String,
     pub plans: Vec<puricat_core::db::table_copy::Plan>,
+    /// Where each table's rows have got to, by its index in `plans`.
+    pub cursors: HashMap<usize, puricat_core::db::dump::Cursor>,
 }
 
 pub struct FileRows {

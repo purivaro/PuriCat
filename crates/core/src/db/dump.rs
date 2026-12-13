@@ -33,13 +33,118 @@ pub fn written<'a>(meta: &'a TableMeta, computed: &[String]) -> Vec<&'a ColumnMe
         .collect()
 }
 
-/// One page of rows, whole, in the order of the primary key (or of every column).
+/// Where reading a table in key order has got to: how many rows were read, and the key of
+/// the last one. The next page then starts after that key, instead of the server stepping
+/// over every row before it as `OFFSET` does, so that the last page of a large table comes
+/// as fast as the first.
+#[derive(Clone, Debug, Default)]
+pub struct Cursor {
+    read: u64,
+    key: Option<Vec<String>>,
+}
+
+impl Cursor {
+    /// The key a page at `offset` starts after: only for the page right after the last one
+    /// noted. Any other (one asked for again, or of a table without a usable key) is read at
+    /// its offset.
+    pub fn after(&self, offset: u64) -> Option<&[String]> {
+        if offset == self.read {
+            self.key.as_deref()
+        } else {
+            None
+        }
+    }
+
+    /// Note the page read at `offset`: its rows as [`page_sql`] reads `meta` (less `computed`).
+    pub fn note(
+        &mut self,
+        offset: u64,
+        meta: &TableMeta,
+        computed: &[String],
+        rows: &[Vec<Option<String>>],
+    ) {
+        self.read = offset + rows.len() as u64;
+        self.key = rows.last().and_then(|row| key_of(meta, computed, row));
+    }
+}
+
+/// The primary key's values in a row as [`page_sql`] reads it. `None` when the table has no
+/// key, a key column is not read, or a value is NULL (SQLite allows one in a key).
+fn key_of(meta: &TableMeta, computed: &[String], row: &[Option<String>]) -> Option<Vec<String>> {
+    if meta.primary_key.is_empty() {
+        return None;
+    }
+    let columns = written(meta, computed);
+    meta.primary_key
+        .iter()
+        .map(|k| {
+            let i = columns.iter().position(|c| &c.name == k)?;
+            row.get(i)?.clone()
+        })
+        .collect()
+}
+
+/// Whether the server compares a key column the way it orders it, with the column's value
+/// read back exactly: not an approximate number (its text might not round-trip, and a key a
+/// little off would skip a row), not a MySQL ENUM or SET (ordered by position, compared as
+/// text).
+fn orders_as_it_compares(engine: Engine, col: &ColumnMeta) -> bool {
+    let t = col.base_type.to_ascii_lowercase();
+    let approximate = t.contains("float") || t.contains("double") || t == "real";
+    let by_position = engine == Engine::Mysql && (t == "enum" || t == "set");
+    !approximate && !by_position
+}
+
+/// The rows after `key` in the primary key's order: `a > x`, or for a key of more columns
+/// `(a > x) OR (a = x AND b > y) OR …`, which every engine can use its key's index for.
+/// `None` when the key cannot be used so ([`orders_as_it_compares`]).
+fn after_key(engine: Engine, meta: &TableMeta, key: &[String]) -> Result<Option<String>> {
+    if key.len() != meta.primary_key.len() {
+        return Ok(None);
+    }
+    let mut pairs = Vec::with_capacity(key.len());
+    for (name, value) in meta.primary_key.iter().zip(key) {
+        let Some(col) = meta.columns.iter().find(|c| &c.name == name) else {
+            return Ok(None);
+        };
+        if !orders_as_it_compares(engine, col) {
+            return Ok(None);
+        }
+        pairs.push((
+            write::quote(engine, name)?,
+            literal(engine, col, Some(value)),
+        ));
+    }
+    let alternatives: Vec<String> = (0..pairs.len())
+        .map(|i| {
+            let mut parts: Vec<String> = pairs[..i]
+                .iter()
+                .map(|(name, value)| format!("{name} = {value}"))
+                .collect();
+            parts.push(format!("{} > {}", pairs[i].0, pairs[i].1));
+            parts.join(" AND ")
+        })
+        .collect();
+    Ok(Some(if alternatives.len() == 1 {
+        alternatives[0].clone()
+    } else {
+        alternatives
+            .iter()
+            .map(|a| format!("({a})"))
+            .collect::<Vec<_>>()
+            .join(" OR ")
+    }))
+}
+
+/// One page of rows, whole, in the order of the primary key (or of every column): after
+/// the key `after` when it is given and usable, else at `offset`.
 pub fn page_sql(
     engine: Engine,
     table: &TableRef,
     meta: &TableMeta,
     computed: &[String],
     offset: u64,
+    after: Option<&[String]>,
     limit: usize,
 ) -> Result<String> {
     if limit == 0 || limit > MAX_PAGE {
@@ -70,15 +175,32 @@ pub fn page_sql(
             .map(|i| i.to_string())
             .collect::<Vec<_>>()
     } else {
+        // By the table's own columns. In PostgreSQL a bare name in ORDER BY is the output
+        // column first, here the column read as text (`"n"::text`): numbers would be in the
+        // order of their text, and a page after a key (`"n" > 369`) would skip rows.
+        let owner = if engine == Engine::Postgres {
+            format!("{}.", write::table_name(engine, table)?)
+        } else {
+            String::new()
+        };
         meta.primary_key
             .iter()
-            .map(|k| write::quote(engine, k))
+            .map(|k| Ok(format!("{owner}{}", write::quote(engine, k)?)))
             .collect::<Result<Vec<_>>>()?
     };
+    let from = write::table_name(engine, table)?;
+    if let Some(key) = after.filter(|_| !meta.primary_key.is_empty()) {
+        if let Some(condition) = after_key(engine, meta, key)? {
+            return Ok(format!(
+                "SELECT {} FROM {from} WHERE {condition} ORDER BY {} LIMIT {limit}",
+                select.join(", "),
+                order.join(", ")
+            ));
+        }
+    }
     Ok(format!(
-        "SELECT {} FROM {} ORDER BY {} LIMIT {limit} OFFSET {offset}",
+        "SELECT {} FROM {from} ORDER BY {} LIMIT {limit} OFFSET {offset}",
         select.join(", "),
-        write::table_name(engine, table)?,
         order.join(", ")
     ))
 }
@@ -505,6 +627,126 @@ mod tests {
     }
 
     #[test]
+    fn a_page_after_a_key_starts_there() {
+        let key = |name: &str, kind: ValueKind, base: &str| ColumnMeta {
+            primary_key: true,
+            nullable: false,
+            base_type: base.into(),
+            ..col(name, kind)
+        };
+        let table = TableRef {
+            database: "d".into(),
+            schema: Some("s".into()),
+            name: "t".into(),
+        };
+        let two = TableMeta {
+            columns: vec![
+                key("shop", ValueKind::Text, "varchar"),
+                key("n", ValueKind::Number, "int"),
+                col("note", ValueKind::Text),
+            ],
+            primary_key: vec!["shop".into(), "n".into()],
+            estimated_rows: None,
+        };
+        let after = ["it's".to_string(), "7".to_string()];
+        let page = page_sql(Engine::Mysql, &table, &two, &[], 900, Some(&after), 10).unwrap();
+        assert!(
+            page.ends_with(
+                "FROM `d`.`t` WHERE (`shop` > 'it''s') OR (`shop` = 'it''s' AND `n` > 7) \
+                 ORDER BY `shop`, `n` LIMIT 10"
+            ),
+            "{page}"
+        );
+        // One column; no key given; a key of the wrong length: at the offset.
+        let one = TableMeta {
+            columns: vec![
+                key("id", ValueKind::Number, "bigint"),
+                col("v", ValueKind::Text),
+            ],
+            primary_key: vec!["id".into()],
+            estimated_rows: None,
+        };
+        // PostgreSQL orders by the table's column, not the one read as text.
+        let page = page_sql(
+            Engine::Postgres,
+            &table,
+            &one,
+            &[],
+            900,
+            Some(&["41".into()]),
+            10,
+        );
+        let page = page.unwrap();
+        assert!(
+            page.ends_with(" WHERE \"id\" > 41 ORDER BY \"s\".\"t\".\"id\" LIMIT 10"),
+            "{page}"
+        );
+        let page = page_sql(Engine::Postgres, &table, &one, &[], 900, None, 10).unwrap();
+        assert!(
+            page.ends_with("ORDER BY \"s\".\"t\".\"id\" LIMIT 10 OFFSET 900"),
+            "{page}"
+        );
+        let page = page_sql(
+            Engine::Postgres,
+            &table,
+            &two,
+            &[],
+            900,
+            Some(&after[..1]),
+            10,
+        );
+        assert!(page.unwrap().ends_with("LIMIT 10 OFFSET 900"));
+
+        // Keys that do not compare as they order are read at the offset: an approximate
+        // number, a MySQL ENUM.
+        for (engine, base) in [
+            (Engine::Mysql, "float"),
+            (Engine::Mysql, "double"),
+            (Engine::Postgres, "double precision"),
+            (Engine::Postgres, "real"),
+            (Engine::Mysql, "enum"),
+            (Engine::Mysql, "set"),
+        ] {
+            let odd = TableMeta {
+                columns: vec![key("k", ValueKind::Number, base)],
+                primary_key: vec!["k".into()],
+                estimated_rows: None,
+            };
+            let page = page_sql(engine, &table, &odd, &[], 900, Some(&["1".into()]), 10).unwrap();
+            assert!(
+                page.ends_with("OFFSET 900") && !page.contains("WHERE"),
+                "{base}: {page}"
+            );
+        }
+
+        // The cursor: the key of the last row read, for the page right after it only.
+        let rows = vec![
+            vec![Some("a".into()), Some("1".into()), None],
+            vec![Some("b".into()), Some("2".into()), Some("x".into())],
+        ];
+        let mut cursor = Cursor::default();
+        assert_eq!(cursor.after(0), None);
+        cursor.note(0, &two, &[], &rows);
+        assert_eq!(
+            cursor.after(2),
+            Some(&["b".to_string(), "2".to_string()][..])
+        );
+        assert_eq!(cursor.after(0), None, "a page asked for again");
+        cursor.note(2, &two, &[], &[]);
+        assert_eq!(cursor.after(2), None, "nothing more");
+        // A NULL in the key (SQLite allows one), or a table without a key: no key to go on.
+        cursor.note(0, &two, &[], &[vec![None, Some("1".into()), None]]);
+        assert_eq!(cursor.after(1), None);
+        let keyless = TableMeta {
+            columns: vec![col("v", ValueKind::Text)],
+            primary_key: vec![],
+            estimated_rows: None,
+        };
+        cursor.note(0, &keyless, &[], &[vec![Some("v".into())]]);
+        assert_eq!(cursor.after(1), None);
+    }
+
+    #[test]
     fn values_are_written_as_each_engine_reads_them() {
         let text = col("t", ValueKind::Text);
         let n = col("n", ValueKind::Number);
@@ -579,9 +821,9 @@ mod tests {
             "INSERT INTO \"app\".\"or\"\"ders\" (\"id\", \"name\") OVERRIDING SYSTEM VALUE VALUES\n  (1, 'n1'),\n  (2, 'n2');\n\
              INSERT INTO \"app\".\"or\"\"ders\" (\"id\", \"name\") OVERRIDING SYSTEM VALUE VALUES\n  (3, 'n3');\n"
         );
-        let page = page_sql(Engine::Postgres, &table, &meta, &computed, 10, 5).unwrap();
+        let page = page_sql(Engine::Postgres, &table, &meta, &computed, 10, None, 5).unwrap();
         assert!(
-            page.ends_with("ORDER BY \"id\" LIMIT 5 OFFSET 10"),
+            page.ends_with("ORDER BY \"app\".\"or\"\"ders\".\"id\" LIMIT 5 OFFSET 10"),
             "{page}"
         );
         assert!(
@@ -589,7 +831,16 @@ mod tests {
             "a generated column is not read: {page}"
         );
         assert!(inserts(Engine::Mysql, &table, &meta, &computed, &rows, 0).is_err());
-        assert!(page_sql(Engine::Mysql, &table, &meta, &computed, 0, MAX_PAGE + 1).is_err());
+        assert!(page_sql(
+            Engine::Mysql,
+            &table,
+            &meta,
+            &computed,
+            0,
+            None,
+            MAX_PAGE + 1
+        )
+        .is_err());
     }
 
     #[test]
