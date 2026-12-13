@@ -41,11 +41,13 @@ async fn dump_text(session: &Session, table: &TableRef, page: usize, per_insert:
         .unwrap();
     text.push_str(&dump::statements(&definition.before_rows));
     let mut offset = 0u64;
+    let mut cursor = dump::Cursor::default();
     loop {
         let rows = session
-            .dump_page(table, &meta, &computed, offset, page)
+            .dump_page(table, &meta, &computed, offset, cursor.after(offset), page)
             .await
             .unwrap();
+        cursor.note(offset, &meta, &computed, &rows);
         if rows.is_empty() {
             break;
         }
@@ -74,9 +76,45 @@ async fn all_rows(session: &Session, table: &TableRef) -> Vec<Vec<Option<String>
     let meta = session.describe_table(table).await.unwrap();
     let computed = session.computed_columns(table).await.unwrap();
     session
-        .dump_page(table, &meta, &computed, 0, dump::MAX_PAGE)
+        .dump_page(table, &meta, &computed, 0, None, dump::MAX_PAGE)
         .await
         .unwrap()
+}
+
+/// The first four rows, read with a cursor, for [`next_page_follows_the_key`].
+async fn first_page(
+    session: &Session,
+    table: &TableRef,
+) -> (dump::Cursor, Vec<Vec<Option<String>>>) {
+    let meta = session.describe_table(table).await.unwrap();
+    let computed = session.computed_columns(table).await.unwrap();
+    let mut cursor = dump::Cursor::default();
+    let first = session
+        .dump_page(table, &meta, &computed, 0, cursor.after(0), 4)
+        .await
+        .unwrap();
+    cursor.note(0, &meta, &computed, &first);
+    (cursor, first)
+}
+
+/// The next page starts right after the first page's last key, although a row was added
+/// before it meanwhile: at an offset it would start a row early, and read that one again.
+async fn next_page_follows_the_key(
+    session: &Session,
+    table: &TableRef,
+    cursor: dump::Cursor,
+    first: &[Vec<Option<String>>],
+) {
+    let meta = session.describe_table(table).await.unwrap();
+    let computed = session.computed_columns(table).await.unwrap();
+    let next = session
+        .dump_page(table, &meta, &computed, 4, cursor.after(4), 4)
+        .await
+        .unwrap();
+    let all = all_rows(session, table).await;
+    let last = all.iter().position(|r| r == first.last().unwrap()).unwrap();
+    assert_eq!(last, 4, "the row added is before the first page's rows");
+    assert_eq!(next.first(), all.get(last + 1), "the page after the key");
 }
 
 #[tokio::test]
@@ -165,6 +203,9 @@ async fn mysql_dump_loads_back_the_same_rows() {
         into.execute("INSERT INTO items (name) VALUES ('next')").await.unwrap();
         let next: (i64,) = sqlx::query_as("SELECT MAX(id) FROM items").fetch_one(&mut into).await.unwrap();
         assert_eq!(next.0, 26);
+        let (cursor, first) = first_page(&session, &ta).await;
+        conn.execute("INSERT INTO items (id, name) VALUES (-1, 'before')").await.unwrap();
+        next_page_follows_the_key(&session, &ta, cursor, &first).await;
         session.close().await;
     })
     .await;
@@ -265,6 +306,11 @@ async fn postgres_dump_loads_back_the_same_rows() {
         let unique: (Option<String>,) = sqlx::query_as("SELECT to_regclass('app.items_name_u')::text").fetch_one(&mut into).await.unwrap();
         assert_eq!(unique.0.as_deref(), Some("app.items_name_u"));
         assert_eq!((next.0, next.1, next.2), (26, 26, None));
+        let (cursor, first) = first_page(&session, &ta).await;
+        conn.execute("INSERT INTO app.items (id, name) OVERRIDING SYSTEM VALUE VALUES (-1, 'before')")
+            .await
+            .unwrap();
+        next_page_follows_the_key(&session, &ta, cursor, &first).await;
         session.close().await;
     })
     .await;
@@ -383,6 +429,11 @@ async fn sqlite_dump_loads_back_the_same_rows() {
             .await
             .unwrap();
         assert_eq!(twice.0, 25.0);
+        let (cursor, first) = first_page(&to_session, &table).await;
+        into.execute("INSERT INTO items (id, name) VALUES (-1, 'before')")
+            .await
+            .unwrap();
+        next_page_follows_the_key(&to_session, &table, cursor, &first).await;
         from_session.close().await;
         to_session.close().await;
     };

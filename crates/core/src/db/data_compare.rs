@@ -149,10 +149,13 @@ pub async fn compare(
 
     // The source's rows, each looked for in the target by its key.
     let mut offset = 0u64;
+    let mut cursor = dump::Cursor::default();
     loop {
         cancelled(stop)?;
-        let sql = dump::page_sql(engine, from, &reading, &[], offset, PAGE)?;
+        let after = cursor.after(offset);
+        let sql = dump::page_sql(engine, from, &reading, &[], offset, after, PAGE)?;
         let rows = source.read_exact(&from.database, &sql).await?;
+        cursor.note(offset, &reading, &[], &rows);
         offset += rows.len() as u64;
         if rows.is_empty() {
             break;
@@ -193,11 +196,14 @@ pub async fn compare(
 
     // The target's keys, each looked for in the source: those it lacks are only there.
     let mut offset = 0u64;
+    let mut cursor = dump::Cursor::default();
     loop {
         cancelled(stop)?;
-        let sql = dump::page_sql(engine, to, &keys_of_b, &[], offset, PAGE)?;
+        let after = cursor.after(offset);
+        let sql = dump::page_sql(engine, to, &keys_of_b, &[], offset, after, PAGE)?;
         let page_keys = target.read_exact(&to.database, &sql).await?;
         refuse_null_keys(engine, to, &page_keys)?;
+        cursor.note(offset, &keys_of_b, &[], &page_keys);
         offset += page_keys.len() as u64;
         if page_keys.is_empty() {
             break;

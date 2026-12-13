@@ -39,8 +39,9 @@ async fn copy(
         .unwrap_or_else(|e| panic!("plan of {}: {e}", table.name));
     table_copy::create(session, &plan).await.unwrap();
     let mut offset = 0u64;
+    let mut cursor = dump::Cursor::default();
     loop {
-        let read = table_copy::copy_page(session, table, session, &plan, offset, page)
+        let read = table_copy::copy_page(session, table, session, &plan, offset, &mut cursor, page)
             .await
             .unwrap();
         offset += read as u64;
@@ -56,7 +57,7 @@ async fn all_rows(session: &Session, table: &TableRef) -> Vec<Vec<Option<String>
     let meta = session.describe_table(table).await.unwrap();
     let computed = session.computed_columns(table).await.unwrap();
     session
-        .dump_page(table, &meta, &computed, 0, dump::MAX_PAGE)
+        .dump_page(table, &meta, &computed, 0, None, dump::MAX_PAGE)
         .await
         .unwrap()
 }
@@ -346,8 +347,11 @@ async fn sqlite_table_copies_into_another_file() {
                 let plan = table_copy::plan(from, &table, to, "main", true).await?;
                 table_copy::create(to, &plan).await?;
                 let mut offset = 0;
+                let mut cursor = dump::Cursor::default();
                 loop {
-                    let read = table_copy::copy_page(from, &table, to, &plan, offset, 7).await?;
+                    let read =
+                        table_copy::copy_page(from, &table, to, &plan, offset, &mut cursor, 7)
+                            .await?;
                     offset += read as u64;
                     if read < 7 {
                         break;
@@ -427,10 +431,12 @@ async fn copy_database(
     }
     for table in &plan.tables {
         let mut offset = 0u64;
+        let mut cursor = dump::Cursor::default();
         loop {
-            let read = table_copy::copy_page(from, &table.source, to, table, offset, 5)
-                .await
-                .unwrap();
+            let read =
+                table_copy::copy_page(from, &table.source, to, table, offset, &mut cursor, 5)
+                    .await
+                    .unwrap();
             offset += read as u64;
             if read < 5 {
                 break;
