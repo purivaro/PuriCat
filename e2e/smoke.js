@@ -233,6 +233,35 @@
     await click(document.querySelector('[role="tab"][aria-selected="true"] button'), "close the view's tab");
     await waitFor(() => tabInFront()?.title.startsWith("orders") && infoSection("facts"), "back on orders' structure");
 
+    // Routines and triggers: listed under the database, their text read in a dialog.
+    const routineGroup = (id) => document.querySelector(`[data-routine-group="${id}"]`);
+    const routineRows = (id) => [...(routineGroup(id)?.querySelectorAll("[data-tree-row]") ?? [])].slice(1);
+    const routineDialog = () => document.querySelector("[data-routine-dialog]");
+    await waitFor(() => routineGroup("routines") && routineGroup("triggers"), "the routines of the MySQL database", 15000);
+    const routineGroups = ["routines", "triggers"].map((id) => rowLabel(routineGroup(id).querySelector("[data-tree-row]")));
+    await click(routineGroup("routines").querySelector("[data-tree-row]"), "open Routines");
+    await waitFor(() => routineRows("routines").length === 2, "the function and the procedure");
+    const routineNames = routineRows("routines").map(rowLabel);
+    await click(routineRows("routines").find((r) => rowLabel(r).startsWith("recent_orders")), "the procedure");
+    const procedureText = await waitFor(() => routineDialog()?.querySelector("[data-routine-definition]")?.textContent, "the procedure's text", 15000);
+    if (!procedureText.includes("PROCEDURE `recent_orders`") || !procedureText.includes("LIMIT how_many")) throw new Error(`the procedure: ${procedureText}`);
+    const procedureTitle = routineDialog().querySelector("h2").textContent.trim();
+    await stage("routines", { routineGroups, routineNames, procedureTitle, procedureText: procedureText.slice(0, 120) });
+    await click(exact("[data-routine-dialog] button", "Close"), "close the procedure");
+    await waitFor(() => !routineDialog(), "the procedure's dialog closed");
+    await click(routineGroup("triggers").querySelector("[data-tree-row]"), "open Triggers");
+    await waitFor(() => routineRows("triggers").length === 1, "the trigger");
+    const triggerRow = rowLabel(routineRows("triggers")[0]);
+    await click(routineRows("triggers")[0], "the trigger");
+    const triggerText = await waitFor(() => routineDialog()?.querySelector("[data-routine-definition]")?.textContent, "the trigger's text", 15000);
+    if (!triggerText.includes("audit_log_trim") || !triggerText.includes("TRIM(NEW.message)")) throw new Error(`the trigger: ${triggerText}`);
+    await click(exact("[data-routine-dialog] button", "Close"), "close the trigger");
+    await waitFor(() => !routineDialog(), "the trigger's dialog closed");
+    // Folded again, so the tree is as the later stages expect it.
+    await click(routineGroup("routines").querySelector("[data-tree-row]"), "fold Routines");
+    await click(routineGroup("triggers").querySelector("[data-tree-row]"), "fold Triggers");
+    log.push({ stage: "routines-trigger", triggerRow, triggerText: triggerText.slice(0, 120) });
+
     await click(exact('[role="tabpanel"]:not([hidden]) [role="radio"]', "Data"), "data");
 
     // ---- browse PostgreSQL at the same time -----------------------------------------

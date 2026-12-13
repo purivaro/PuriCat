@@ -30,6 +30,7 @@ import {
   RotateCw,
   Grid2x2Plus,
   Search,
+  SquareFunction,
   SquarePen,
   Star,
   StarOff,
@@ -40,6 +41,7 @@ import {
   Unplug,
   UsersRound,
   X,
+  Zap,
 } from "lucide-react";
 import { ContextMenu } from "radix-ui";
 import { type KeyboardEvent, type ReactNode, useMemo, useState } from "react";
@@ -52,7 +54,7 @@ import { cn } from "../../lib/cn";
 import { browseOnly, fullPlace } from "../../lib/connection";
 import { arrange, COLOR_ORDER, groupNames } from "../../lib/connectionGroups";
 import { errorMessage, ipc } from "../../lib/ipc";
-import type { ConnectionView, DbObject, FlushKind, Namespace } from "../../lib/types";
+import type { ConnectionView, DbObject, FlushKind, Namespace, Routine } from "../../lib/types";
 import { type Loadable, nodeKey, sessionOf, useConnections } from "../../stores/connections";
 import { type TableTask, useUi } from "../../stores/ui";
 import { tableTabId, useWorkspace } from "../../stores/workspace";
@@ -203,7 +205,10 @@ function Objects({ connection, database, schema, depth, query }: ObjectsProps) {
   const openTable = useWorkspace((s) => s.openTable);
   const browse = browseOnly(connection.engine);
 
-  if (state?.status !== "ready" || state.items.length === 0) {
+  const routineState = useConnections((s) => s.routines[key]);
+  const routines = routineState?.status === "ready" ? routineState.items : [];
+
+  if (state?.status !== "ready" || (state.items.length === 0 && routines.length === 0)) {
     return (
       <Pending
         state={state}
@@ -318,6 +323,94 @@ function Objects({ connection, database, schema, depth, query }: ObjectsProps) {
                             </ContextMenu.Item>
                           </>
                         )}
+                      </>
+                    }
+                  />
+                );
+              })}
+          </div>
+        );
+      })}
+      <RoutineGroups connection={connection} database={database} schema={schema} groupKey={key} routines={routines} depth={depth} query={query} />
+    </>
+  );
+}
+
+const ROUTINE_ICON = { procedure: TerminalSquare, function: SquareFunction, trigger: Zap } as const;
+
+/** "Routines" (procedures and functions) and "Triggers": their text opens in a dialog. */
+function RoutineGroups({
+  connection,
+  database,
+  schema,
+  groupKey,
+  routines,
+  depth,
+  query,
+}: {
+  connection: ConnectionView;
+  database: string;
+  schema: string | null;
+  groupKey: string;
+  routines: Routine[];
+  depth: number;
+  query: string;
+}) {
+  const { t } = useTranslation();
+  const expanded = useConnections((s) => s.expanded);
+  const { toggle } = useConnections.getState();
+  const groups = [
+    { id: "routines", label: t("routines.routines"), items: routines.filter((r) => r.kind !== "trigger") },
+    { id: "triggers", label: t("routines.triggers"), items: routines.filter((r) => r.kind === "trigger") },
+  ];
+  return (
+    <>
+      {groups.map((g) => {
+        if (g.items.length === 0) return null;
+        const shown = query ? g.items.filter((r) => lower(r.name).includes(query)) : g.items;
+        if (query && shown.length === 0) return null;
+        const key = `${groupKey}#${g.id}`;
+        const open = query ? true : (expanded[key] ?? false);
+        return (
+          <div key={g.id} role="group" data-routine-group={g.id}>
+            <Row
+              depth={depth}
+              expanded={open}
+              dim
+              icon={<FolderTree className="size-3.5 text-fg-subtle" />}
+              label={
+                <>
+                  {g.label} <span className="text-fg-subtle">({g.items.length})</span>
+                </>
+              }
+              onClick={() => toggle(key, !open)}
+            />
+            {open &&
+              shown.map((r) => {
+                const Icon = ROUTINE_ICON[r.kind];
+                const show = () => useUi.getState().askRoutine({ connection, database, schema, routine: r });
+                return (
+                  <Row
+                    key={`${r.kind}:${r.id}`}
+                    depth={depth + 1}
+                    title={`${t(`routines.kind.${r.kind}`)} ${r.name}${r.arguments !== null ? `(${r.arguments})` : ""}${r.table ? ` — ${t("routines.on", { table: r.table })}` : ""}`}
+                    icon={<Icon className="size-3.5 text-fg-subtle" />}
+                    label={
+                      <span className="flex min-w-0 items-baseline gap-1.5">
+                        <span className="truncate">{r.name}</span>
+                        {r.arguments !== null && <span className="truncate font-mono text-[11px] text-fg-subtle">({r.arguments})</span>}
+                        {r.table && <span className="truncate text-[11px] text-fg-subtle">{t("routines.on", { table: r.table })}</span>}
+                      </span>
+                    }
+                    onClick={show}
+                    menu={
+                      <>
+                        <ContextMenu.Item className={menuItemClass} onSelect={show}>
+                          <FileCode2 className="size-3.5" /> {t("schema.definition")}
+                        </ContextMenu.Item>
+                        <ContextMenu.Item className={menuItemClass} onSelect={() => void clipboard.write(r.name).then(() => toast.success(t("common.copied")))}>
+                          <Copy className="size-3.5" /> {t("explorer.copyName")}
+                        </ContextMenu.Item>
                       </>
                     }
                   />

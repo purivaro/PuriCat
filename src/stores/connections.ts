@@ -4,7 +4,7 @@ import i18n from "../i18n";
 import { SQLITE_MAIN } from "../lib/connection";
 import { cleanGroup } from "../lib/connectionGroups";
 import { errorMessage, ipc, toAppError } from "../lib/ipc";
-import type { ConnectionColor, ConnectionProfile, ConnectionView, DbObject, Namespace, PasswordChange, ServerInfo } from "../lib/types";
+import type { ConnectionColor, ConnectionProfile, ConnectionView, DbObject, Namespace, PasswordChange, Routine, ServerInfo } from "../lib/types";
 import { useWorkspace } from "./workspace";
 
 export type SessionState =
@@ -49,6 +49,8 @@ interface ConnectionsState {
   databases: Record<string, Loadable<Namespace>>;
   schemas: Record<string, Loadable<Namespace>>;
   objects: Record<string, Loadable<DbObject>>;
+  /** Procedures, functions and triggers, by the same key as `objects`. */
+  routines: Record<string, Loadable<Routine>>;
   expanded: Record<string, boolean>;
   /** Groups the person folded in the explorer, by name; kept between launches. */
   foldedGroups: Record<string, boolean>;
@@ -107,6 +109,7 @@ export const useConnections = create<ConnectionsState>((set, get) => {
       databases: forget(s.databases, id),
       schemas: forget(s.schemas, id),
       objects: forget(s.objects, id),
+      routines: forget(s.routines, id),
     }));
 
   return {
@@ -116,6 +119,7 @@ export const useConnections = create<ConnectionsState>((set, get) => {
     databases: {},
     schemas: {},
     objects: {},
+    routines: {},
     expanded: {},
     foldedGroups: readFolded(),
 
@@ -227,7 +231,7 @@ export const useConnections = create<ConnectionsState>((set, get) => {
         Object.fromEntries(
           Object.entries(nodes).filter(([key]) => !(key.startsWith(prefix) && ["]", ","].includes(key[prefix.length] ?? ""))),
         );
-      set((s) => ({ schemas: keep(s.schemas), objects: keep(s.objects), expanded: keep(s.expanded) }));
+      set((s) => ({ schemas: keep(s.schemas), objects: keep(s.objects), routines: keep(s.routines), expanded: keep(s.expanded) }));
     },
 
     loadDatabases: async (id) => {
@@ -261,6 +265,12 @@ export const useConnections = create<ConnectionsState>((set, get) => {
     loadObjects: async (id, database, schema) => {
       const key = schema === null ? nodeKey.database(id, database) : nodeKey.schema(id, database, schema);
       set((s) => ({ objects: { ...s.objects, [key]: { status: "loading" } } }));
+      // Routines load beside the tables, and a failure there leaves the tables alone.
+      set((s) => ({ routines: { ...s.routines, [key]: { status: "loading" } } }));
+      void ipc
+        .listRoutines(id, database, schema)
+        .then((items) => set((s) => ({ routines: { ...s.routines, [key]: { status: "ready", items } } })))
+        .catch((e: unknown) => set((s) => ({ routines: { ...s.routines, [key]: { status: "error", message: errorMessage(e) } } })));
       try {
         const items = await ipc.listObjects(id, database, schema);
         set((s) => ({ objects: { ...s.objects, [key]: { status: "ready", items } } }));
