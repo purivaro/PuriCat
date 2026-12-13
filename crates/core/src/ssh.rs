@@ -34,23 +34,47 @@ pub fn use_known_hosts(path: PathBuf) {
 
 /// An open tunnel: `127.0.0.1:port` reaches the database. Dropping it ends `ssh`.
 pub struct Tunnel {
-    child: Child,
     pub port: u16,
-    /// What ssh said outside its debug lines, latest last.
-    said: Arc<Mutex<Vec<String>>>,
+    /// How it was opened, to open it again on the same port ([`Tunnel::heal`]).
+    ssh: SshTunnel,
+    target_host: String,
+    target_port: u16,
+    timeout: Duration,
+    /// The `ssh` process; held by one caller at a time, so that several starting it again
+    /// at once start it once.
+    live: tokio::sync::Mutex<Live>,
     /// The SSH server, and the database's address as that server sees it.
     via: String,
     to: String,
 }
 
+/// The `ssh` of a tunnel, as it is now.
+struct Live {
+    child: Child,
+    /// Its process id while it is in `running()`: taken out the moment it is found to have
+    /// ended (and so is waited for), before the id can go to another process.
+    pid: Option<u32>,
+    /// What this `ssh` said outside its debug lines, latest last.
+    said: Arc<Mutex<Vec<String>>>,
+    /// When a new `ssh` last failed to start, and why: for a while after, the same answer is
+    /// given without dialling again.
+    failed: Option<(std::time::Instant, String)>,
+}
+
+/// How long after a failed start a tunnel is not tried again: an SSH server that is down
+/// is not dialled by every click, and OpenSSH 9.8 and later shut out for a while an
+/// address that connects again and again without logging in.
+const RETRY_AFTER: Duration = Duration::from_secs(3);
+
 impl Drop for Tunnel {
     fn drop(&mut self) {
-        // The child is never waited for while the tunnel is held, so its process id cannot
+        let live = self.live.get_mut();
+        // While the id is in `running()` the child has not been waited for, so the id cannot
         // have gone to another process yet.
-        if let Some(pid) = self.child.id() {
+        if let Some(pid) = live.pid.take() {
             running().lock().unwrap().remove(&pid);
         }
-        let _ = self.child.start_kill();
+        let _ = live.child.start_kill();
     }
 }
 
@@ -223,8 +247,9 @@ impl Tunnel {
     /// the database, that is said, instead of the driver's "connection reset".
     pub(crate) async fn explain_failed_connect(&self, error: Error) -> Error {
         // ssh logs the refusal about when the driver sees the connection end.
+        let said = self.live.lock().await.said.clone();
         for _ in 0..10 {
-            let refusal = refusal(&self.said.lock().unwrap());
+            let refusal = refusal(&said.lock().unwrap());
             if let Some(why) = refusal {
                 return Error::Database(format!(
                     "The SSH server {} could not reach the database at {} ({why}). \
@@ -294,6 +319,86 @@ pub async fn open(
     timeout: Duration,
 ) -> Result<Tunnel> {
     let port = free_port()?;
+    let (child, pid, said) = start(ssh, port, target_host, target_port, timeout).await?;
+    Ok(Tunnel {
+        port,
+        ssh: ssh.clone(),
+        target_host: target_host.to_string(),
+        target_port,
+        timeout,
+        live: tokio::sync::Mutex::new(Live {
+            child,
+            pid,
+            said,
+            failed: None,
+        }),
+        via: ssh.host.clone(),
+        to: format!("{target_host}:{target_port}"),
+    })
+}
+
+impl Tunnel {
+    /// Start `ssh` again, on the same local port, when it has ended: the network dropped, the
+    /// Mac slept, the SSH server restarted. The session's connections then reach the database
+    /// as before (its pools open new ones there). Returns whether `ssh` was started again.
+    ///
+    /// Called before each use of the session, never to repeat a statement that failed: what
+    /// a statement cut off midway did is not known. Several callers at once start it once;
+    /// after a failed start the same error is given for [`RETRY_AFTER`] without dialling.
+    /// A port taken meanwhile by another program is an error, not a move to another port.
+    pub async fn heal(&self) -> Result<bool> {
+        let mut live = self.live.lock().await;
+        if let Ok(None) = live.child.try_wait() {
+            return Ok(false);
+        }
+        // Ended, and now waited for: its id may go to another process from here on.
+        if let Some(pid) = live.pid.take() {
+            running().lock().unwrap().remove(&pid);
+        }
+        if let Some((at, why)) = &live.failed {
+            if at.elapsed() < RETRY_AFTER {
+                return Err(Error::Database(why.clone()));
+            }
+        }
+        match start(
+            &self.ssh,
+            self.port,
+            &self.target_host,
+            self.target_port,
+            self.timeout,
+        )
+        .await
+        {
+            Ok((child, pid, said)) => {
+                *live = Live {
+                    child,
+                    pid,
+                    said,
+                    failed: None,
+                };
+                Ok(true)
+            }
+            Err(e) => {
+                let why = format!(
+                    "The SSH tunnel through {} closed, and could not be opened again: {e}",
+                    self.via
+                );
+                live.failed = Some((std::time::Instant::now(), why.clone()));
+                Err(Error::Database(why))
+            }
+        }
+    }
+}
+
+/// Start `ssh` forwarding `127.0.0.1:port` to `target_host:target_port`, and wait until it
+/// listens. Its process id is put in `running()`.
+async fn start(
+    ssh: &SshTunnel,
+    port: u16,
+    target_host: &str,
+    target_port: u16,
+    timeout: Duration,
+) -> Result<(Child, Option<u32>, Arc<Mutex<Vec<String>>>)> {
     let mut child = Command::new("ssh")
         .arg("-v")
         .args(options(ssh))
@@ -352,16 +457,11 @@ pub async fn open(
     .await;
     match wait {
         Ok(true) => {
-            if let Some(pid) = child.id() {
+            let pid = child.id();
+            if let Some(pid) = pid {
                 running().lock().unwrap().insert(pid);
             }
-            Ok(Tunnel {
-                child,
-                port,
-                said,
-                via: ssh.host.clone(),
-                to: format!("{target_host}:{target_port}"),
-            })
+            Ok((child, pid, said))
         }
         Ok(false) => {
             // The log may still be draining: give it a moment to deliver the last lines.

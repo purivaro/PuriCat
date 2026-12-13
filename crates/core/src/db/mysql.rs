@@ -38,7 +38,7 @@ const SPATIAL_TYPES: &[&str] = &[
 pub struct MySqlSession {
     pool: MySqlPool,
     /// The SSH tunnel the pool dials through, kept open with the session.
-    _tunnel: Option<Box<crate::ssh::Tunnel>>,
+    tunnel: Option<Box<crate::ssh::Tunnel>>,
 }
 
 impl MySqlSession {
@@ -108,7 +108,7 @@ impl MySqlSession {
             .connect_lazy_with(opts);
         Ok(MySqlSession {
             pool,
-            _tunnel: tunnel.map(Box::new),
+            tunnel: tunnel.map(Box::new),
         })
     }
 
@@ -614,6 +614,11 @@ impl MySqlSession {
 
     pub async fn open_console(&self, database: Option<&str>) -> Result<Console> {
         Console::mysql(&self.pool, database).await
+    }
+
+    /// The SSH tunnel the session reaches its server through, if any.
+    pub(crate) fn tunnel(&self) -> Option<&crate::ssh::Tunnel> {
+        self.tunnel.as_deref()
     }
 
     pub async fn close(&self) {

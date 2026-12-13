@@ -51,7 +51,7 @@ pub struct SqlServerSession {
     idle: Mutex<Vec<Conn>>,
     permits: Semaphore,
     /// The SSH tunnel the connections dial through, kept open with the session.
-    _tunnel: Option<Box<crate::ssh::Tunnel>>,
+    tunnel: Option<Box<crate::ssh::Tunnel>>,
 }
 
 /// One connection taken from the session; back to the idle list when dropped, unless the
@@ -108,7 +108,7 @@ impl SqlServerSession {
             tls: profile.tls,
             idle: Mutex::new(vec![first]),
             permits: Semaphore::new(MAX_CONNECTIONS),
-            _tunnel: tunnel.map(Box::new),
+            tunnel: tunnel.map(Box::new),
         };
         let (version, major) = session.product_version().await?;
         if major < MIN_MAJOR {
@@ -492,6 +492,19 @@ impl SqlServerSession {
             .ok_or_else(|| {
                 Error::Database("The server did not answer the count with a number".into())
             })
+    }
+
+    /// The SSH tunnel the session reaches its server through, if any.
+    pub(crate) fn tunnel(&self) -> Option<&crate::ssh::Tunnel> {
+        self.tunnel.as_deref()
+    }
+
+    /// Let go of the idle connections: they went through an `ssh` that has ended, and are
+    /// used without being tried first.
+    pub(crate) fn forget_idle(&self) {
+        if let Ok(mut idle) = self.idle.lock() {
+            idle.clear();
+        }
     }
 
     pub async fn close(&self) {
