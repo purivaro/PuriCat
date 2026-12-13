@@ -35,6 +35,7 @@ import { CellDialog } from "./CellDialog";
 import { DataGrid, rangeOf, type Selection } from "./DataGrid";
 import { sameFilters } from "./filter";
 import { FilterBar } from "./FilterBar";
+import { FormView } from "./FormView";
 import { StructureView } from "./TableInfo";
 import {
   addRows,
@@ -48,6 +49,7 @@ import {
   NO_HISTORY,
   type Pending,
   record,
+  rowCount,
   redo,
   setCells,
   setDeleted,
@@ -80,7 +82,7 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
   const session = useConnections((s) => sessionOf(s.sessions, tab.connectionId));
   const connected = session.status === "connected";
 
-  const [view, setView] = useState<"data" | "structure">("data");
+  const [view, setView] = useState<"data" | "form" | "structure">("data");
   const [limit, setLimit] = useState(200);
   const [offset, setOffset] = useState(0);
   const [sort, setSort] = useState<SortSpec | null>(null);
@@ -333,7 +335,8 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
     );
     const r = page.rows.length + pending.inserts.length;
     setSelection({ anchor: { r, c: first }, focus: { r, c: first } });
-    setView("data");
+    // The new row is shown where the person is: the grid, or the form.
+    setView((v) => (v === "structure" ? "data" : v));
   };
   const toggleDelete = () => {
     if (!page || selectedRows.length === 0) return;
@@ -489,6 +492,16 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
           </div>
         ) : view === "structure" ? (
           <StructureView page={page} connectionId={tab.connectionId} table={tab.table} objectKind={tab.objectKind} />
+        ) : view === "form" && rowCount(page, pending) > 0 ? (
+          <FormView
+            page={page}
+            pending={pending}
+            editable={editable && !saving}
+            onChange={commit}
+            selection={selection}
+            onSelect={setSelection}
+            onInspect={setInspect}
+          />
         ) : (
           <>
             <DataGrid
@@ -583,6 +596,7 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
           onChange={setView}
           options={[
             { value: "data", label: t("table.data") },
+            { value: "form", label: t("table.form") },
             { value: "structure", label: t("table.structure") },
           ]}
         />
@@ -711,7 +725,7 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
           }}
         />
       )}
-      {page && loaded && view === "data" && (
+      {page && loaded && view !== "structure" && (
         <CellDialog
           cell={inspect}
           onClose={() => setInspect(null)}
