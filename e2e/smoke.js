@@ -489,6 +489,58 @@
       if (failed) throw new Error(`scratch statement ${failed.status}: ${JSON.stringify(failed).slice(0, 300)}`);
       return outcome;
     };
+    // ---- a page that is slow to come: Stop ends its read on the server --------------------
+    // A view whose rows after the 150th each wait 30 s: a page of 100 comes at once, one of
+    // 200 (the default) or the second page of 100 does not.
+    await scratchSql(
+      "CREATE VIEW e2e_slow AS WITH RECURSIVE c(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM c WHERE n < 300) SELECT n, IF(n > 150, SLEEP(30), 0) AS waited FROM c",
+    );
+    await dbMenu("Demo MySQL", "puricat_e2e", "Refresh");
+    // The Views group is closed: opened for this stage, and closed again after it.
+    const mysqlViews = () => {
+      const rows = all("[data-tree-row]");
+      return rows.slice(rows.indexOf(treeRow("Demo MySQL")) + 1).find((r) => rowLabel(r).startsWith("Views ("));
+    };
+    await click(await waitFor(mysqlViews, "MySQL's views group"), "open the views group");
+    await click(await waitFor(() => dbRowOf("Demo MySQL", "e2e_slow"), "the slow view in the explorer"), "open the slow view");
+    const loadStop = () => document.querySelector(`${panelSel} [data-load-stop]`);
+    const loadStopped = () => document.querySelector(`${panelSel} [data-load-stopped]`);
+    const stoppedText = () => loadStopped()?.parentElement.textContent.replace(/\s+/g, " ").trim();
+    // Whether the server still runs a read of the view, a moment after Stop.
+    const stillReading = async () => {
+      let n = -1;
+      for (let i = 0; i < 30 && n !== 0; i++) {
+        if (i > 0) await sleep(100);
+        n = Number((await scratchSql("SELECT COUNT(*) FROM information_schema.PROCESSLIST WHERE ID <> CONNECTION_ID() AND INFO LIKE '%e2e_slow%'")).statements[0].results[0].rows[0][0]);
+      }
+      return n;
+    };
+    // The first page: Stop beside "Loading…", then what happened and what can be done
+    await click(await waitFor(loadStop, "Stop beside the first page's Loading…", 10000), "stop the first page");
+    await waitFor(loadStopped, "the stopped state", 10000);
+    const firstStop = { text: stoppedText(), running: await stillReading() };
+    if (!firstStop.text.startsWith("Loading stopped") || !firstStop.text.includes("Try again") || firstStop.running !== 0) {
+      throw new Error(`the first page stopped: ${JSON.stringify(firstStop)}`);
+    }
+    await stage("table-load-stopped", firstStop);
+    // A page on screen while the next one is slow: Stop in the status bar
+    const pageSize = document.querySelector(`${panelSel} select[aria-label="Rows per page"]`);
+    Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(pageSize, "100");
+    pageSize.dispatchEvent(new Event("change", { bubbles: true }));
+    await waitFor(() => !loadStopped() && footer()?.includes("Rows 1–100"), "the first 100 rows, at once", 15000);
+    await click(document.querySelector(`${panelSel} button[aria-label="Next page"]`), "the next page, which is slow");
+    const slowFooter = await waitFor(() => loadStop() && footer(), "Stop in the status bar", 10000);
+    await stage("table-load-slow", { slowFooter });
+    await click(loadStop(), "stop the next page");
+    await waitFor(loadStopped, "stopped again", 10000);
+    const nextStop = { slowFooter, running: await stillReading() };
+    if (!/^Loading the rows…\s*Stop$/.test(slowFooter) || nextStop.running !== 0) throw new Error(`the next page stopped: ${JSON.stringify(nextStop)}`);
+    log.push({ stage: "table-load-stop-next", ...nextStop });
+    await click(document.querySelector('[role="tab"][aria-selected="true"] button'), "close the slow view's tab");
+    await scratchSql("DROP VIEW e2e_slow");
+    await click(mysqlViews(), "close the views group again");
+    await waitFor(() => mysqlViews().getAttribute("aria-expanded") === "false", "the views group closed");
+
     await scratchSql("CREATE TABLE e2e_scratch (id INT PRIMARY KEY AUTO_INCREMENT, note VARCHAR(40) NOT NULL); INSERT INTO e2e_scratch (note) VALUES ('หนึ่ง'), ('two')");
     await dbMenu("Demo MySQL", "puricat_e2e", "Refresh");
 

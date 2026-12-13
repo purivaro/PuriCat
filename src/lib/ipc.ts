@@ -122,8 +122,13 @@ export const ipc = {
   listSchemas: (id: string, database: string) => invoke<Namespace[]>("list_schemas", { id, database }),
   listObjects: (id: string, database: string, schema: string | null) =>
     invoke<DbObject[]>("list_objects", { id, database, schema }),
-  fetchRows: (id: string, table: TableRef, page: { offset: number; limit: number; sort: SortSpec | null; filters: RowFilter[]; matchAny: boolean }) =>
-    invoke<RowPage>("fetch_rows", { id, table, page }),
+  /** One page; with a `job`, `cancelJob(job)` stops the read on the server (the call then fails with `conflict`). */
+  fetchRows: (
+    id: string,
+    table: TableRef,
+    page: { offset: number; limit: number; sort: SortSpec | null; filters: RowFilter[]; matchAny: boolean },
+    job?: string,
+  ) => invoke<RowPage>("fetch_rows", { id, table, page, job: job ?? null }),
   /** Counts on the server; `cancelJob(job)` interrupts it (the call then fails with `conflict`). */
   countRows: (id: string, table: TableRef, filters: RowFilter[], matchAny: boolean, job: string) =>
     invoke<RowCount>("count_rows", { id, table, filters, matchAny, job }),

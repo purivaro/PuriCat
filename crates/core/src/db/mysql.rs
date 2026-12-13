@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use sqlx::mysql::{MySqlConnectOptions, MySqlPool, MySqlPoolOptions, MySqlRow, MySqlSslMode};
@@ -253,18 +254,36 @@ impl MySqlSession {
         filter: &Where,
         order: &Order,
         req: &PageRequest,
+        stop: &AtomicBool,
     ) -> Result<Vec<Vec<Option<String>>>> {
         let sql = page_sql(table, meta, filter, order)?;
         let mut query = sqlx::query(&sql);
         for param in &filter.params {
             query = query.bind(param);
         }
-        let rows = query
-            .bind(req.limit as u64 + 1)
-            .bind(req.offset)
-            .fetch_all(&self.pool)
+        let query = query.bind(req.limit as u64 + 1).bind(req.offset);
+        let mut conn = self.pool.acquire().await.map_err(Error::database)?;
+        // What a cancel names: the server's number for this connection.
+        let id: u64 = sqlx::query_scalar("SELECT CONNECTION_ID()")
+            .fetch_one(&mut *conn)
             .await
             .map_err(Error::database)?;
+        if stop.load(Ordering::Relaxed) {
+            return Err(super::cancelled());
+        }
+        let read = {
+            let work = query.fetch_all(&mut *conn);
+            tokio::pin!(work);
+            super::unless_stopped(work.as_mut(), stop).await
+        };
+        let Some(rows) = read else {
+            // Stopped from another connection, while this one is still held; it is then
+            // closed, never pooled, so a late cancel cannot meet another statement on it.
+            conn.close_on_drop();
+            let _ = self.pool.execute(format!("KILL QUERY {id}").as_str()).await;
+            return Err(super::cancelled());
+        };
+        let rows = rows.map_err(Error::database)?;
         let width = meta.columns.len();
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {

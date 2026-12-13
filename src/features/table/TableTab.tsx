@@ -2,6 +2,7 @@ import {
   ChevronLeft,
   ChevronRight,
   CircleAlert,
+  CircleStop,
   ClipboardPaste,
   Eye,
   Funnel,
@@ -74,7 +75,12 @@ type Load =
   | { status: "idle" }
   | { status: "loading" }
   | { status: "error"; message: string }
+  /** The user stopped the read on the server before the rows arrived. */
+  | { status: "stopped" }
   | { status: "ready" };
+
+/** How long a page may take before the tab offers to stop it. */
+const SLOW_LOAD_MS = 400;
 
 export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }) {
   const { t, i18n } = useTranslation();
@@ -103,6 +109,8 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
   // The table was changed outside this tab (emptied from the explorer's menu).
   const outside = useWorkspace((s) => s.reloads[tab.id] ?? 0);
   const request = useRef(0);
+  // The read on the server that `Stop` and a newer request interrupt, while it runs.
+  const pageJob = useRef<string | null>(null);
 
   // Staged edits for the loaded page, with undo history. Nothing reaches the database until Save.
   const [history, setHistory] = useState(NO_HISTORY);
@@ -121,10 +129,13 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
   useEffect(() => {
     if (!wanted) return;
     const id = ++request.current;
+    const job = crypto.randomUUID();
+    pageJob.current = job;
     setLoad({ status: "loading" });
     ipc
-      .fetchRows(tab.connectionId, tab.table, { offset, limit, sort, filters, matchAny })
+      .fetchRows(tab.connectionId, tab.table, { offset, limit, sort, filters, matchAny }, job)
       .then((rows) => {
+        if (pageJob.current === job) pageJob.current = null;
         if (id !== request.current) return; // a newer request superseded this one
         setPage(rows);
         setFull({});
@@ -137,11 +148,24 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
         setLoad({ status: "ready" });
       })
       .catch((e: unknown) => {
-        if (id === request.current) setLoad({ status: "error", message: errorMessage(e) });
+        if (pageJob.current === job) pageJob.current = null;
+        if (id !== request.current) return;
+        setLoad(toAppError(e).kind === "conflict" ? { status: "stopped" } : { status: "error", message: errorMessage(e) });
       });
+    return () => {
+      // A newer request, or the tab closing: the rows this one reads will not be shown,
+      // so the server can stop reading them.
+      if (pageJob.current === job) {
+        pageJob.current = null;
+        void ipc.cancelJob(job);
+      }
+    };
     // `page` is intentionally not a dependency: it only gates the first load.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [wanted, tab.connectionId, tab.table, offset, limit, sort, filters, matchAny, reloads, outside]);
+  const stopLoad = () => {
+    if (pageJob.current) void ipc.cancelJob(pageJob.current);
+  };
 
   // A closed session invalidates what is on screen.
   useEffect(() => {
@@ -319,6 +343,14 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
   const kindLabel = t(isTable ? "table.tableKind" : `table.${tab.objectKind}`);
   const path = [tab.table.database, tab.table.schema, tab.table.name].filter(Boolean);
   const busy = load.status === "loading";
+  // Stop is offered once a load has taken a while, so a quick one does not flicker.
+  const [slow, setSlow] = useState(false);
+  useEffect(() => {
+    setSlow(false);
+    if (!busy) return;
+    const timer = setTimeout(() => setSlow(true), SLOW_LOAD_MS);
+    return () => clearTimeout(timer);
+  }, [busy]);
   const locked = dirty || saving;
   const lockTitle = (label: string) => (dirty ? t("table.dirtyLocked") : label);
 
@@ -486,9 +518,31 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
               </div>
             }
           />
+        ) : load.status === "stopped" ? (
+          <StateMessage
+            icon={<CircleStop className="size-5" />}
+            title={t("table.loadStopped")}
+            body={t("table.loadStoppedBody")}
+            action={
+              <div data-load-stopped className="flex items-center gap-2">
+                <Button icon={<RefreshCw className="size-3.5" />} onClick={refresh}>
+                  {t("common.retry")}
+                </Button>
+                {sort && <Button onClick={() => changeSort(null)}>{t("table.clearSort")}</Button>}
+                {filters.length > 0 && <Button onClick={() => changeFilters([])}>{t("filter.clear")}</Button>}
+              </div>
+            }
+          />
         ) : !page ? (
-          <div className="flex h-full items-center justify-center gap-2 text-fg-muted">
-            <Spinner /> {t("common.loading")}
+          <div className="flex h-full flex-col items-center justify-center gap-3 text-fg-muted">
+            <span className="flex items-center gap-2">
+              <Spinner /> {t("common.loading")}
+            </span>
+            {busy && slow && (
+              <Button size="sm" data-load-stop icon={<CircleStop className="size-3.5" />} onClick={stopLoad}>
+                {t("table.stopLoading")}
+              </Button>
+            )}
           </div>
         ) : view === "structure" ? (
           <StructureView page={page} connectionId={tab.connectionId} table={tab.table} objectKind={tab.objectKind} />
@@ -602,7 +656,20 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
         />
 
         <div data-table-status className="flex min-w-0 flex-1 items-center gap-2 truncate text-xs text-fg-muted">
-          {page && (
+          {/* The rows below are the last page's while the next one is slow to come. */}
+          {page && busy && slow ? (
+            <span className="flex shrink-0 items-center gap-1.5">
+              <Spinner className="size-3" /> {t("table.loadingPage")}
+              <button
+                type="button"
+                data-load-stop
+                className="rounded-md px-1.5 py-0.5 font-medium text-fg hover:bg-sunken"
+                onClick={stopLoad}
+              >
+                {t("table.stopLoading")}
+              </button>
+            </span>
+          ) : page && load.status !== "stopped" && (
             <>
               <span className="shrink-0 font-medium text-fg tabular-nums">
                 {page.rows.length === 0

@@ -429,6 +429,7 @@ impl SqlServerSession {
         filter: &Where,
         order: &Order,
         req: &PageRequest,
+        stop: &AtomicBool,
     ) -> Result<Vec<Vec<Option<String>>>> {
         let sql = page_sql(table, meta, filter, order)?;
         let offset = req.offset as i64;
@@ -437,7 +438,40 @@ impl SqlServerSession {
         let mut params: Vec<&dyn ToSql> = filter.params.iter().map(|v| v as &dyn ToSql).collect();
         params.push(&offset);
         params.push(&fetch);
-        self.rows(&sql, &params).await
+        self.rows_until_stopped(&sql, &params, stop).await
+    }
+
+    /// [`rows`](Self::rows), which setting `stop` cancels on the server: the call then
+    /// fails with `Conflict`.
+    async fn rows_until_stopped(
+        &self,
+        sql: &str,
+        params: &[&dyn ToSql],
+        stop: &AtomicBool,
+    ) -> Result<Vec<Vec<Option<String>>>> {
+        let mut lease = self.lease().await?;
+        if stop.load(Ordering::Relaxed) {
+            return Err(super::cancelled());
+        }
+        let answer = {
+            let reading = read_rows(lease.conn(), sql, params);
+            tokio::pin!(reading);
+            super::unless_stopped(reading.as_mut(), stop).await
+        };
+        match answer {
+            // The request is still running on the server: tell it to stop, and wait for it.
+            None => {
+                if lease.conn().cancel_query().await.is_err() {
+                    lease.broken = true;
+                }
+                Err(super::cancelled())
+            }
+            Some(Err(e)) => {
+                lease.broken = below_sql(&e);
+                Err(error(e))
+            }
+            Some(Ok(rows)) => Ok(rows),
+        }
     }
 
     /// The rows of a table that pass `filter` (every row, without one), counted by the
@@ -449,42 +483,15 @@ impl SqlServerSession {
             filter.sql
         );
         let params: Vec<&dyn ToSql> = filter.params.iter().map(|v| v as &dyn ToSql).collect();
-        let mut lease = self.lease().await?;
-        let answer = {
-            let counting = read_rows(lease.conn(), &sql, &params);
-            tokio::pin!(counting);
-            loop {
-                tokio::select! {
-                    answer = &mut counting => break Some(answer),
-                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                        if stop.load(Ordering::Relaxed) {
-                            break None;
-                        }
-                    }
-                }
-            }
-        };
-        match answer {
-            // The request is still running on the server: tell it to stop, and wait for it.
-            None => {
-                if lease.conn().cancel_query().await.is_err() {
-                    lease.broken = true;
-                }
-                Err(Error::Conflict("Cancelled".into()))
-            }
-            Some(Err(e)) => {
-                lease.broken = below_sql(&e);
-                Err(error(e))
-            }
-            Some(Ok(rows)) => rows
-                .into_iter()
-                .next()
-                .and_then(|r| r.into_iter().next().flatten())
-                .and_then(|n| n.parse().ok())
-                .ok_or_else(|| {
-                    Error::Database("The server did not answer the count with a number".into())
-                }),
-        }
+        self.rows_until_stopped(&sql, &params, stop)
+            .await?
+            .into_iter()
+            .next()
+            .and_then(|r| r.into_iter().next().flatten())
+            .and_then(|n| n.parse().ok())
+            .ok_or_else(|| {
+                Error::Database("The server did not answer the count with a number".into())
+            })
     }
 
     pub async fn close(&self) {

@@ -391,7 +391,7 @@ fn decode_sqlite(row: &sqlx::sqlite::SqliteRow, i: usize, _: &ResultColumn) -> O
 }
 
 /// How many steps of SQLite's virtual machine pass between two looks at the stop flag.
-const SQLITE_STEPS_PER_CHECK: i32 = 1000;
+pub(crate) const SQLITE_STEPS_PER_CHECK: i32 = 1000;
 
 impl Console {
     /// A connection of its own to the file. Not taken from the session's pool: a query

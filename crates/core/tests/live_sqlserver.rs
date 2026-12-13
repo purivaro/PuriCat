@@ -1213,8 +1213,8 @@ async fn table_information_from_the_catalogue() {
     run(&mut a, &format!("DROP LOGIN [{reader}]")).await;
 }
 
-/// A count waits on a row another connection holds; stopping it cancels it on the server,
-/// and the connection it ran on is used again with nothing of the cancelled count left in it.
+/// A count, then a page, waits on a row another connection holds; stopping each cancels it
+/// on the server, and the connection it ran on is used again with nothing of it left in it.
 #[tokio::test]
 async fn a_cancelled_count_leaves_its_connection_clean() {
     let Some(t) = target() else {
@@ -1244,6 +1244,27 @@ async fn a_cancelled_count_leaves_its_connection_clean() {
         matches!(cancelled, Err(Error::Conflict(_))),
         "{:?}",
         cancelled.map(|c| c.count)
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "took {:?}",
+        started.elapsed()
+    );
+    // A page waits on the same row, and is stopped the same way.
+    let stop = Arc::new(AtomicBool::new(false));
+    let flag = stop.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        flag.store(true, Ordering::Relaxed);
+    });
+    let started = Instant::now();
+    let stopped = session
+        .fetch_rows_until_stopped(&events, &page(0, 10), &stop)
+        .await;
+    assert!(
+        matches!(stopped, Err(Error::Conflict(_))),
+        "{:?}",
+        stopped.map(|p| p.rows.len())
     );
     assert!(
         started.elapsed() < Duration::from_secs(5),
