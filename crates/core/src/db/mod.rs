@@ -1398,6 +1398,18 @@ impl Session {
 
     /// Read one page of a table. Read-only by construction: only `SELECT` is issued.
     pub async fn fetch_rows(&self, table: &TableRef, req: &PageRequest) -> Result<RowPage> {
+        let never = std::sync::atomic::AtomicBool::new(false);
+        self.fetch_rows_until_stopped(table, req, &never).await
+    }
+
+    /// [`Session::fetch_rows`], which setting `stop` interrupts on the server: the read then
+    /// fails with `Conflict`, whatever the server answered.
+    pub async fn fetch_rows_until_stopped(
+        &self,
+        table: &TableRef,
+        req: &PageRequest,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<RowPage> {
         if req.limit == 0 || req.limit > MAX_PAGE_SIZE {
             return Err(Error::Invalid(format!(
                 "Page size must be between 1 and {MAX_PAGE_SIZE}"
@@ -1411,10 +1423,22 @@ impl Session {
         let order = resolve_order(&meta, req.sort.as_ref())?;
         let filter = filter::where_clause(self.engine(), &meta, &req.filters, req.match_any)?;
         let raw = match self {
-            Session::MySql(s) => s.select_page(table, &meta, &filter, &order, req).await?,
-            Session::Postgres(s) => s.select_page(table, &meta, &filter, &order, req).await?,
-            Session::Sqlite(s) => s.select_page(table, &meta, &filter, &order, req).await?,
-            Session::SqlServer(s) => s.select_page(table, &meta, &filter, &order, req).await?,
+            Session::MySql(s) => {
+                s.select_page(table, &meta, &filter, &order, req, stop)
+                    .await?
+            }
+            Session::Postgres(s) => {
+                s.select_page(table, &meta, &filter, &order, req, stop)
+                    .await?
+            }
+            Session::Sqlite(s) => {
+                s.select_page(table, &meta, &filter, &order, req, stop)
+                    .await?
+            }
+            Session::SqlServer(s) => {
+                s.select_page(table, &meta, &filter, &order, req, stop)
+                    .await?
+            }
         };
         Ok(finish_page(meta, raw, order, req, started))
     }
@@ -2070,6 +2094,29 @@ pub(crate) type Order = Vec<(String, bool)>;
 
 /// A caller-chosen sort column must exist; otherwise page by primary key so that
 /// OFFSET paging is stable. Without either, the order is the server's.
+/// Polls `work` until it ends (`Some`) or `stop` is set (`None`: `work` has not ended, and
+/// the caller tells the server to stop it). The flag is looked at every 100 ms.
+pub(crate) async fn unless_stopped<F: std::future::Future>(
+    mut work: std::pin::Pin<&mut F>,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Option<F::Output> {
+    loop {
+        tokio::select! {
+            out = &mut work => return Some(out),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(100)) => {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// How a read that was stopped ends, as a stopped count does.
+pub(crate) fn cancelled() -> Error {
+    Error::Conflict("Cancelled".into())
+}
+
 fn resolve_order(meta: &TableMeta, sort: Option<&SortSpec>) -> Result<Order> {
     let mut order: Order = Vec::new();
     if let Some(sort) = sort {

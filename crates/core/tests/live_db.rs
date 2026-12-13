@@ -356,6 +356,44 @@ async fn count_is_stopped(session: &Session, items: &TableRef) {
     );
 }
 
+/// A page that cannot arrive (the caller made sure of that) is stopped on the server and
+/// reported as cancelled, promptly. A stop asked before the read starts ends it too.
+async fn page_is_stopped(session: &Session, table: &TableRef, req: &PageRequest) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let later = stop.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        later.store(true, Ordering::Relaxed);
+    });
+    let started = std::time::Instant::now();
+    let outcome = session.fetch_rows_until_stopped(table, req, &stop).await;
+    assert!(
+        matches!(outcome, Err(Error::Conflict(_))),
+        "{:?}",
+        outcome.map(|p| p.rows.len())
+    );
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    let asked = AtomicBool::new(true);
+    assert!(matches!(
+        session.fetch_rows_until_stopped(table, req, &asked).await,
+        Err(Error::Conflict(_))
+    ));
+}
+
+/// Every connection of the pool reads a page as usual: none kept anything of a stopped read.
+async fn pages_read_after_a_stop(session: &Session, table: &TableRef) {
+    let first = page(0, 10, None);
+    let reads = (0..8).map(|_| session.fetch_rows(table, &first));
+    for read in futures_util::future::join_all(reads).await {
+        assert!(!read.unwrap().rows.is_empty());
+    }
+}
+
 /// One cell read in full, by the row's primary key: what a page shows shortened.
 async fn full_cell_checks(session: &Session, items: &TableRef, keyless: &TableRef) {
     let key = |id: &str| -> Vec<puricat_core::db::write::CellValue> {
@@ -608,7 +646,26 @@ async fn mysql_body(t: Target, db: String) {
     count_checks(&session, &items).await;
     admin.execute("LOCK TABLES items WRITE").await.unwrap();
     count_is_stopped(&session, &items).await;
+    page_is_stopped(&session, &items, &page(0, 10, None)).await;
+    // Nothing is left waiting on the server: the page's statement was killed, not dropped.
+    let mut waiting = -1i64;
+    for _ in 0..30 {
+        let (n,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(*) FROM information_schema.PROCESSLIST
+             WHERE ID <> CONNECTION_ID() AND INFO LIKE 'SELECT%items%'",
+        )
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+        waiting = n;
+        if n == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(waiting, 0, "a stopped read still runs on the server");
     admin.execute("UNLOCK TABLES").await.unwrap();
+    pages_read_after_a_stop(&session, &items).await;
     // MySQL only: the grid shows 1 and 0 for TINYINT(1) and a number for BIT.
     assert_eq!(
         names(
@@ -906,6 +963,25 @@ async fn postgres_body(t: Target, db: String) {
         ..items.clone()
     };
     count_is_stopped(&session, &endless).await;
+    // Sorted, the page needs every row of the view first.
+    page_is_stopped(&session, &endless, &page(0, 10, Some(("x", false)))).await;
+    let mut running = -1i64;
+    for _ in 0..30 {
+        let (n,): (i64,) = sqlx::query_as(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE pid <> pg_backend_pid() AND state = 'active' AND query LIKE '%endless%'",
+        )
+        .fetch_one(&mut admin)
+        .await
+        .unwrap();
+        running = n;
+        if n == 0 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(running, 0, "a stopped read still runs on the server");
+    pages_read_after_a_stop(&session, &items).await;
     admin.execute("DROP VIEW shop.endless").await.unwrap();
     // PostgreSQL only: equality on text is case-sensitive, and types of its own
     // (uuid, enum, array) are compared as the text the grid shows.

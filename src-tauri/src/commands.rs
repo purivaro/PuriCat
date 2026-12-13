@@ -274,14 +274,24 @@ pub async fn describe_table(
     state.session(&id).await?.describe_table(&table).await
 }
 
+/// One page of a table. With a `job`, `cancel_job` stops the read on the server.
 #[tauri::command]
 pub async fn fetch_rows(
     state: State<'_, AppState>,
     id: String,
     table: TableRef,
     page: PageRequest,
+    job: Option<String>,
 ) -> Result<RowPage> {
-    state.session(&id).await?.fetch_rows(&table, &page).await
+    let session = state.session(&id).await?;
+    let Some(job) = job else {
+        return session.fetch_rows(&table, &page).await;
+    };
+    let stop = Arc::new(AtomicBool::new(false));
+    state.jobs.lock().unwrap().insert(job.clone(), stop.clone());
+    let result = session.fetch_rows_until_stopped(&table, &page, &stop).await;
+    state.jobs.lock().unwrap().remove(&job);
+    result
 }
 
 /// Count the rows of a table that pass the filter: every row is read on the server, so this

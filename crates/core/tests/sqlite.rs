@@ -1645,6 +1645,60 @@ async fn rows_are_counted_exactly_and_a_count_can_be_stopped() {
     session.close().await;
 }
 
+/// A page that would never arrive is stopped, and nothing of the stop stays on the pool's
+/// connections: each reads the next page as usual, a page long enough for SQLite to look at
+/// the stop flag while it reads.
+#[tokio::test]
+async fn a_page_that_takes_too_long_can_be_stopped() {
+    let scratch = Scratch::new(&format!(
+        "{FIXTURE}\nCREATE VIEW endless AS {ENDLESS} SELECT x FROM c;
+         CREATE VIEW many AS WITH RECURSIVE c(x) AS
+           (SELECT 1 UNION ALL SELECT x + 1 FROM c WHERE x < 5000) SELECT x FROM c;"
+    ))
+    .await;
+    let session = open(&scratch).await;
+    // Sorted, the page needs every row of the view first.
+    let sorted: puricat_core::db::PageRequest = serde_json::from_value(json!({
+        "offset": 0, "limit": 10, "sort": { "column": "x", "descending": false }
+    }))
+    .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let later = stop.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        later.store(true, Ordering::Relaxed);
+    });
+    let started = Instant::now();
+    let outcome = session
+        .fetch_rows_until_stopped(&table("endless"), &sorted, &stop)
+        .await;
+    assert!(
+        matches!(outcome, Err(Error::Conflict(_))),
+        "{:?}",
+        outcome.map(|p| p.rows.len())
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    // First reads that set no handler of their own, as most reads on the pool: they would
+    // meet one a stopped page had left behind. (A page replaces any handler with its own.)
+    let many = table("many");
+    let reads = (0..8)
+        .map(|_| session.read_exact(&many.database, "SELECT x FROM many ORDER BY x DESC LIMIT 1"));
+    for read in futures_util::future::join_all(reads).await {
+        assert_eq!(read.unwrap(), [[Some("5000".to_string())]]);
+    }
+    let reads = (0..8).map(|_| session.fetch_rows(&many, &sorted));
+    for read in futures_util::future::join_all(reads).await {
+        let page = read.unwrap();
+        assert_eq!(page.rows.len(), 10);
+        assert_eq!(page.rows[0][0].as_deref(), Some("1"));
+    }
+    session.close().await;
+}
+
 /// The table menu: the definition as the file keeps it, then rename, empty and drop.
 #[tokio::test]
 async fn table_menu() {

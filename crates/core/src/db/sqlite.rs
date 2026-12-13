@@ -15,12 +15,14 @@
 //!   for as long as the connection timeout, and then reported.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions, SqliteRow};
 use sqlx::Row;
 
-use super::console::Console;
+use super::console::{Console, SQLITE_STEPS_PER_CHECK};
 use super::filter::Where;
 use super::smart::UniqueKey;
 use super::write::{self, Statement};
@@ -225,18 +227,55 @@ impl SqliteSession {
         filter: &Where,
         order: &Order,
         req: &PageRequest,
+        stop: &AtomicBool,
     ) -> Result<Vec<Vec<Option<String>>>> {
         let sql = page_sql(table, meta, filter, order)?;
         let mut query = sqlx::query(&sql);
         for param in &filter.params {
             query = query.bind(param);
         }
-        let rows = query
-            .bind(req.limit as i64 + 1)
-            .bind(req.offset as i64)
-            .fetch_all(&self.pool)
-            .await
-            .map_err(Error::database)?;
+        let query = query.bind(req.limit as i64 + 1).bind(req.offset as i64);
+        let mut conn = self.pool.acquire().await.map_err(Error::database)?;
+        if stop.load(Ordering::Relaxed) {
+            return Err(super::cancelled());
+        }
+        // SQLite runs the statement in this process: it looks at this flag every few hundred
+        // steps and gives up when it is set.
+        let interrupt = Arc::new(AtomicBool::new(false));
+        {
+            let asked = interrupt.clone();
+            let mut handle = conn.lock_handle().await.map_err(Error::database)?;
+            handle.set_progress_handler(SQLITE_STEPS_PER_CHECK, move || {
+                !asked.load(Ordering::Relaxed)
+            });
+        }
+        let (rows, stopped) = {
+            let work = query.fetch_all(&mut *conn);
+            tokio::pin!(work);
+            match super::unless_stopped(work.as_mut(), stop).await {
+                Some(rows) => (rows, false),
+                None => {
+                    interrupt.store(true, Ordering::Relaxed);
+                    (work.await, true)
+                }
+            }
+        };
+        // The handler belongs to this read: a pooled connection must not keep it, or the
+        // next statement on it would stop at once once the flag is set.
+        let removed = match conn.lock_handle().await {
+            Ok(mut handle) => {
+                handle.remove_progress_handler();
+                true
+            }
+            Err(_) => false,
+        };
+        if !removed {
+            conn.close_on_drop();
+        }
+        if stopped {
+            return Err(super::cancelled());
+        }
+        let rows = rows.map_err(Error::database)?;
         let width = meta.columns.len();
         let mut out = Vec::with_capacity(rows.len());
         for r in &rows {
