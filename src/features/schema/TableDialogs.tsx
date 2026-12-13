@@ -684,7 +684,7 @@ function TableCopyForm({ task, onBusy, onDone }: FormProps) {
         )}
         <Failure message={error} />
       </div>
-      <Footer busy={copying}>
+      <Footer busy={copying} done={!copying && state.phase !== "choose"}>
         {copying ? (
           <Button type="button" onClick={() => (stop.current = true)}>
             {t("dump.stop")}
