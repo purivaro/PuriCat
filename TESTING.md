@@ -541,6 +541,7 @@ Not covered by `live_users`: the IPC commands — the read-only refusals of `cre
 | What is refused | The second key: "keys only". A host that does not resolve (`.invalid`): "could not find the host". A database port nothing listens on behind the server: "could not reach the database at 127.0.0.1:1" (the driver alone would say "connection reset"). No `ssh` is left running after any of them |
 | Through the tunnel, per engine | sshd's log shows the forwarded connection to the database's address (`target 127.0.0.1 port 3306` / `5432`) after the connect, after the backup and after the restore. One `ssh` process for the session. A console counts the rows of a scratch table (3); `SELECT SLEEP(30)` / `pg_sleep(30)` is cancelled after 0.4 s through a second connection of the pool and returns within 10 s as cancelled. A backup (`mysqldump` / `pg_dump`, compressed SQL) and its restore into a second scratch database, both through tunnels of their own, give the same 3 rows; their tunnels are gone afterwards |
 | The tunnel ends | Closing and dropping the session ends its `ssh` within 5 s; `close_all` (the app quitting) ends the tunnel of a session that is still held |
+| The tunnel's `ssh` ends (added 2026-12-13, [ADR 0048](docs/adr/0048-ssh-tunnel-started-again.md)) | With a session open, its `ssh` is killed (`pkill`), as when the network drops. `heal_tunnel` starts it again (one `ssh`), a second call leaves it alone, and the session reads again: a page of `orders` on MySQL and PostgreSQL; the database list on SQL Server, whose idle connections went through the old `ssh`. With the `sshd` stopped: the start fails within 10 s with "could not be opened again". The `sshd` then listens again at once, but the next call gives the same error without dialling (a dial would now succeed). 3 s later, the next call starts it, and the session reads. Mutations: a new port for the new `ssh` (the page times out); no pause after a failure (the second call dials, and succeeds); SQL Server's idle connections kept (the read meets a closed connection). Each makes the test fail |
 | A server's key changes | The `sshd` is restarted on the same port with a new host key, after the first one was trusted: the connect is refused as `database`, not `host_key` (so the UI never offers to trust it), and the message says the key is different. Run with the check for a changed key moved after the one for an unknown key, the test fails here |
 | The user's files | `~/.ssh/known_hosts` is byte for byte the same afterwards |
 
@@ -1017,6 +1018,18 @@ For the SQL console it covers MySQL only, with the text set programmatically. No
 - The end-to-end test starts no real AI CLI and sends nothing to an AI provider: `e2e/fixtures/bin` is put first on `PATH` for the app it launches, and the stand-ins only print canned lines and write what they were given into the runner's temporary work directory. In the database-tool stages the stand-in also starts the app's own executable as a relay and calls PuriCat's tools on `puricat_e2e`; what the tools return goes to the stand-in and into that work directory, nowhere else. `PURICAT_STAND_IN_DIR` is read by the stand-in scripts, not by PuriCat.
 - The unit tests of the agent chat use a shell script written to a fresh directory under the system temporary directory as the CLI, and remove it. Only the ignored `real_claude_cli_answers` starts the real Claude Code CLI: it sends one prompt ("Reply with exactly the word: pong") with the `haiku` alias on the account that CLI is signed in to, in a temporary working directory it removes. It sends no schema and touches no database.
 - Never point `PURICAT_TEST_*` at a server that holds real data. The tests need broad privileges and the guarantees above are only as good as the code.
+
+## Results — 2026-12-13 (SSH tunnel started again)
+
+macOS on Apple Silicon; the test's own `sshd` (OpenSSH of macOS) on 127.0.0.1; local MySQL 9.3.0, PostgreSQL 16.13 and SQL Server 2022 in a container ([ADR 0048](docs/adr/0048-ssh-tunnel-started-again.md)).
+
+| Check | Result |
+|---|---|
+| `pnpm check` | Pass on 53ebb19 with MySQL, PostgreSQL and SQL Server, after `cargo clean -p puricat-core -p puricat`: 30 Rust suites, none skipped; Vitest 154 |
+| `live_ssh` | Pass, with MySQL, PostgreSQL and SQL Server. Each session read again after its `ssh` was killed. With the `sshd` down, an explained error, and the same error without a dial while the server was back within 3 s. Healed after that |
+| Mutations | A new port for the new `ssh`, no pause after a failure, SQL Server's idle connections kept: the test fails on each |
+
+Not verified: a real network drop or the Mac sleeping (the test ends `ssh` with a signal); a remote SSH server; the app's own lookup through the window (the test calls `heal_tunnel` as that lookup does).
 
 ## Results — 2026-12-13 (reading a table by its key)
 

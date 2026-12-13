@@ -116,7 +116,7 @@ Open a `.db`, `.sqlite` or `.sqlite3` file — an app's data, a project's databa
 
 ### A database behind another computer, through SSH
 
-Turn on *Connect through an SSH server* in a connection and give the server: a host name, an address or an alias of your `~/.ssh/config`. PuriCat opens the tunnel with your computer's own `ssh`, so your keys, your agent and your SSH settings apply as in a terminal. It uses keys only and never asks for an SSH password. The first time, it shows the server's key fingerprint for you to compare with the one the server's administrator gives you, and connects only after you trust it; a server whose key has changed is refused. A server you reach through a jump host (`ProxyJump`) is trusted once in Terminal instead (`ssh` to it and accept its key), because PuriCat could only read its key directly.
+Turn on *Connect through an SSH server* in a connection and give the server: a host name, an address or an alias of your `~/.ssh/config`. PuriCat opens the tunnel with your computer's own `ssh`, so your keys, your agent and your SSH settings apply as in a terminal. It uses keys only and never asks for an SSH password. The first time, it shows the server's key fingerprint for you to compare with the one the server's administrator gives you, and connects only after you trust it; a server whose key has changed is refused. A server you reach through a jump host (`ProxyJump`) is trusted once in Terminal instead (`ssh` to it and accept its key), because PuriCat could only read its key directly. When the tunnel drops (the network, the Mac sleeping, the server restarting), PuriCat opens it again on your next action, on the same connection; the action that met the drop is not repeated.
 
 ### SQL Server: browse and run T-SQL
 
