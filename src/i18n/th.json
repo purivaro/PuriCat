@@ -468,6 +468,26 @@
     "changedInserted_other": "แถวใหม่ {{count}} แถว",
     "changedDeleted_other": "ลบ {{count}} แถว"
   },
+  "columns": {
+    "button": "คอลัมน์",
+    "buttonHidden_one": "คอลัมน์: ซ่อนอยู่ {{count}} คอลัมน์",
+    "buttonHidden_other": "คอลัมน์: ซ่อนอยู่ {{count}} คอลัมน์",
+    "title": "คอลัมน์",
+    "shownOf": "แสดง {{shown}} จาก {{total}}",
+    "find": "ค้นหาคอลัมน์",
+    "noMatch": "ไม่พบคอลัมน์ “{{text}}”",
+    "lastShown": "ต้องแสดงไว้อย่างน้อยหนึ่งคอลัมน์",
+    "moveUp": "เลื่อนขึ้น",
+    "moveDown": "เลื่อนลง",
+    "moveLeft": "ย้ายไปทางซ้าย",
+    "moveRight": "ย้ายไปทางขวา",
+    "hide": "ซ่อน “{{name}}”",
+    "choose": "เลือกคอลัมน์…",
+    "showAll": "แสดงทั้งหมด",
+    "showAllCount_one": "แสดงคอลัมน์ที่ซ่อนไว้",
+    "showAllCount_other": "แสดงทุกคอลัมน์ (ซ่อนอยู่ {{count}})",
+    "reset": "คืนลำดับเดิม"
+  },
   "filter": {
     "bracket": "อยู่ในวงเล็บเดียวกับเงื่อนไขข้างบน: เชื่อมกันอีกแบบ",
     "title": "กรอง",

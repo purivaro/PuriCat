@@ -1,6 +1,8 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
   ArrowDown,
+  ArrowLeft,
+  ArrowRight,
   ArrowUp,
   Binary,
   Braces,
@@ -8,7 +10,10 @@ import {
   CircleDot,
   CircleSlash,
   ClipboardPaste,
+  Columns3,
   Copy,
+  Eye,
+  EyeOff,
   Funnel,
   FunnelX,
   ListFilter,
@@ -22,16 +27,31 @@ import {
   Trash2,
   Type,
 } from "lucide-react";
-import { ContextMenu } from "radix-ui";
+import { ContextMenu, Popover } from "radix-ui";
 import { type KeyboardEvent, type PointerEvent, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 
-import { menuContentClass, menuDangerClass, menuItemClass, menuSeparatorClass } from "../../components/ui/primitives";
+import { Button, IconButton, Input, menuContentClass, menuDangerClass, menuItemClass, menuSeparatorClass, Tooltip } from "../../components/ui/primitives";
 import { clipboard, parseClipboardTable, toClipboardTable } from "../../lib/clipboard";
 import { cn } from "../../lib/cn";
 import { errorMessage } from "../../lib/ipc";
 import type { ColumnMeta, RowFilter, RowPage, SortSpec, ValueKind } from "../../lib/types";
+import {
+  type ColumnLayout,
+  defaultLayout,
+  hideColumn,
+  isDefaultLayout,
+  layoutFor,
+  nearestShown,
+  placeColumn,
+  positions,
+  showAll,
+  showColumn,
+  shownColumns,
+  stepColumn,
+  stepShown,
+} from "./columns";
 import { cellExclusion, cellFilter, cellsFilter } from "./filter";
 import {
   addRows,
@@ -68,6 +88,7 @@ const KIND_ICON: Record<ValueKind, typeof Hash> = {
   other: CircleDot,
 };
 
+/** Cells by their column's index in the page, wherever the column is shown. */
 export interface Selection {
   anchor: Cell;
   focus: Cell;
@@ -80,6 +101,11 @@ export interface Range {
   right: number;
 }
 
+/**
+ * The rows a selection covers, and the page indexes of its two end columns. With columns
+ * hidden or moved the columns between those two on screen are not a range of indexes:
+ * only the grid knows them.
+ */
 export function rangeOf(s: Selection): Range {
   return {
     top: Math.min(s.anchor.r, s.focus.r),
@@ -122,6 +148,13 @@ interface Props {
   onUndo: () => void;
   onRedo: () => void;
   onSave: () => void;
+  /**
+   * Which columns are shown, in what order. Give both to keep the layout above the grid
+   * (a table's tab keeps it while the form or the structure is shown); omit both to keep
+   * it in the grid (query results).
+   */
+  layout?: ColumnLayout | null;
+  onLayout?: (layout: ColumnLayout) => void;
 }
 
 interface Editing extends Cell {
@@ -138,9 +171,26 @@ export function DataGrid(props: Props) {
   const signature = page.columns.map((c) => c.name).join("\u0000");
   const [widths, setWidths] = useState(() => initialWidths(page));
   const [editing, setEditing] = useState<Editing | null>(null);
+  const [ownLayout, setOwnLayout] = useState<ColumnLayout | null>(null);
+  // The column whose header was right-clicked: the menu is about it, not about the cells.
+  const [menuColumn, setMenuColumn] = useState<number | null>(null);
+  const [chooserOpen, setChooserOpen] = useState(false);
+  // A header being dragged, and where it would land (a position on screen).
+  const [drag, setDrag] = useState<{ c: number; to: number } | null>(null);
+  const dragged = useRef(false);
+
+  const layout = layoutFor(props.onLayout ? props.layout : ownLayout, page.columns);
+  const changeLayout = (next: ColumnLayout) => (props.onLayout ?? setOwnLayout)(next);
+  const layoutKey = `${layout.signature}|${layout.order.join()}|${layout.hidden.join()}`;
+  // Columns by their place on screen (`view[d]` is a page index) and back (`pos[c]`, -1 hidden).
+  // Everything below works on screen positions and hands page indexes to the owner.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const view = useMemo(() => shownColumns(layout), [layoutKey]);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const pos = useMemo(() => positions(layout), [layoutKey]);
+  const shown = view.length;
 
   const rows = rowCount(page, pending);
-  const cols = page.columns.length;
 
   // New table shape: recompute widths. Paging or sorting the same table keeps the user's widths.
   useEffect(() => {
@@ -162,15 +212,25 @@ export function DataGrid(props: Props) {
     return () => window.removeEventListener("mouseup", stop);
   }, []);
 
+  // A column hidden or moved: a selection on a hidden column moves to the nearest one shown.
+  useEffect(() => {
+    if (!selection) return;
+    const { anchor, focus } = selection;
+    if (!layout.hidden.includes(anchor.c) && !layout.hidden.includes(focus.c)) return;
+    onSelect({ anchor: { r: anchor.r, c: nearestShown(layout, anchor.c) }, focus: { r: focus.r, c: nearestShown(layout, focus.c) } });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [layoutKey]);
+
+  const width = (c: number) => widths[c] ?? MIN_WIDTH;
   const lefts = useMemo(() => {
     let x = GUTTER;
-    return widths.map((w) => {
+    return view.map((c) => {
       const left = x;
-      x += w;
+      x += widths[c] ?? MIN_WIDTH;
       return left;
     });
-  }, [widths]);
-  const totalWidth = GUTTER + widths.reduce((a, b) => a + b, 0);
+  }, [widths, view]);
+  const totalWidth = GUTTER + view.reduce((a, c) => a + (widths[c] ?? MIN_WIDTH), 0);
 
   const virtualizer = useVirtualizer({
     count: rows,
@@ -186,41 +246,57 @@ export function DataGrid(props: Props) {
     if (!focus || dragging.current) return;
     virtualizer.scrollToIndex(focus.r);
     const el = scrollRef.current;
-    if (!el) return;
-    const left = lefts[focus.c] ?? 0;
-    const right = left + (widths[focus.c] ?? 0);
+    const d = pos[focus.c] ?? -1;
+    if (!el || d < 0) return;
+    const left = lefts[d] ?? 0;
+    const right = left + width(focus.c);
     if (left - GUTTER < el.scrollLeft) el.scrollLeft = left - GUTTER;
     else if (right > el.scrollLeft + el.clientWidth) el.scrollLeft = right - el.clientWidth;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [focus?.r, focus?.c]);
 
-  const range = selection ? rangeOf(selection) : null;
+  // The selection on screen: rows, and the positions (not page indexes) of its columns.
+  const range: Range | null = (() => {
+    if (!selection) return null;
+    const a = pos[selection.anchor.c] ?? -1;
+    const f = pos[selection.focus.c] ?? -1;
+    if (a < 0 || f < 0) return null; // on a column just hidden, until the effect above moves it
+    const span = rangeOf(selection);
+    return { top: span.top, bottom: span.bottom, left: Math.min(a, f), right: Math.max(a, f) };
+  })();
+  /** The page indexes of the columns selected, left to right as shown. */
+  const rangeColumns = range ? view.slice(range.left, range.right + 1) : [];
   const selectedRows = range ? Array.from({ length: range.bottom - range.top + 1 }, (_, i) => range.top + i) : [];
   const allSelectedDeleted = selectedRows.length > 0 && selectedRows.every((r) => pending.deletes[r]);
-  const oneCellAny = range && range.top === range.bottom && range.left === range.right ? range : null;
+  const oneCellAny: Cell | null = range && range.top === range.bottom && range.left === range.right ? { r: range.top, c: view[range.left]! } : null;
   // One stored cell, as the server sent it: the only thing "filter by this value" can mean.
-  const oneCell = oneCellAny && !isInserted(page, oneCellAny.top) ? oneCellAny : null;
+  const oneCell = oneCellAny && !isInserted(page, oneCellAny.r) ? oneCellAny : null;
   const filterForCell =
-    oneCell && page.columns[oneCell.left]
-      ? cellFilter(page.columns[oneCell.left]!, page.rows[oneCell.top]?.[oneCell.left] ?? null, isTruncated(page, oneCell.top, oneCell.left))
+    oneCell && page.columns[oneCell.c]
+      ? cellFilter(page.columns[oneCell.c]!, page.rows[oneCell.r]?.[oneCell.c] ?? null, isTruncated(page, oneCell.r, oneCell.c))
       : null;
   const hideForCell =
-    oneCell && page.columns[oneCell.left]
-      ? cellExclusion(page.columns[oneCell.left]!, page.rows[oneCell.top]?.[oneCell.left] ?? null, isTruncated(page, oneCell.top, oneCell.left))
+    oneCell && page.columns[oneCell.c]
+      ? cellExclusion(page.columns[oneCell.c]!, page.rows[oneCell.r]?.[oneCell.c] ?? null, isTruncated(page, oneCell.r, oneCell.c))
       : null;
   // Several stored cells of one column: "show the rows that hold any of these values".
-  const listColumn = range && range.left === range.right && range.bottom > range.top ? page.columns[range.left] : undefined;
-  const listForCells = listColumn
-    ? cellsFilter(
-        listColumn,
-        selectedRows.filter((r) => !isInserted(page, r)).map((r) => ({ value: page.rows[r]?.[range!.left] ?? null, truncated: isTruncated(page, r, range!.left) })),
-      )
-    : null;
+  const listC = range && range.left === range.right && range.bottom > range.top ? view[range.left] : undefined;
+  const listColumn = listC === undefined ? undefined : page.columns[listC];
+  const listForCells =
+    listColumn && listC !== undefined
+      ? cellsFilter(
+          listColumn,
+          selectedRows.filter((r) => !isInserted(page, r)).map((r) => ({ value: page.rows[r]?.[listC] ?? null, truncated: isTruncated(page, r, listC) })),
+        )
+      : null;
 
-  const clampCell = (r: number, c: number): Cell => ({
+  /** The cell at row `r` and screen position `d`, both kept inside the grid. */
+  const cellAt = (r: number, d: number): Cell => ({
     r: Math.min(rows - 1, Math.max(0, r)),
-    c: Math.min(cols - 1, Math.max(0, c)),
+    c: view[Math.min(shown - 1, Math.max(0, d))]!,
   });
+  /** The cell `dr` rows and `dd` shown columns away from `cell`. */
+  const step = (cell: Cell, dr: number, dd: number): Cell => cellAt(cell.r + dr, (pos[nearestShown(layout, cell.c)] ?? 0) + dd);
   const moveTo = (cell: Cell, extend = false) =>
     onSelect({ anchor: extend && selection ? selection.anchor : cell, focus: cell });
 
@@ -248,15 +324,16 @@ export function DataGrid(props: Props) {
     if (commit && e.text !== e.initial) {
       onChange(setCells(page, pending, [{ r: e.r, c: e.c, value: typedValue(page.columns[e.c]!, e.text) }]).pending);
     }
-    if (move) moveTo(clampCell(e.r + move[0], e.c + move[1]));
+    if (move) moveTo(step(e, move[0], move[1]));
     scrollRef.current?.focus({ preventScroll: true });
   };
 
+  // Clearing, Set NULL, copying and pasting touch the columns shown, never a hidden one.
   const clearSelection = () => {
     if (!range || !editable) return;
     const cells = [];
     for (let r = range.top; r <= range.bottom; r++) {
-      for (let c = range.left; c <= range.right; c++) cells.push({ r, c, value: clearedValue(page.columns[c]!) });
+      for (const c of rangeColumns) cells.push({ r, c, value: clearedValue(page.columns[c]!) });
     }
     onChange(setCells(page, pending, cells).pending);
   };
@@ -265,7 +342,7 @@ export function DataGrid(props: Props) {
     if (!range || !editable) return;
     const cells = [];
     for (let r = range.top; r <= range.bottom; r++) {
-      for (let c = range.left; c <= range.right; c++) if (page.columns[c]!.nullable) cells.push({ r, c, value: null });
+      for (const c of rangeColumns) if (page.columns[c]!.nullable) cells.push({ r, c, value: null });
     }
     onChange(setCells(page, pending, cells).pending);
   };
@@ -280,8 +357,7 @@ export function DataGrid(props: Props) {
   const appendRow = () => {
     if (!editable) return;
     onChange(addRows(page, pending));
-    const first = page.columns.findIndex((c) => c.editable);
-    moveTo({ r: rows, c: Math.max(0, first) });
+    moveTo({ r: rows, c: view.find((c) => page.columns[c]!.editable) ?? view[0]! });
   };
 
   // ---- clipboard -------------------------------------------------------------------
@@ -289,11 +365,7 @@ export function DataGrid(props: Props) {
   const copy = () => {
     if (!range) return;
     const matrix = [];
-    for (let r = range.top; r <= range.bottom; r++) {
-      const line = [];
-      for (let c = range.left; c <= range.right; c++) line.push(cellValue(page, pending, r, c) ?? "");
-      matrix.push(line);
-    }
+    for (let r = range.top; r <= range.bottom; r++) matrix.push(rangeColumns.map((c) => cellValue(page, pending, r, c) ?? ""));
     clipboard
       .write(toClipboardTable(matrix))
       .then(() => toast.success(t("common.copied"), { id: "copied", duration: 1200 }))
@@ -310,14 +382,16 @@ export function DataGrid(props: Props) {
     }
     const matrix = parseClipboardTable(text);
     if (matrix.length === 0) return;
-    const result = pasteMatrix(page, pending, matrix, { r: range.top, c: range.left }, { r: range.bottom, c: range.right });
+    const at = { r: range.top, c: view[range.left]! };
+    const result = pasteMatrix(page, pending, matrix, at, { r: range.bottom, c: view[range.right]! }, view.slice(range.left));
     onChange(result.pending);
     const single = matrix.length === 1 && matrix[0]!.length === 1;
     onSelect({
-      anchor: { r: range.top, c: range.left },
+      anchor: at,
+      // The row as pasted (the paste may have added rows), the column among those shown.
       focus: {
         r: single ? range.bottom : range.top + matrix.length - 1,
-        c: Math.min(cols - 1, single ? range.right : range.left + matrix[0]!.length - 1),
+        c: cellAt(0, single ? range.right : range.left + matrix[0]!.length - 1).c,
       },
     });
     const parts = [t("table.pasted", { count: result.applied })];
@@ -330,7 +404,7 @@ export function DataGrid(props: Props) {
   // ---- keyboard --------------------------------------------------------------------
 
   const onKeyDown = (e: KeyboardEvent<HTMLDivElement>) => {
-    if (editing || !rows || !cols) return;
+    if (editing || !rows || !shown) return;
     const mod = e.metaKey || e.ctrlKey;
     const key = e.key.toLowerCase();
 
@@ -341,7 +415,7 @@ export function DataGrid(props: Props) {
         z: e.shiftKey ? props.onRedo : props.onUndo,
         y: props.onRedo,
         s: props.onSave,
-        a: () => onSelect({ anchor: { r: 0, c: 0 }, focus: { r: rows - 1, c: cols - 1 } }),
+        a: () => onSelect({ anchor: cellAt(0, 0), focus: cellAt(rows - 1, shown - 1) }),
         backspace: toggleDeleteRows,
       };
       const command = commands[key];
@@ -351,7 +425,7 @@ export function DataGrid(props: Props) {
       return;
     }
 
-    const cur = selection?.focus ?? { r: 0, c: 0 };
+    const cur = selection?.focus ?? cellAt(0, 0);
     const visible = Math.max(1, Math.floor(((scrollRef.current?.clientHeight ?? 300) - HEADER_HEIGHT) / ROW_HEIGHT) - 1);
     const moves: Record<string, [number, number]> = {
       ArrowUp: [-1, 0],
@@ -360,18 +434,18 @@ export function DataGrid(props: Props) {
       ArrowRight: [0, 1],
       PageUp: [-visible, 0],
       PageDown: [visible, 0],
-      Home: [0, -cols],
-      End: [0, cols],
+      Home: [0, -shown],
+      End: [0, shown],
       Tab: [0, e.shiftKey ? -1 : 1],
     };
     const move = moves[e.key];
     if (move) {
       e.preventDefault();
-      moveTo(selection ? clampCell(cur.r + move[0], cur.c + move[1]) : cur, e.shiftKey && e.key !== "Tab");
+      moveTo(selection ? step(cur, move[0], move[1]) : cur, e.shiftKey && e.key !== "Tab");
     } else if (e.key === "Enter" || e.key === "F2") {
       e.preventDefault();
       if (selection && editable) startEdit(cur);
-      else if (selection) moveTo(clampCell(cur.r + 1, cur.c));
+      else if (selection) moveTo(step(cur, 1, 0));
     } else if (e.key === "Backspace" || e.key === "Delete") {
       e.preventDefault();
       clearSelection();
@@ -401,8 +475,56 @@ export function DataGrid(props: Props) {
     handle.addEventListener("pointerup", onUp);
   };
 
-  const inRange = (r: number, c: number) =>
-    !!range && r >= range.top && r <= range.bottom && c >= range.left && c <= range.right;
+  const inRange = (r: number, c: number) => {
+    const d = pos[c] ?? -1;
+    return !!range && d >= 0 && r >= range.top && r <= range.bottom && d >= range.left && d <= range.right;
+  };
+
+  // ---- columns -----------------------------------------------------------------------
+
+  /** Drag a header sideways to move its column; a click without a drag still sorts. */
+  const startDrag = (e: PointerEvent<HTMLDivElement>, c: number) => {
+    if (e.button !== 0) return;
+    dragged.current = false;
+    const startX = e.clientX;
+    const el = scrollRef.current;
+    if (!el) return;
+    const slotAt = (clientX: number) => {
+      const x = clientX - el.getBoundingClientRect().left + el.scrollLeft;
+      const d = view.findIndex((col, i) => x < (lefts[i] ?? 0) + width(col) / 2);
+      return d < 0 ? shown : d;
+    };
+    const onMove = (ev: globalThis.PointerEvent) => {
+      if (!dragged.current && Math.abs(ev.clientX - startX) < 6) return;
+      dragged.current = true;
+      setDrag({ c, to: slotAt(ev.clientX) });
+    };
+    const onUp = (ev: globalThis.PointerEvent) => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      setDrag(null);
+      if (!dragged.current) return;
+      // The click that may follow this release is not a sort; anything after it may be.
+      setTimeout(() => (dragged.current = false));
+      const to = slotAt(ev.clientX);
+      const from = pos[c] ?? -1;
+      if (to === from || to === from + 1) return;
+      changeLayout(to < shown ? placeColumn(layout, c, view[to]!) : placeColumn(layout, c, view[shown - 1]!, true));
+    };
+    const onCancel = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointercancel", onCancel);
+      setDrag(null);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointercancel", onCancel);
+  };
+
+  const menuCol = menuColumn !== null && (pos[menuColumn] ?? -1) >= 0 ? menuColumn : null;
+  const menuAt = menuCol === null ? -1 : (pos[menuCol] ?? -1);
 
   return (
     <ContextMenu.Root>
@@ -412,29 +534,50 @@ export function DataGrid(props: Props) {
           role="grid"
           tabIndex={0}
           aria-rowcount={rows}
-          aria-colcount={cols}
+          aria-colcount={shown}
           aria-readonly={!editable}
           onKeyDown={onKeyDown}
+          // Before any header's own handler: a right-click elsewhere is about the cells.
+          onContextMenuCapture={() => setMenuColumn(null)}
           className="h-full overflow-auto outline-none"
         >
           <div style={{ width: totalWidth, minWidth: "100%" }}>
             <div role="row" style={{ height: HEADER_HEIGHT }} className="sticky top-0 z-30 flex border-b border-border bg-sunken">
-              <div style={{ width: GUTTER }} className="sticky left-0 z-10 shrink-0 border-r border-border bg-sunken" />
-              {page.columns.map((col, c) => (
-                <HeaderCell
-                  key={c}
-                  column={col}
-                  width={widths[c] ?? MIN_WIDTH}
-                  sort={sort?.column === col.name ? sort : null}
-                  filtered={!!filtered?.includes(col.name)}
-                  sortDisabled={sortDisabled || !onSort}
-                  sortHint={onSort ? t("table.dirtyLocked") : undefined}
-                  showLock={editable && !col.editable}
-                  onSort={() => onSort?.(nextSort(sort, col.name))}
-                  onResizeStart={(e) => startResize(e, c)}
-                />
-              ))}
+              <div style={{ width: GUTTER }} className="sticky left-0 z-10 flex shrink-0 border-r border-border bg-sunken">
+                <ColumnChooser page={page} layout={layout} onLayout={changeLayout} open={chooserOpen} onOpenChange={setChooserOpen} />
+              </div>
+              {view.map((c) => {
+                const col = page.columns[c]!;
+                return (
+                  <HeaderCell
+                    key={c}
+                    column={col}
+                    width={width(c)}
+                    sort={sort?.column === col.name ? sort : null}
+                    filtered={!!filtered?.includes(col.name)}
+                    sortDisabled={sortDisabled || !onSort}
+                    sortHint={onSort ? t("table.dirtyLocked") : undefined}
+                    showLock={editable && !col.editable}
+                    dragging={drag?.c === c}
+                    onSort={() => !dragged.current && onSort?.(nextSort(sort, col.name))}
+                    onResizeStart={(e) => startResize(e, c)}
+                    onDragStart={(e) => startDrag(e, c)}
+                    onContextMenu={() => {
+                      setMenuColumn(c);
+                      setChooserOpen(false);
+                    }}
+                  />
+                );
+              })}
               <div className="flex-1" />
+              {drag && (
+                <div
+                  aria-hidden
+                  data-column-drop={drag.to}
+                  style={{ left: (drag.to < shown ? (lefts[drag.to] ?? totalWidth) : totalWidth) - 1 }}
+                  className="pointer-events-none absolute top-0 z-40 h-full w-0.5 rounded bg-accent"
+                />
+              )}
             </div>
 
             <div style={{ height: virtualizer.getTotalSize(), position: "relative" }}>
@@ -462,8 +605,8 @@ export function DataGrid(props: Props) {
                     <div
                       style={{ width: GUTTER }}
                       onMouseDown={(e) => {
-                        const anchor = e.shiftKey && selection ? { r: selection.anchor.r, c: 0 } : { r, c: 0 };
-                        onSelect({ anchor, focus: { r, c: cols - 1 } });
+                        if (!shown) return;
+                        onSelect({ anchor: cellAt(e.shiftKey && selection ? selection.anchor.r : r, 0), focus: cellAt(r, shown - 1) });
                       }}
                       className={cn(
                         "sticky left-0 z-10 flex shrink-0 items-center justify-end border-r border-border pr-2 font-mono text-[11px] tabular-nums no-underline",
@@ -474,7 +617,8 @@ export function DataGrid(props: Props) {
                     >
                       {inserted ? <Plus aria-label={t("table.newRow")} className="size-3" /> : page.offset + r + 1}
                     </div>
-                    {page.columns.map((col, c) => {
+                    {view.map((c) => {
+                      const col = page.columns[c]!;
                       const value = cellValue(page, pending, r, c);
                       const isActive = focus?.r === r && focus.c === c;
                       const selected = inRange(r, c);
@@ -496,7 +640,7 @@ export function DataGrid(props: Props) {
                           onMouseEnter={() => dragging.current && moveTo({ r, c }, true)}
                           onDoubleClick={() => startEdit({ r, c })}
                           onContextMenu={() => !selected && moveTo({ r, c })}
-                          style={{ width: widths[c] ?? MIN_WIDTH }}
+                          style={{ width: width(c) }}
                           className={cn(
                             "relative flex shrink-0 items-center border-r border-border px-2 text-[12.5px]",
                             !isEditing && "overflow-hidden",
@@ -538,13 +682,41 @@ export function DataGrid(props: Props) {
         </div>
       </ContextMenu.Trigger>
       <ContextMenu.Portal>
+        {menuCol !== null ? (
+          <ContextMenu.Content data-column-menu={page.columns[menuCol]!.name} className={menuContentClass}>
+            <ContextMenu.Item className={menuItemClass} disabled={shown <= 1} onSelect={() => changeLayout(hideColumn(layout, menuCol))}>
+              <EyeOff className="size-3.5" /> {t("columns.hide", { name: page.columns[menuCol]!.name })}
+            </ContextMenu.Item>
+            <ContextMenu.Item className={menuItemClass} disabled={menuAt <= 0} onSelect={() => changeLayout(stepShown(layout, menuCol, -1))}>
+              <ArrowLeft className="size-3.5" /> {t("columns.moveLeft")}
+            </ContextMenu.Item>
+            <ContextMenu.Item className={menuItemClass} disabled={menuAt >= shown - 1} onSelect={() => changeLayout(stepShown(layout, menuCol, 1))}>
+              <ArrowRight className="size-3.5" /> {t("columns.moveRight")}
+            </ContextMenu.Item>
+            <ContextMenu.Separator className={menuSeparatorClass} />
+            {/* Opened after the menu has closed, so the menu does not take the focus back. */}
+            <ContextMenu.Item className={menuItemClass} onSelect={() => setTimeout(() => setChooserOpen(true))}>
+              <Columns3 className="size-3.5" /> {t("columns.choose")}
+            </ContextMenu.Item>
+            {layout.hidden.length > 0 && (
+              <ContextMenu.Item className={menuItemClass} onSelect={() => changeLayout(showAll(layout))}>
+                <Eye className="size-3.5" /> {t("columns.showAllCount", { count: layout.hidden.length })}
+              </ContextMenu.Item>
+            )}
+            {!isDefaultLayout(layout) && (
+              <ContextMenu.Item className={menuItemClass} onSelect={() => changeLayout(defaultLayout(page.columns))}>
+                <RotateCcw className="size-3.5" /> {t("columns.reset")}
+              </ContextMenu.Item>
+            )}
+          </ContextMenu.Content>
+        ) : (
         <ContextMenu.Content className={menuContentClass}>
           <ContextMenu.Item className={menuItemClass} disabled={!range} onSelect={copy}>
             <Copy className="size-3.5" /> {t("common.copy")}
             <Shortcut>⌘C</Shortcut>
           </ContextMenu.Item>
           {onInspect && (
-            <ContextMenu.Item className={menuItemClass} disabled={!oneCellAny} onSelect={() => oneCellAny && onInspect({ r: oneCellAny.top, c: oneCellAny.left })}>
+            <ContextMenu.Item className={menuItemClass} disabled={!oneCellAny} onSelect={() => oneCellAny && onInspect(oneCellAny)}>
               <Maximize2 className="size-3.5" /> {t("cell.view")}
             </ContextMenu.Item>
           )}
@@ -600,6 +772,7 @@ export function DataGrid(props: Props) {
             </>
           )}
         </ContextMenu.Content>
+        )}
       </ContextMenu.Portal>
     </ContextMenu.Root>
   );
@@ -681,11 +854,16 @@ interface HeaderCellProps {
   sortDisabled: boolean;
   sortHint?: string;
   showLock: boolean;
+  /** This header is being dragged to another place. */
+  dragging: boolean;
   onSort: () => void;
   onResizeStart: (e: PointerEvent<HTMLSpanElement>) => void;
+  onDragStart: (e: PointerEvent<HTMLDivElement>) => void;
+  onContextMenu: () => void;
 }
 
-function HeaderCell({ column, width, sort, filtered, sortDisabled, sortHint, showLock, onSort, onResizeStart }: HeaderCellProps) {
+function HeaderCell(props: HeaderCellProps) {
+  const { column, width, sort, filtered, sortDisabled, sortHint, showLock, dragging, onSort, onResizeStart, onDragStart, onContextMenu } = props;
   const { t } = useTranslation();
   const Icon = column.primaryKey ? KeyRound : KIND_ICON[column.kind];
   return (
@@ -693,14 +871,20 @@ function HeaderCell({ column, width, sort, filtered, sortDisabled, sortHint, sho
       role="columnheader"
       aria-sort={sort ? (sort.descending ? "descending" : "ascending") : "none"}
       style={{ width }}
-      className="relative flex shrink-0 items-center border-r border-border"
+      onPointerDown={onDragStart}
+      onContextMenu={onContextMenu}
+      className={cn("relative flex shrink-0 items-center border-r border-border", dragging && "opacity-45")}
     >
+      {/* Not `disabled`: a disabled button takes no pointer events, and the header can still be dragged. */}
       <button
         type="button"
-        onClick={onSort}
-        disabled={sortDisabled}
+        onClick={() => !sortDisabled && onSort()}
+        aria-disabled={sortDisabled || undefined}
         title={sortDisabled && sortHint ? sortHint : `${column.name} · ${column.dataType}`}
-        className="flex h-full min-w-0 flex-1 items-center gap-1.5 px-2 text-left text-xs font-semibold text-fg enabled:hover:bg-border/50 focus-visible:outline-offset-[-2px]"
+        className={cn(
+          "flex h-full min-w-0 flex-1 cursor-default items-center gap-1.5 px-2 text-left text-xs font-semibold text-fg focus-visible:outline-offset-[-2px]",
+          !sortDisabled && "hover:bg-border/50",
+        )}
       >
         <Icon className={cn("size-3.5 shrink-0", column.primaryKey ? "text-accent-text" : "text-fg-subtle")} />
         <span className="truncate">{column.name}</span>
@@ -714,5 +898,114 @@ function HeaderCell({ column, width, sort, filtered, sortDisabled, sortHint, sho
         className="absolute top-0 -right-1 z-10 h-full w-2 cursor-col-resize after:absolute after:inset-y-1.5 after:left-[3px] after:w-0.5 after:rounded hover:after:bg-accent active:after:bg-accent"
       />
     </div>
+  );
+}
+
+interface ColumnChooserProps {
+  page: RowPage;
+  layout: ColumnLayout;
+  onLayout: (layout: ColumnLayout) => void;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+}
+
+/**
+ * The button in the grid's top-left corner, and the list it opens: every column in the
+ * order shown, ticked when shown, with buttons to move it. It says how many are hidden.
+ */
+function ColumnChooser({ page, layout, onLayout, open, onOpenChange }: ColumnChooserProps) {
+  const { t } = useTranslation();
+  const [find, setFind] = useState("");
+  const total = page.columns.length;
+  const hidden = layout.hidden.length;
+  const shown = total - hidden;
+  const needle = find.trim().toLowerCase();
+  const listed = layout.order.filter((c) => !needle || page.columns[c]!.name.toLowerCase().includes(needle));
+  const label = hidden ? t("columns.buttonHidden", { count: hidden }) : t("columns.button");
+
+  return (
+    <Popover.Root
+      open={open}
+      onOpenChange={(next) => {
+        onOpenChange(next);
+        if (!next) setFind("");
+      }}
+    >
+      <Tooltip label={label}>
+        <Popover.Trigger
+          data-columns-button
+          data-hidden-columns={hidden || undefined}
+          aria-label={label}
+          className={cn(
+            "m-1 flex flex-1 items-center justify-center gap-1 rounded-md text-[11px] font-semibold tabular-nums transition-colors",
+            hidden ? "bg-accent-soft text-accent-text hover:bg-accent-soft/70" : "text-fg-subtle hover:bg-border/50 hover:text-fg",
+          )}
+        >
+          <Columns3 className="size-3.5" />
+          {hidden > 0 && <span>{hidden}</span>}
+        </Popover.Trigger>
+      </Tooltip>
+      <Popover.Portal>
+        <Popover.Content
+          data-columns-chooser
+          align="start"
+          sideOffset={4}
+          collisionPadding={12}
+          className="animate-pop z-[60] flex max-h-[min(70vh,520px)] w-[min(92vw,340px)] flex-col rounded-xl border border-border bg-raised text-[13px] text-fg shadow-pop outline-none"
+        >
+          <div className="flex items-baseline justify-between gap-3 border-b border-border px-3 pt-2.5 pb-2">
+            <span className="font-semibold">{t("columns.title")}</span>
+            <span data-columns-count className="text-xs text-fg-muted tabular-nums">
+              {t("columns.shownOf", { shown, total })}
+            </span>
+          </div>
+          {total > 8 && (
+            <div className="border-b border-border p-2">
+              <Input autoFocus value={find} onChange={(e) => setFind(e.target.value)} placeholder={t("columns.find")} aria-label={t("columns.find")} />
+            </div>
+          )}
+          <ul className="min-h-0 flex-1 overflow-auto p-1">
+            {listed.map((c) => {
+              const col = page.columns[c]!;
+              const on = !layout.hidden.includes(c);
+              const at = layout.order.indexOf(c);
+              const Icon = col.primaryKey ? KeyRound : KIND_ICON[col.kind];
+              return (
+                <li key={c} data-column-choice={col.name} className="group flex h-8 items-center gap-1 rounded-md pr-0.5 pl-2 hover:bg-sunken">
+                  <label className={cn("flex min-w-0 flex-1 items-center gap-2", !on && "text-fg-muted")} title={on && shown <= 1 ? t("columns.lastShown") : undefined}>
+                    <input
+                      type="checkbox"
+                      checked={on}
+                      disabled={on && shown <= 1}
+                      onChange={(e) => onLayout(e.target.checked ? showColumn(layout, c) : hideColumn(layout, c))}
+                      className="size-3.5 shrink-0 accent-(--accent)"
+                    />
+                    <Icon className={cn("size-3.5 shrink-0", col.primaryKey ? "text-accent-text" : "text-fg-subtle")} />
+                    <span className="truncate">{col.name}</span>
+                    <span className="ml-auto shrink-0 truncate pl-2 text-[11px] text-fg-subtle">{col.dataType}</span>
+                  </label>
+                  {/* Moving works on the whole list: not while it is narrowed by a search. */}
+                  <IconButton label={t("columns.moveUp")} disabled={!!needle || at === 0} onClick={() => onLayout(stepColumn(layout, c, -1))}>
+                    <ArrowUp className="size-3.5" />
+                  </IconButton>
+                  <IconButton label={t("columns.moveDown")} disabled={!!needle || at === total - 1} onClick={() => onLayout(stepColumn(layout, c, 1))}>
+                    <ArrowDown className="size-3.5" />
+                  </IconButton>
+                </li>
+              );
+            })}
+            {listed.length === 0 && <li className="px-2 py-3 text-center text-xs text-fg-muted">{t("columns.noMatch", { text: find.trim() })}</li>}
+          </ul>
+          <div className="flex items-center justify-end gap-2 border-t border-border px-3 py-2">
+            <Button size="sm" disabled={hidden === 0} icon={<Eye className="size-3.5" />} onClick={() => onLayout(showAll(layout))}>
+              {t("columns.showAll")}
+            </Button>
+            <Button size="sm" disabled={isDefaultLayout(layout)} icon={<RotateCcw className="size-3.5" />} onClick={() => onLayout(defaultLayout(page.columns))}>
+              {t("columns.reset")}
+            </Button>
+          </div>
+        </Popover.Content>
+      </Popover.Portal>
+    </Popover.Root>
   );
 }
