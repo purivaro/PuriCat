@@ -168,6 +168,7 @@ async fn mysql_backup_restores_to_the_same_data() {
             t.password.as_deref(),
             &tool,
             &request(&s, &d, Format::Sql, true),
+            None,
             &stop,
             |bytes| reported.push(bytes),
         )
@@ -239,26 +240,26 @@ async fn mysql_backup_restores_to_the_same_data() {
         // ---- what must leave nothing behind ----------------------------------------------
         let empty = scratch_dir();
         // A database that does not exist.
-        let missing = backup::run(&t.profile, t.password.as_deref(), &tool, &request("puricat_it_no_such_db", &empty, Format::Sql, false), &stop, |_| {})
+        let missing = backup::run(&t.profile, t.password.as_deref(), &tool, &request("puricat_it_no_such_db", &empty, Format::Sql, false), None, &stop, |_| {})
             .await
             .unwrap_err();
         assert!(matches!(&missing, Error::Database(m) if m.contains("mysqldump failed") && m.contains("puricat_it_no_such_db")), "{missing}");
         // A wrong password: refused, and the message does not repeat it.
-        let wrong = backup::run(&t.profile, Some("not-the-p@ssw0rd"), &tool, &request(&s, &empty, Format::Sql, true), &stop, |_| {})
+        let wrong = backup::run(&t.profile, Some("not-the-p@ssw0rd"), &tool, &request(&s, &empty, Format::Sql, true), None, &stop, |_| {})
             .await
             .unwrap_err();
         assert!(matches!(&wrong, Error::Database(m) if m.contains("Access denied") && !m.contains("not-the-p@ssw0rd")), "{wrong}");
         // Stopped before it began.
-        let halted = backup::run(&t.profile, t.password.as_deref(), &tool, &request(&s, &empty, Format::Sql, true), &AtomicBool::new(true), |_| {})
+        let halted = backup::run(&t.profile, t.password.as_deref(), &tool, &request(&s, &empty, Format::Sql, true), None, &AtomicBool::new(true), |_| {})
             .await
             .unwrap_err();
         assert!(matches!(&halted, Error::Conflict(m) if m.contains("stopped")), "{halted}");
         // A folder that is not there, and the custom format, which is PostgreSQL's.
-        let nowhere = backup::run(&t.profile, t.password.as_deref(), &tool, &request(&s, &empty.join("missing"), Format::Sql, true), &stop, |_| {})
+        let nowhere = backup::run(&t.profile, t.password.as_deref(), &tool, &request(&s, &empty.join("missing"), Format::Sql, true), None, &stop, |_| {})
             .await
             .unwrap_err();
         assert!(matches!(nowhere, Error::Invalid(_)));
-        let custom = backup::run(&t.profile, t.password.as_deref(), &tool, &request(&s, &empty, Format::Custom, false), &stop, |_| {})
+        let custom = backup::run(&t.profile, t.password.as_deref(), &tool, &request(&s, &empty, Format::Custom, false), None, &stop, |_| {})
             .await
             .unwrap_err();
         assert!(matches!(custom, Error::Invalid(_)));
@@ -370,7 +371,7 @@ async fn postgres_backup_restores_to_the_same_data() {
 
         // ---- the custom archive, restored with pg_restore --------------------------------
         let mut reported = Vec::new();
-        let archive = backup::run(&t.profile, t.password.as_deref(), &tool, &request(&s, &d, Format::Custom, true), &stop, |b| reported.push(b))
+        let archive = backup::run(&t.profile, t.password.as_deref(), &tool, &request(&s, &d, Format::Custom, true), None, &stop, |b| reported.push(b))
             .await
             .expect("the custom archive is made");
         assert!(archive.file.to_string_lossy().ends_with(".dump"));
@@ -383,7 +384,7 @@ async fn postgres_backup_restores_to_the_same_data() {
         assert!(restored.status.success(), "{}", String::from_utf8_lossy(&restored.stderr));
 
         // ---- the SQL dump, gzipped, restored with psql -----------------------------------
-        let plain = backup::run(&t.profile, t.password.as_deref(), &tool, &request(&s, &d, Format::Sql, true), &stop, |_| {})
+        let plain = backup::run(&t.profile, t.password.as_deref(), &tool, &request(&s, &d, Format::Sql, true), None, &stop, |_| {})
             .await
             .expect("the SQL dump is made");
         assert!(plain.file.to_string_lossy().ends_with(".sql.gz"));
@@ -413,11 +414,11 @@ async fn postgres_backup_restores_to_the_same_data() {
         // ---- what must leave nothing behind ----------------------------------------------
         let empty = scratch_dir();
         for format in [Format::Custom, Format::Sql] {
-            let missing = backup::run(&t.profile, t.password.as_deref(), &tool, &request("puricat_it_no_such_db", &empty, format, true), &stop, |_| {})
+            let missing = backup::run(&t.profile, t.password.as_deref(), &tool, &request("puricat_it_no_such_db", &empty, format, true), None, &stop, |_| {})
                 .await
                 .unwrap_err();
             assert!(matches!(&missing, Error::Database(m) if m.contains("pg_dump failed") && m.contains("puricat_it_no_such_db")), "{missing}");
-            let halted = backup::run(&t.profile, t.password.as_deref(), &tool, &request(&s, &empty, format, true), &AtomicBool::new(true), |_| {})
+            let halted = backup::run(&t.profile, t.password.as_deref(), &tool, &request(&s, &empty, format, true), None, &AtomicBool::new(true), |_| {})
                 .await
                 .unwrap_err();
             assert!(matches!(&halted, Error::Conflict(m) if m.contains("stopped")), "{halted}");
@@ -476,6 +477,7 @@ async fn scheduled_jobs_run_when_due_and_keep_the_newest() {
             destination: destination.to_string_lossy().into_owned(),
             format: Format::Sql,
             compress: true,
+            encrypt: false,
             schedule: Schedule::Daily { hour: 2, minute: 0 },
             keep: 2,
             updated_at: 0,
@@ -485,18 +487,26 @@ async fn scheduled_jobs_run_when_due_and_keep_the_newest() {
             .await
             .unwrap();
         let password_of = |_: &ConnectionProfile| Ok(password.clone());
+        let no_passphrase = || Ok(None);
         const DAY: i64 = 24 * 60 * 60 * 1000;
 
         // Right after saving, nothing is due: the time that passed today is not made up for.
-        assert!(run_due(&store, &password_of, saved.updated_at + 1000)
-            .await
-            .unwrap()
-            .is_empty());
+        assert!(run_due(
+            &store,
+            &password_of,
+            &no_passphrase,
+            saved.updated_at + 1000
+        )
+        .await
+        .unwrap()
+        .is_empty());
 
         // One run per day for four days; asking twice on the same day runs nothing more.
         for day in 1..=4 {
             let now = saved.updated_at + day * DAY;
-            let ran = run_due(&store, &password_of, now).await.unwrap();
+            let ran = run_due(&store, &password_of, &no_passphrase, now)
+                .await
+                .unwrap();
             assert_eq!(ran.len(), 1, "day {day}");
             assert_eq!(
                 (ran[0].status.as_str(), ran[0].scheduled),
@@ -506,7 +516,7 @@ async fn scheduled_jobs_run_when_due_and_keep_the_newest() {
             );
             assert!(ran[0].tool.starts_with("mysqldump "), "{}", ran[0].tool);
             assert!(
-                run_due(&store, &password_of, now + 60_000)
+                run_due(&store, &password_of, &no_passphrase, now + 60_000)
                     .await
                     .unwrap()
                     .is_empty(),
@@ -550,7 +560,9 @@ async fn scheduled_jobs_run_when_due_and_keep_the_newest() {
             .max()
             .unwrap()
             + 10 * DAY;
-        let mut ran = run_due(&store, &password_of, now).await.unwrap();
+        let mut ran = run_due(&store, &password_of, &no_passphrase, now)
+            .await
+            .unwrap();
         ran.sort_by(|a, b| a.status.cmp(&b.status).then(a.message.cmp(&b.message)));
         assert_eq!(
             ran.iter().map(|r| r.status.as_str()).collect::<Vec<_>>(),

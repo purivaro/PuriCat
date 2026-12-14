@@ -1043,6 +1043,82 @@
     await closeBackup();
     log.push({ stage: "backups", mysqlBackup, pgBackup, mysqlRestore, pgRestore, mysqlOver, pgOver });
 
+    // ---- an encrypted backup (ADR 0052): a passphrase saved, the archive encrypted, then
+    // restored over PostgreSQL's restored database with the passphrase it was made with,
+    // after the saved one was changed. The runner checks the file itself after "done".
+    await dbMenu("Demo PostgreSQL", "puricat_e2e", "Back up…");
+    await waitFor(() => inBackup("[data-backup-folder]")?.textContent.trim() === "__WORK__/backups", "the backup dialog again", 20000);
+    await click(inBackup('[data-backup-encrypt] [role="switch"]'), "encrypt the file");
+    const setter = await waitFor(() => inBackup("[data-passphrase-setter]"), "the form for the backup passphrase");
+    if (!inBackup("[data-backup-now]").disabled) throw new Error("Back up now was enabled with encryption on and no passphrase saved");
+    const passphraseStatus = () => inBackup("[data-passphrase-status]").textContent.trim();
+    const savePassphrase = () => inBackup("[data-passphrase-save]");
+    await type(setter.querySelector('[data-passphrase="new"]'), "too short");
+    await waitFor(() => passphraseStatus() === "At least 12 characters.", "a short passphrase refused");
+    await type(inBackup('[data-passphrase="new"]'), "correct horse battery");
+    await type(inBackup('[data-passphrase="again"]'), "correct horse batterY");
+    await waitFor(() => passphraseStatus() === "The two passphrases are not the same.", "two passphrases that differ");
+    if (!savePassphrase().disabled) throw new Error("Save passphrase was enabled with two passphrases that differ");
+    await type(inBackup('[data-passphrase="again"]'), "correct horse battery");
+    await waitFor(() => !savePassphrase().disabled, "Save passphrase enabled");
+    const encryptedName = inBackup("[data-backup-file-name]").textContent.trim();
+    if (!encryptedName.endsWith(".dump.age")) throw new Error(`the encrypted backup would be named ${encryptedName}`);
+    await stage("backup-passphrase", { encryptedName });
+    await click(savePassphrase(), "save the passphrase");
+    await waitFor(() => inBackup("[data-backup-encrypt-on]") && !inBackup("[data-passphrase-setter]"), "the passphrase saved");
+    await click(inBackup("[data-backup-now]"), "back up now, encrypted");
+    const sealedResult = await waitFor(() => inBackup("[data-backup-result]"), "the encrypted backup to end", 60000);
+    const sealedFile = sealedResult.querySelector(".font-mono")?.textContent.trim();
+    if (sealedResult.dataset.backupResult !== "ok" || !sealedFile?.startsWith("__WORK__/backups/Demo-PostgreSQL_puricat_e2e_") || !sealedFile.endsWith(".dump.age"))
+      throw new Error(`the encrypted backup ended with: ${sealedResult.textContent.replace(/\s+/g, " ").trim()}`);
+    await waitFor(() => all("[data-backup-run]").length === 2 && inBackup("[data-backup-run] [data-backup-run-encrypted]"), "the encrypted run first in the history");
+    await stage("backup-encrypted", { sealedFile });
+    // Another passphrase from now on: the backup just made keeps the one it was made with.
+    await click(inBackup("[data-backup-passphrase-change]"), "change the passphrase");
+    await waitFor(() => inBackup("[data-passphrase-setter]")?.textContent.includes("Backups made before keep the passphrase they were made with."), "the form to change the passphrase");
+    await type(inBackup('[data-passphrase="new"]'), "another passphrase 2026");
+    await type(inBackup('[data-passphrase="again"]'), "another passphrase 2026");
+    await click(await waitFor(() => !savePassphrase().disabled && savePassphrase(), "Save passphrase enabled"), "save the new passphrase");
+    await waitFor(() => inBackup("[data-backup-encrypt-on]"), "the new passphrase saved");
+
+    // The restore asks for the passphrase the file was made with, and checks it first.
+    const sealedId = (await invoke("list_connections")).find((c) => c.name === "Demo PostgreSQL").id;
+    await invoke("run_sql", { id: sealedId, tab: "e2e-restore-sealed", database: "puricat_e2e_restored", sql: "DELETE FROM shop.orders WHERE id > 1000", options: { maxRows: 10, changeLimit: null } });
+    await invoke("close_console", { tab: "e2e-restore-sealed" });
+    if ((await ordersIn("Demo PostgreSQL", "puricat_e2e_restored", "shop")) !== 1000) throw new Error("the rows to bring back were not deleted");
+    await click(inBackup("[data-backup-restore]"), "restore the encrypted backup…");
+    await waitFor(() => inRestore('[data-restore-passphrase="ask"]'), "the restore to ask for the passphrase", 20000);
+    const gateText = () => inRestore("[data-restore-passphrase]").textContent.replace(/\s+/g, " ").trim();
+    if (!gateText().includes("Encrypted with another passphrase than the one saved in the Keychain")) throw new Error(`the restore said: ${gateText()}`);
+    await click(exact('[data-restore-dialog] [role="radio"]', "A database that exists"), "over a database that exists");
+    await setChoice(await waitFor(() => inRestore("[data-restore-target]")?.querySelector('option[value="puricat_e2e_restored"]') && inRestore("[data-restore-target]"), "the databases to restore over", 20000), "puricat_e2e_restored");
+    const sealedTyped = await waitFor(() => inRestore("[data-restore-typed]"), "the field to type the name", 20000);
+    const firstBox = inRestore("[data-restore-backup-first]");
+    if (firstBox.checked) await click(firstBox, "no backup first");
+    await type(sealedTyped, "puricat_e2e_restored");
+    await sleep(150);
+    if (!inRestore("[data-restore-run]").disabled) throw new Error("Replace was enabled before the passphrase was given");
+    await type(inRestore('[data-passphrase="restore"]'), "not the passphrase at all");
+    await click(inRestore("[data-passphrase-check]"), "check a wrong passphrase");
+    await waitFor(() => inRestore('[data-passphrase-result="wrong"]'), "a wrong passphrase refused", 20000);
+    if (!inRestore("[data-restore-run]").disabled) throw new Error("Replace was enabled with a wrong passphrase");
+    await type(inRestore('[data-passphrase="restore"]'), "correct horse battery");
+    await click(inRestore("[data-passphrase-check]"), "check the passphrase");
+    await waitFor(() => inRestore('[data-passphrase-result="opens"]'), "the passphrase to open the backup", 20000);
+    await waitFor(() => !inRestore("[data-restore-run]").disabled, "Replace enabled once the passphrase opens the backup");
+    const gateSaid = gateText();
+    await stage("restore-passphrase", { gate: gateSaid });
+    await click(inRestore("[data-restore-run]"), "restore the encrypted backup over the database");
+    const sealedRestore = await waitFor(() => inRestore("[data-restore-result]"), "the encrypted restore to end", 60000);
+    const sealedSaid = sealedRestore.textContent.replace(/\s+/g, " ").trim();
+    if (sealedRestore.dataset.restoreResult !== "ok" || !sealedSaid.includes("Restored over “puricat_e2e_restored”")) throw new Error(`the encrypted restore ended with: ${sealedSaid}`);
+    const sealedBack = await ordersIn("Demo PostgreSQL", "puricat_e2e_restored", "shop");
+    if (sealedBack !== 1250) throw new Error(`after the encrypted restore the database holds ${sealedBack} orders`);
+    await click(inRestore("[data-restore-close]"), "close the restore dialog");
+    await waitFor(() => !restoreDialog(), "the restore dialog to close");
+    await closeBackup();
+    log.push({ stage: "backup-encrypted", encryptedName, sealedFile, gate: gateSaid, said: sealedSaid, orders: sealedBack });
+
 
     // ---- editing: type, paste from a spreadsheet, undo, review, save ------------------
     const gridEl = () => document.querySelector(`${panelSel} [role="grid"]`);

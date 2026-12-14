@@ -12,8 +12,13 @@
 //! table, view and routine it holds before it creates it, and `pg_restore --clean` does
 //! the same for an archive, in the load's one transaction.
 //!
+//! An encrypted backup ([ADR 0052]) is opened with its passphrase before anything else: a
+//! SQL dump is decrypted as it is read, an archive into a private temporary folder, where
+//! `pg_restore` reads it and from which it is removed.
+//!
 //! [ADR 0022]: ../../../docs/adr/0022-restore-into-a-new-database.md
 //! [ADR 0049]: ../../../docs/adr/0049-restore-over-a-database.md
+//! [ADR 0052]: ../../../docs/adr/0052-encrypted-backups.md
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -34,7 +39,8 @@ use crate::backup::{
 use crate::model::{ConnectionProfile, Engine};
 use crate::{Error, Result};
 
-/// What a backup file is, read from the name PuriCat gave it.
+/// What a backup file is, read from the name PuriCat gave it. An encrypted file is the kind
+/// it was before it was encrypted ([`crate::crypt::is_encrypted`] says it is encrypted).
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -49,6 +55,7 @@ pub enum Kind {
 impl Kind {
     pub fn of(file: &Path) -> Option<Kind> {
         let name = file.file_name()?.to_string_lossy().to_ascii_lowercase();
+        let name = name.strip_suffix(crate::crypt::SUFFIX).unwrap_or(&name);
         if name.ends_with(".sql.gz") {
             Some(Kind::SqlGz)
         } else if name.ends_with(".sql") {
@@ -248,17 +255,35 @@ impl Read for Counted {
     }
 }
 
-fn sql_reader(file: std::fs::File, kind: Kind, read: Arc<AtomicU64>) -> Box<dyn Read + Send> {
+/// The statements of a SQL dump: decrypted when `passphrase` is given, then unpacked when
+/// gzipped. `read` counts the bytes of the file itself.
+fn sql_reader(
+    file: std::fs::File,
+    kind: Kind,
+    passphrase: Option<&str>,
+    read: Arc<AtomicU64>,
+) -> Result<Box<dyn Read + Send>> {
     let counted = Counted { file, read };
-    match kind {
-        Kind::SqlGz => Box::new(flate2::read::GzDecoder::new(counted)),
-        _ => Box::new(counted),
-    }
+    let source: Box<dyn Read + Send> = match passphrase {
+        Some(p) => Box::new(crate::crypt::reader(counted, p)?),
+        None => Box::new(counted),
+    };
+    Ok(match kind {
+        Kind::SqlGz => Box::new(flate2::read::GzDecoder::new(source)),
+        _ => source,
+    })
 }
 
-/// Read a SQL dump to its end before any of it is loaded: a file that does not unpack, or
-/// that lacks the dump tool's closing line, is not a whole backup. Stops early when asked.
-fn check_sql_file(file: &Path, kind: Kind, client: Client, stop: &AtomicBool) -> Result<()> {
+/// Read a SQL dump to its end before any of it is loaded: a file that does not decrypt or
+/// unpack, or that lacks the dump tool's closing line, is not a whole backup. Stops early
+/// when asked.
+fn check_sql_file(
+    file: &Path,
+    kind: Kind,
+    client: Client,
+    passphrase: Option<&str>,
+    stop: &AtomicBool,
+) -> Result<()> {
     let unreadable = |e: std::io::Error| {
         Error::Invalid(format!(
             "The backup file cannot be read: {e}. Nothing was loaded."
@@ -267,8 +292,9 @@ fn check_sql_file(file: &Path, kind: Kind, client: Client, stop: &AtomicBool) ->
     let mut source = sql_reader(
         std::fs::File::open(file).map_err(unreadable)?,
         kind,
+        passphrase,
         Arc::new(AtomicU64::new(0)),
-    );
+    )?;
     let mut chunk = vec![0u8; 256 * 1024];
     let mut tail: Vec<u8> = Vec::new();
     loop {
@@ -295,6 +321,34 @@ fn check_sql_file(file: &Path, kind: Kind, client: Client, stop: &AtomicBool) ->
     }
 }
 
+/// Decrypt the archive `sealed` into `plain`, a new file only its owner can read, in a
+/// private folder. The whole file is read, so a part that was changed or cut off is found
+/// here, before anything is loaded.
+fn open_archive(sealed: &Path, plain: &Path, passphrase: &str, stop: &AtomicBool) -> Result<()> {
+    let unreadable = |e: std::io::Error| {
+        Error::Invalid(format!(
+            "The backup file cannot be read to its end: {e}. It was changed or cut short. Nothing was loaded."
+        ))
+    };
+    let mut source = crate::crypt::reader(std::fs::File::open(sealed)?, passphrase)?;
+    let mut out = create_private(plain)?;
+    let mut chunk = vec![0u8; 256 * 1024];
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(Error::Conflict(
+                "The restore was stopped. Nothing was loaded.".into(),
+            ));
+        }
+        let n = source.read(&mut chunk).map_err(unreadable)?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&chunk[..n])?;
+    }
+    out.sync_all()?;
+    Ok(())
+}
+
 enum Feed {
     Chunk(Vec<u8>),
     Failed(String),
@@ -307,11 +361,13 @@ enum Feed {
 /// A SQL dump is read to its closing line before any of it is loaded, so a file that was
 /// cut short loads nothing. An archive is listed first; `pg_restore` finds a cut in its data
 /// only while loading, which ends the transaction and so loads nothing either.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     profile: &ConnectionProfile,
     password: Option<&str>,
     tool: &DumpTool,
     file: &Path,
+    passphrase: Option<&str>,
     database: &str,
     stop: &Arc<AtomicBool>,
     on_progress: impl FnMut(u64),
@@ -321,6 +377,7 @@ pub async fn run(
         password,
         tool,
         file,
+        passphrase,
         database,
         Mode::New,
         stop,
@@ -335,11 +392,13 @@ pub async fn run(
 ///
 /// On PostgreSQL a load that fails or is stopped changes nothing, the drops included: they
 /// run in the load's one transaction. On MySQL it leaves what was replaced up to then.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_over(
     profile: &ConnectionProfile,
     password: Option<&str>,
     tool: &DumpTool,
     file: &Path,
+    passphrase: Option<&str>,
     database: &str,
     stop: &Arc<AtomicBool>,
     on_progress: impl FnMut(u64),
@@ -349,6 +408,7 @@ pub async fn run_over(
         password,
         tool,
         file,
+        passphrase,
         database,
         Mode::Over,
         stop,
@@ -363,6 +423,7 @@ async fn load(
     password: Option<&str>,
     tool: &DumpTool,
     file: &Path,
+    passphrase: Option<&str>,
     database: &str,
     mode: Mode,
     stop: &Arc<AtomicBool>,
@@ -394,13 +455,43 @@ async fn load(
     }
     let client = client_for(tool, kind)?;
     let started = Instant::now();
+    // An encrypted file is opened with its passphrase first: a wrong one stops here.
+    let passphrase = match (crate::crypt::is_encrypted(file), passphrase) {
+        (false, _) => None,
+        (true, Some(p)) => {
+            let (path, key) = (file.to_path_buf(), p.to_string());
+            tokio::task::spawn_blocking(move || crate::crypt::check(&path, &key))
+                .await
+                .map_err(|e| Error::Unsupported(e.to_string()))??;
+            Some(p.to_string())
+        }
+        (true, None) => {
+            return Err(Error::Passphrase(
+                "This backup is encrypted: its passphrase is needed to restore it.".into(),
+            ))
+        }
+    };
     // Through an SSH tunnel the client tools dial its local end, open for the whole restore.
     let (reached, _tunnel) = crate::ssh::reach(profile).await?;
     let profile = &reached;
+    let private = PrivateDir::new()?;
 
     // ---- the file, before anything is loaded from it ----
+    // An encrypted archive is decrypted into the private folder; pg_restore reads it there.
+    let archive = match (&passphrase, kind) {
+        (Some(key), Kind::Archive) => {
+            let plain = private.0.join("archive.dump");
+            let (sealed, to, key, flag) =
+                (file.to_path_buf(), plain.clone(), key.clone(), stop.clone());
+            tokio::task::spawn_blocking(move || open_archive(&sealed, &to, &key, &flag))
+                .await
+                .map_err(|e| Error::Unsupported(e.to_string()))??;
+            plain
+        }
+        _ => file.to_path_buf(),
+    };
     if kind == Kind::Archive {
-        list_archive(profile, tool, file)
+        list_archive(profile, tool, &archive)
             .await
             .map_err(|e| match e {
                 Error::Database(text) => Error::Invalid(
@@ -410,10 +501,17 @@ async fn load(
                 other => other,
             })?;
     } else {
-        let (path, flag, made_by) = (file.to_path_buf(), stop.clone(), tool.client);
-        tokio::task::spawn_blocking(move || check_sql_file(&path, kind, made_by, &flag))
-            .await
-            .map_err(|e| Error::Unsupported(e.to_string()))??;
+        let (path, flag, made_by, key) = (
+            file.to_path_buf(),
+            stop.clone(),
+            tool.client,
+            passphrase.clone(),
+        );
+        tokio::task::spawn_blocking(move || {
+            check_sql_file(&path, kind, made_by, key.as_deref(), &flag)
+        })
+        .await
+        .map_err(|e| Error::Unsupported(e.to_string()))??;
     }
     if stop.load(Ordering::Relaxed) {
         return Err(Error::Conflict(
@@ -422,7 +520,6 @@ async fn load(
     }
 
     // ---- the client ----
-    let private = PrivateDir::new()?;
     let mut cmd = Command::new(&client);
     cmd.env_clear()
         .env("PATH", path_with(client.parent()))
@@ -440,7 +537,7 @@ async fn load(
         }
         _ => {
             cmd.args(match kind {
-                Kind::Archive => pg_restore_args(profile, database, file, mode),
+                Kind::Archive => pg_restore_args(profile, database, &archive, mode),
                 _ => psql_args(profile, database),
             });
             cmd.envs(pg_env(profile, password));
@@ -475,10 +572,13 @@ async fn load(
     let read = Arc::new(AtomicU64::new(0));
     let (sender, mut feed) = tokio::sync::mpsc::channel::<Feed>(4);
     if streamed {
-        let (path, counter) = (file.to_path_buf(), read.clone());
+        let (path, counter, key) = (file.to_path_buf(), read.clone(), passphrase.clone());
         std::thread::spawn(move || {
-            let mut source = match std::fs::File::open(&path) {
-                Ok(f) => sql_reader(f, kind, counter),
+            let opened = std::fs::File::open(&path)
+                .map_err(Error::from)
+                .and_then(|f| sql_reader(f, kind, key.as_deref(), counter));
+            let mut source = match opened {
+                Ok(source) => source,
                 Err(e) => {
                     let _ = sender.blocking_send(Feed::Failed(e.to_string()));
                     return;
@@ -605,6 +705,20 @@ mod tests {
         assert_eq!(kind("/b/SHOP.SQL.GZ"), Some(Kind::SqlGz));
         assert_eq!(kind("/b/notes.txt"), None);
         assert_eq!(kind("/b/archive.gz"), None);
+        // Encrypted: the kind it was before.
+        assert_eq!(
+            kind("/b/Shop_shopdb_2026-12-15_101500.sql.gz.age"),
+            Some(Kind::SqlGz)
+        );
+        assert_eq!(
+            kind("/b/Shop_shopdb_2026-12-15_101500.sql.age"),
+            Some(Kind::Sql)
+        );
+        assert_eq!(
+            kind("/b/Shop_shopdb_2026-12-15_101500.dump.age"),
+            Some(Kind::Archive)
+        );
+        assert_eq!(kind("/b/notes.age"), None);
     }
 
     #[test]
@@ -798,21 +912,21 @@ mod tests {
 
         let plain = dir.join("a.sql");
         std::fs::write(&plain, whole).unwrap();
-        assert!(check_sql_file(&plain, Kind::Sql, Client::Mysql, &stop).is_ok());
+        assert!(check_sql_file(&plain, Kind::Sql, Client::Mysql, None, &stop).is_ok());
         // The closing line of another vendor's tool is not this one's.
-        assert!(check_sql_file(&plain, Kind::Sql, Client::Postgres, &stop).is_err());
+        assert!(check_sql_file(&plain, Kind::Sql, Client::Postgres, None, &stop).is_err());
 
         let gz = dir.join("a.sql.gz");
         let mut packed = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         packed.write_all(whole.as_bytes()).unwrap();
         let bytes = packed.finish().unwrap();
         std::fs::write(&gz, &bytes).unwrap();
-        assert!(check_sql_file(&gz, Kind::SqlGz, Client::Mysql, &stop).is_ok());
+        assert!(check_sql_file(&gz, Kind::SqlGz, Client::Mysql, None, &stop).is_ok());
 
         // Cut short: it does not unpack to its end.
         let cut = dir.join("cut.sql.gz");
         std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
-        let refused = check_sql_file(&cut, Kind::SqlGz, Client::Mysql, &stop).unwrap_err();
+        let refused = check_sql_file(&cut, Kind::SqlGz, Client::Mysql, None, &stop).unwrap_err();
         assert!(
             matches!(&refused, Error::Invalid(m) if m.contains("Nothing was loaded")),
             "{refused}"
@@ -824,15 +938,81 @@ mod tests {
             "CREATE TABLE t (id INT);\nINSERT INTO t VALUES (1",
         )
         .unwrap();
-        let refused = check_sql_file(&partial, Kind::Sql, Client::Mysql, &stop).unwrap_err();
+        let refused = check_sql_file(&partial, Kind::Sql, Client::Mysql, None, &stop).unwrap_err();
         assert!(
             matches!(&refused, Error::Invalid(m) if m.contains("closing line")),
             "{refused}"
         );
         // Asked to stop: nothing more is read.
-        let halted =
-            check_sql_file(&plain, Kind::Sql, Client::Mysql, &AtomicBool::new(true)).unwrap_err();
+        let halted = check_sql_file(
+            &plain,
+            Kind::Sql,
+            Client::Mysql,
+            None,
+            &AtomicBool::new(true),
+        )
+        .unwrap_err();
         assert!(matches!(halted, Error::Conflict(_)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_encrypted_dump_is_read_through_with_its_passphrase() {
+        let dir = std::env::temp_dir().join(format!(
+            "puricat-restore-test-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let stop = AtomicBool::new(false);
+        let whole = "CREATE TABLE t (id INT);\n-- Dump completed on 2026-12-15 10:15:00\n";
+        let key = "correct horse battery";
+
+        // Gzipped first, then encrypted, as a backup writes it.
+        let sealed = dir.join("a.sql.gz.age");
+        let mut packed = flate2::write::GzEncoder::new(
+            crate::crypt::writer(Vec::new(), key).unwrap(),
+            flate2::Compression::default(),
+        );
+        packed.write_all(whole.as_bytes()).unwrap();
+        let bytes = packed.finish().unwrap().finish().unwrap();
+        std::fs::write(&sealed, &bytes).unwrap();
+        let kind = Kind::of(&sealed).unwrap();
+        assert!(check_sql_file(&sealed, kind, Client::Mysql, Some(key), &stop).is_ok());
+        let wrong = check_sql_file(
+            &sealed,
+            kind,
+            Client::Mysql,
+            Some("correct horse batterie"),
+            &stop,
+        )
+        .unwrap_err();
+        assert_eq!(wrong.kind(), "passphrase", "{wrong}");
+
+        // Cut short: the end of the encryption is missing, so it is not read to its end.
+        let cut = dir.join("cut.sql.gz.age");
+        std::fs::write(&cut, &bytes[..bytes.len() - 8]).unwrap();
+        let refused = check_sql_file(&cut, kind, Client::Mysql, Some(key), &stop).unwrap_err();
+        assert!(
+            matches!(&refused, Error::Invalid(m) if m.contains("Nothing was loaded")),
+            "{refused}"
+        );
+
+        // An archive is decrypted whole into a file of its own, or not at all.
+        let archive = dir.join("a.dump.age");
+        let mut out = crate::crypt::writer(Vec::new(), key).unwrap();
+        out.write_all(&[42u8; 100_000]).unwrap();
+        let bytes = out.finish().unwrap();
+        std::fs::write(&archive, &bytes).unwrap();
+        let plain = dir.join("plain.dump");
+        open_archive(&archive, &plain, key, &stop).unwrap();
+        assert_eq!(std::fs::read(&plain).unwrap(), vec![42u8; 100_000]);
+        std::fs::write(&archive, &bytes[..bytes.len() - 100]).unwrap();
+        let cut_plain = dir.join("cut.dump");
+        let refused = open_archive(&archive, &cut_plain, key, &stop).unwrap_err();
+        assert!(
+            matches!(&refused, Error::Invalid(m) if m.contains("changed or cut short")),
+            "{refused}"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -30,6 +30,10 @@ pub enum Error {
     /// The SSH server's host key is not known yet; the UI can offer to trust it.
     #[error("{0}")]
     HostKey(String),
+    /// An encrypted backup needs a passphrase, or another one than it was given; the UI can
+    /// ask for it.
+    #[error("{0}")]
+    Passphrase(String),
 }
 
 impl Error {
@@ -44,6 +48,7 @@ impl Error {
             Error::Conflict(_) => "conflict",
             Error::Io(_) => "io",
             Error::HostKey(_) => "host_key",
+            Error::Passphrase(_) => "passphrase",
         }
     }
 

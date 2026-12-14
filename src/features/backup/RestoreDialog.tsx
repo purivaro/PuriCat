@@ -10,6 +10,7 @@ import { errorMessage, ipc } from "../../lib/ipc";
 import type { BackupRun, ConnectionView, RestoreOverPlan, RestorePlan } from "../../lib/types";
 import { nodeKey, useConnections } from "../../stores/connections";
 import { useWorkspace } from "../../stores/workspace";
+import { type Gate, gatePassphrase, gateReady, PassphraseGate, useGate } from "./Passphrase";
 import { isServerOwn, restoredName, sizeText } from "./schedule";
 
 type Mode = "new" | "over";
@@ -54,10 +55,21 @@ interface BodyProps {
 
 function Body(props: BodyProps) {
   const [mode, setMode] = useState<Mode>("new");
-  return mode === "new" ? <IntoNew {...props} mode={mode} onMode={setMode} /> : <OverExisting {...props} mode={mode} onMode={setMode} />;
+  // An encrypted backup's passphrase, checked once for both ways of restoring it.
+  const [gate, check, edited] = useGate(props.connection.id, props.run);
+  const passphrase = { gate, onCheck: check, onEdit: edited };
+  return mode === "new" ? (
+    <IntoNew {...props} mode={mode} onMode={setMode} passphrase={passphrase} />
+  ) : (
+    <OverExisting {...props} mode={mode} onMode={setMode} passphrase={passphrase} />
+  );
 }
 
-type FormProps = BodyProps & { mode: Mode; onMode: (mode: Mode) => void };
+type FormProps = BodyProps & {
+  mode: Mode;
+  onMode: (mode: Mode) => void;
+  passphrase: { gate: Gate; onCheck: (passphrase: string) => void; onEdit: () => void };
+};
 
 /** The title row: what the dialog does, on which connection. */
 function Head({ title, connection, locked }: { title: string; connection: ConnectionView; locked: boolean }) {
@@ -205,7 +217,7 @@ function useAlive() {
 
 type Plan = ({ plan: RestorePlan } | { problem: string }) & { name: string };
 
-function IntoNew({ connection, run, onBusy, onClose, mode, onMode }: FormProps) {
+function IntoNew({ connection, run, onBusy, onClose, mode, onMode, passphrase }: FormProps) {
   const { t } = useTranslation();
   const [name, setName] = useState(() => restoredName(run.database, new Date(run.startedAt)));
   // The backend's answer for one name: the statement may only run while it is the one on screen.
@@ -231,7 +243,7 @@ function IntoNew({ connection, run, onBusy, onClose, mode, onMode }: FormProps) 
   }, [connection.id, run.id, name]);
 
   const current = plan?.name === name;
-  const ready = !!plan && current && "plan" in plan && !connection.readOnly && !running && !done;
+  const ready = !!plan && current && "plan" in plan && gateReady(passphrase.gate) && !connection.readOnly && !running && !done;
   const production = connection.environment === "production";
 
   const restore = async (e: FormEvent) => {
@@ -242,7 +254,9 @@ function IntoNew({ connection, run, onBusy, onClose, mode, onMode }: FormProps) 
     setRunning({ job, bytes: 0, since: Date.now() });
     onBusy(true);
     try {
-      const restored = await ipc.restoreBackup(connection.id, run.id, name, job, (bytes) => setRunning((r) => (r ? { ...r, bytes } : r)));
+      const restored = await ipc.restoreBackup(connection.id, run.id, name, gatePassphrase(passphrase.gate), job, (bytes) =>
+        setRunning((r) => (r ? { ...r, bytes } : r)),
+      );
       if (alive.current) setDone({ database: restored.database, seconds: Math.max(1, Math.round(restored.durationMs / 1000)) });
     } catch (err) {
       if (alive.current) setFailure(errorMessage(err));
@@ -263,6 +277,7 @@ function IntoNew({ connection, run, onBusy, onClose, mode, onMode }: FormProps) 
       <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-5 py-4">
         <Source run={run} mode={mode} onMode={onMode} locked={!!running || !!done} />
         <ReadOnly connection={connection} />
+        {!done && <PassphraseGate {...passphrase} disabled={!!running} />}
 
         <Field label={t("restore.name")} hint={t("restore.nameHint")}>
           <Input data-restore-name value={name} disabled={!!running || !!done} onChange={(e) => setName(e.target.value)} />
@@ -348,7 +363,7 @@ function reloadDatabase(connectionId: string, database: string) {
   }
 }
 
-function OverExisting({ connection, run, onBusy, onClose, mode, onMode }: FormProps) {
+function OverExisting({ connection, run, onBusy, onClose, mode, onMode, passphrase }: FormProps) {
   const { t } = useTranslation();
   const mysql = connection.engine === "mysql";
   const production = connection.environment === "production";
@@ -384,7 +399,7 @@ function OverExisting({ connection, run, onBusy, onClose, mode, onMode }: FormPr
 
   const databases = listed?.status === "ready" ? listed.items.filter((d) => !d.system && !isServerOwn(connection.engine, d.name)).map((d) => d.name) : null;
   const current = plan?.target === target ? plan : null;
-  const ready = !!current && "plan" in current && typed === target && !connection.readOnly && !blocked && !running && !done;
+  const ready = !!current && "plan" in current && typed === target && gateReady(passphrase.gate) && !connection.readOnly && !blocked && !running && !done;
 
   const restore = async (e: FormEvent) => {
     e.preventDefault();
@@ -394,7 +409,7 @@ function OverExisting({ connection, run, onBusy, onClose, mode, onMode }: FormPr
     setRunning({ job, step: backupFirst ? "backup" : "load", bytes: 0, since: Date.now() });
     onBusy(true);
     try {
-      const restored = await ipc.restoreOver(connection.id, run.id, target, typed, backupFirst, job, (step) =>
+      const restored = await ipc.restoreOver(connection.id, run.id, target, typed, backupFirst, gatePassphrase(passphrase.gate), job, (step) =>
         setRunning((r) => (r ? { ...r, step: step.step, bytes: step.bytes } : r)),
       );
       if (alive.current) setDone({ database: restored.database, seconds: Math.max(1, Math.round(restored.durationMs / 1000)), backup: restored.backup });
@@ -416,6 +431,7 @@ function OverExisting({ connection, run, onBusy, onClose, mode, onMode }: FormPr
       <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto px-5 py-4">
         <Source run={run} mode={mode} onMode={onMode} locked={!!running || !!done} />
         <ReadOnly connection={connection} />
+        {!done && <PassphraseGate {...passphrase} disabled={!!running} />}
 
         <Field label={t("restore.target")}>
           <select data-restore-target value={target} disabled={!!running || !!done || !databases} onChange={(e) => setTarget(e.target.value)} className={select}>
@@ -438,7 +454,9 @@ function OverExisting({ connection, run, onBusy, onClose, mode, onMode }: FormPr
                     <span className="font-medium text-fg">{t("restore.overBackupStep", { database: target })}</span>
                     <span data-selectable className="block font-mono text-[11px] break-all text-fg-subtle">
                       {current.plan.backupFolder}/{mysql ? "….sql.gz" : "….dump"}
+                      {current.plan.backupEncrypted && ".age"}
                     </span>
+                    {current.plan.backupEncrypted && <span className="block text-fg-muted">{t("restore.overBackupEncrypted")}</span>}
                   </li>
                 )}
                 <li>

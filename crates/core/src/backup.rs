@@ -306,14 +306,22 @@ pub struct BackupRequest {
     pub format: Format,
     /// Gzip a SQL dump. A custom archive is compressed by `pg_dump` itself.
     pub compress: bool,
+    /// Encrypt the file with the backup passphrase ([`crate::crypt`]).
+    #[serde(default)]
+    pub encrypt: bool,
 }
 
 impl BackupRequest {
-    pub fn extension(&self) -> &'static str {
-        match (self.format, self.compress) {
+    pub fn extension(&self) -> String {
+        let plain = match (self.format, self.compress) {
             (Format::Custom, _) => "dump",
             (Format::Sql, true) => "sql.gz",
             (Format::Sql, false) => "sql",
+        };
+        if self.encrypt {
+            format!("{plain}{}", crate::crypt::SUFFIX)
+        } else {
+            plain.to_string()
         }
     }
 }
@@ -569,25 +577,76 @@ impl Drop for Partial {
     }
 }
 
+type Sealed = age::stream::StreamWriter<std::fs::File>;
+
+/// Where a SQL dump goes as it comes: gzipped first when asked, then encrypted when asked.
 enum Sink {
     Plain(std::fs::File),
     Gzip(Box<flate2::write::GzEncoder<std::fs::File>>),
+    Sealed(Box<Sealed>),
+    GzipSealed(Box<flate2::write::GzEncoder<Sealed>>),
 }
 
 impl Sink {
+    fn new(file: std::fs::File, compress: bool, passphrase: Option<&str>) -> std::io::Result<Sink> {
+        fn gzip<W: Write>(w: W) -> flate2::write::GzEncoder<W> {
+            flate2::write::GzEncoder::new(w, flate2::Compression::default())
+        }
+        Ok(match (compress, passphrase) {
+            (false, None) => Sink::Plain(file),
+            (true, None) => Sink::Gzip(Box::new(gzip(file))),
+            (false, Some(p)) => Sink::Sealed(Box::new(crate::crypt::writer(file, p)?)),
+            (true, Some(p)) => Sink::GzipSealed(Box::new(gzip(crate::crypt::writer(file, p)?))),
+        })
+    }
+
     fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
         match self {
             Sink::Plain(f) => f.write_all(bytes),
             Sink::Gzip(g) => g.write_all(bytes),
+            Sink::Sealed(s) => s.write_all(bytes),
+            Sink::GzipSealed(g) => g.write_all(bytes),
         }
     }
 
+    /// Write what each layer still holds and its end, innermost last.
     fn finish(self) -> std::io::Result<std::fs::File> {
         match self {
             Sink::Plain(f) => Ok(f),
             Sink::Gzip(g) => g.finish(),
+            Sink::Sealed(s) => s.finish(),
+            Sink::GzipSealed(g) => g.finish()?.finish(),
         }
     }
+}
+
+/// Encrypt the archive `pg_dump` wrote in the private folder into `sealed`, a new file only
+/// its owner can read. `None` when stopped. Each piece is written as it is read, so the
+/// archive's plain bytes never reach the backup folder.
+async fn seal_archive(
+    plain: &Path,
+    sealed: &Path,
+    passphrase: &str,
+    stop: &AtomicBool,
+) -> Result<Option<()>> {
+    use std::io::Read;
+    let mut source = std::fs::File::open(plain)?;
+    let mut out = crate::crypt::writer(create_private(sealed)?, passphrase)?;
+    let mut chunk = vec![0u8; 256 * 1024];
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(None);
+        }
+        let n = source.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        out.write_all(&chunk[..n])?;
+        // A large archive takes a while: let the stop and the rest of the app be heard.
+        tokio::task::yield_now().await;
+    }
+    out.finish()?.sync_all()?;
+    Ok(Some(()))
 }
 
 fn stopped() -> Error {
@@ -621,11 +680,16 @@ pub fn dump_is_complete(client: Client, tail: &[u8]) -> bool {
 
 /// Back one database up into `request.destination`. `on_progress` is told how many bytes of
 /// the dump exist so far (before compression, for a SQL dump). Setting `stop` ends the tool; nothing is kept then, nor after any failure.
+///
+/// An encrypted backup (`request.encrypt`) needs `passphrase`. A SQL dump is encrypted as it
+/// comes from the tool. An archive is written by `pg_dump` into a private temporary folder,
+/// checked there, and encrypted into the backup folder; the plain archive is removed.
 pub async fn run(
     profile: &ConnectionProfile,
     password: Option<&str>,
     tool: &DumpTool,
     request: &BackupRequest,
+    passphrase: Option<&str>,
     stop: &AtomicBool,
     mut on_progress: impl FnMut(u64),
 ) -> Result<BackupOutcome> {
@@ -642,6 +706,15 @@ pub async fn run(
     if request.database.is_empty() || request.database.contains('\0') {
         return Err(Error::Invalid("A database name is needed".into()));
     }
+    let passphrase = match (request.encrypt, passphrase) {
+        (false, _) => None,
+        (true, Some(p)) if !p.is_empty() => Some(p),
+        (true, _) => {
+            return Err(Error::Invalid(
+                "This backup is to be encrypted, and no backup passphrase is saved. Set one in the backup dialog. No file was made.".into(),
+            ))
+        }
+    };
     if !request.destination.is_dir() {
         return Err(Error::Invalid(format!(
             "The folder {} does not exist.",
@@ -657,7 +730,7 @@ pub async fn run(
         &profile.name,
         &request.database,
         chrono::Local::now().naive_local(),
-        request.extension(),
+        &request.extension(),
     );
     let target = request.destination.join(&name);
     if target.exists() {
@@ -673,6 +746,12 @@ pub async fn run(
     let _ = std::fs::remove_file(&partial.path);
 
     let private = PrivateDir::new()?;
+    // Where pg_dump writes an archive: the unfinished file itself, or, when the backup is
+    // encrypted, a file in the private folder that is encrypted into the unfinished one.
+    let archive = match passphrase {
+        Some(_) => private.0.join("archive.dump"),
+        None => partial.path.clone(),
+    };
     let mut cmd = Command::new(&tool.path);
     cmd.env_clear()
         .env("PATH", path_with(Path::new(&tool.path).parent()))
@@ -700,7 +779,7 @@ pub async fn run(
                 profile,
                 &request.database,
                 request.format,
-                (!streamed).then_some(partial.path.as_path()),
+                (!streamed).then_some(archive.as_path()),
             ));
             cmd.envs(pg_env(profile, password));
         }
@@ -712,15 +791,11 @@ pub async fn run(
     });
 
     let mut sink = if streamed {
-        let file = create_private(&partial.path)?;
-        Some(if request.compress {
-            Sink::Gzip(Box::new(flate2::write::GzEncoder::new(
-                file,
-                flate2::Compression::default(),
-            )))
-        } else {
-            Sink::Plain(file)
-        })
+        Some(Sink::new(
+            create_private(&partial.path)?,
+            request.compress,
+            passphrase,
+        )?)
     } else {
         None
     };
@@ -781,7 +856,7 @@ pub async fn run(
                     return Err(stopped());
                 }
                 if !streamed {
-                    if let Ok(meta) = std::fs::metadata(&partial.path) {
+                    if let Ok(meta) = std::fs::metadata(&archive) {
                         on_progress(meta.len());
                     }
                 }
@@ -805,9 +880,17 @@ pub async fn run(
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&partial.path, std::fs::Permissions::from_mode(0o600))?;
+            std::fs::set_permissions(&archive, std::fs::Permissions::from_mode(0o600))?;
         }
-        list_archive(profile, tool, &partial.path).await?;
+        list_archive(profile, tool, &archive).await?;
+        if let Some(passphrase) = passphrase {
+            if seal_archive(&archive, &partial.path, passphrase, stop)
+                .await?
+                .is_none()
+            {
+                return Err(stopped());
+            }
+        }
     }
 
     std::fs::rename(&partial.path, &target)?;
