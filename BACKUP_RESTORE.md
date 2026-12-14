@@ -1,6 +1,6 @@
 # Backup and restore
 
-**Status: backups are built; a restore into a new database is built; a restore over an existing database is not.** PuriCat makes a backup of one MySQL or PostgreSQL database with the vendor's own dump tool, when you ask and on a schedule, into a folder you choose. It can load one of its backups into a **new** database on the same connection, so that you can look at it beside the original. Replacing an existing database is done with the vendor's tools, outside PuriCat: the commands are below. The decision records are [ADR 0021](docs/adr/0021-backups-with-dump-tools.md) (backups, which builds on [ADR 0010](docs/adr/0010-backup-scheduler.md)) and [ADR 0022](docs/adr/0022-restore-into-a-new-database.md) (restore).
+**Status: backups are built; a restore into a new database and a restore over an existing one are built.** PuriCat makes a backup of one MySQL or PostgreSQL database with the vendor's own dump tool, when you ask and on a schedule, into a folder you choose. It can load one of its backups into a **new** database on the same connection, so that you can look at it beside the original, or **over a database that exists**, after you typed its name and, by default, after a backup of it. The decision records are [ADR 0021](docs/adr/0021-backups-with-dump-tools.md) (backups, which builds on [ADR 0010](docs/adr/0010-backup-scheduler.md)), [ADR 0022](docs/adr/0022-restore-into-a-new-database.md) (restore into a new database) and [ADR 0049](docs/adr/0049-restore-over-a-database.md) (restore over a database).
 
 **Verified on one pair of versions**: `mysqldump` and `mysql` 9.3.0 with MySQL 9.3.0, and `pg_dump`, `pg_restore` and `psql` 16.13 with PostgreSQL 16.13, on macOS. Until you have restored one of your own backups, treat it as untested: only a restore proves a backup. [TESTING.md](TESTING.md) says what was run.
 
@@ -86,11 +86,35 @@ When a restore fails or is stopped:
 
 In both cases the database that was created for the restore is still there, and the message says so. PuriCat does not drop it by itself: drop it from its menu (**Drop database…**) before trying again with the same name.
 
-Not possible in PuriCat: restoring over an existing database, restoring onto another connection, restoring a file PuriCat did not make. A read-only connection cannot restore. A restore is not recorded in the history.
+Not possible in PuriCat: restoring onto another connection, restoring a file PuriCat did not make. A read-only connection cannot restore. A restore is not recorded in the history.
+
+## Restoring a backup over a database that exists
+
+In the same dialog, choose **A database that exists**:
+
+- **Choose the database to replace.** Nothing is chosen for you, not even the database the backup came from (it is in the list, marked). The server's own databases are not offered.
+- **What will run is shown first**: the backup of it that is made before, and the program that loads the backup. Also how many tables and views the database holds now.
+- **What is replaced**: each table, view and routine in the backup replaces the one of its name, rows included. **What the backup does not hold stays as it is**: a table created after the backup is still there afterwards. The database itself is not dropped: its owner, grants, settings and character set stay.
+- **Back up “…” first** is ticked when the dialog opens. That backup goes into the folder of the database's own backups or, if it has none, into the folder of the backup you restore. It is gzipped SQL on MySQL and an archive on PostgreSQL, and it is in the history as a backup made by hand (never deleted by retention). If it fails or is stopped, nothing is loaded. On a Production connection, unticking it shows a warning.
+- **Type the database's name** to confirm. While tabs of that database have unsaved changes or an open transaction, the restore cannot start.
+- Afterwards, the database's open tabs and its tree on the left are read again.
+
+When a restore over a database fails or is stopped:
+
+| Engine | What the database holds |
+|---|---|
+| PostgreSQL | What it held before. The archive's drops and the load are one transaction, ended by the first error |
+| MySQL | What was loaded up to then is replaced, the rest is as it was. A load cannot be undone: restore the backup made first to go back (the message names its file) |
+
+What cannot be restored over a database:
+
+- **A PostgreSQL backup in SQL format.** `pg_dump` writes nothing that removes what is there, so the load would stop at the first table. Restore it into a new database, or make backups in PostgreSQL's own format (the default).
+- **A PostgreSQL database with something that depends on the backup's tables** and is not in the backup, such as a view or a table created after the backup in one of its schemas. The server refuses to drop the table or the schema it depends on, and nothing changes. The message names the object; drop it first, or restore into a new database.
+- **MySQL in use.** A load waits for the locks of whoever is using a table it replaces; **Stop** ends it.
 
 ## Restoring a backup by hand
 
-For what PuriCat does not do, above all replacing an existing database. Restore into a **new, empty database** first, and look at it, before anything else. Replace the names in capitals.
+For what PuriCat does not do: a file PuriCat did not make, another server, a PostgreSQL SQL dump over a database. Restore into a **new, empty database** first, and look at it, before anything else. Replace the names in capitals.
 
 MySQL (`.sql.gz`, or `.sql` without the `gunzip`):
 
@@ -127,7 +151,8 @@ Backup files are **not encrypted**. Anyone who can read the folder can read the 
 
 ## Planned, not built
 
-- **Restore over an existing database**, with these rules: the default target is never the source database; it requires typing the database's name, and on a Production connection a fresh backup is offered first; an AI agent cannot start a restore without the same approval as any other change; a file PuriCat did not create is treated as an untrusted SQL script. (Built so far: a restore into a new database, above.)
+- **A restore of a file PuriCat did not make**, treated as an untrusted SQL script, and **onto another connection**. (Built: into a new database and over an existing one, above, both of PuriCat's own backups on the same connection. No AI tool can start a restore: they look up, read and propose SQL only.)
+- **A list of what stays** before a restore over a database: the tables and views it holds that the backup does not.
 - **A record of restores**, and a checksum of every backup in the history, so that a changed file is known by more than its size.
 - **Encryption** of backup files, with the key in the Keychain.
 - **A restore test as an action**: restore into a scratch database and compare, as PuriCat's own tests do.
