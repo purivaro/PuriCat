@@ -577,6 +577,15 @@ impl Session {
         Ok(sql)
     }
 
+    /// Close this session's own idle connections to `database` (PostgreSQL keeps a pool per
+    /// database), so that the next use opens new ones: after a restore over it, nothing of
+    /// what a connection kept about the old tables is used again. Nothing on other engines.
+    pub async fn release_database(&self, name: &str) {
+        if let Session::Postgres(s) = self {
+            s.release(name).await;
+        }
+    }
+
     /// The exact statements `alter_database` would run, in order.
     pub fn alter_database_sql(&self, spec: &ddl::AlterDatabase) -> Result<Vec<String>> {
         self.refuse_sqlserver()?;

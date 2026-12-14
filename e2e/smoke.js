@@ -954,9 +954,64 @@
       return { offered, refusal, plan, said, orders: orders[1] };
     };
 
+    // ---- restore over a database that exists: the one the restore above made, changed first
+    const restoreOver = async (connectionName, schema, backupFirst, shot) => {
+      const id = (await invoke("list_connections")).find((c) => c.name === connectionName).id;
+      const orders = schema ? `${schema}.orders` : "orders";
+      await invoke("run_sql", { id, tab: "e2e-restore-over", database: "puricat_e2e_restored", sql: `DELETE FROM ${orders} WHERE id > 1000`, options: { maxRows: 10, changeLimit: null } });
+      await invoke("close_console", { tab: "e2e-restore-over" });
+      if ((await ordersIn(connectionName, "puricat_e2e_restored", schema)) !== 1000) throw new Error("the rows to bring back were not deleted");
+      await click(inBackup("[data-backup-restore]"), "restore…");
+      await waitFor(() => inRestore("[data-restore-name]"), "the restore dialog");
+      await click(exact('[data-restore-dialog] [role="radio"]', "A database that exists"), "over a database that exists");
+      const target = await waitFor(() => {
+        const select = inRestore("[data-restore-target]");
+        return select && !select.disabled && select.options.length > 1 && select;
+      }, "the databases to restore over", 20000);
+      // Nothing is chosen for the person, and nothing runs until a name is typed.
+      if (target.value !== "") throw new Error(`the restore over a database offered ${target.value}`);
+      if (!inRestore("[data-restore-run]").disabled) throw new Error("Replace was enabled with no database chosen");
+      // Only whether they are there: the list holds every database on the test's server.
+      const own = [...target.options].map((o) => o.value).filter((v) => /^(mysql|sys|information_schema|performance_schema|postgres|template[01])$/.test(v));
+      if (own.length) throw new Error(`the server's own databases were offered: ${own}`);
+      const offered = target.options.length - 1;
+      await setChoice(target, "puricat_e2e_restored");
+      const typed = await waitFor(() => inRestore("[data-restore-typed]"), "the field to type the name", 20000);
+      const box = inRestore("[data-restore-backup-first]");
+      if (!box.checked) throw new Error("the backup first was not offered ticked");
+      if (!backupFirst) {
+        await click(box, "no backup first");
+        await waitFor(() => !inRestore("[data-restore-plan-backup]"), "the plan without the backup");
+      }
+      const plan = inRestore("[data-restore-plan]").textContent.replace(/\s+/g, " ").trim();
+      if (backupFirst !== plan.includes("backs up “puricat_e2e_restored” first") || !plan.includes("loads the backup into “puricat_e2e_restored”") || !plan.includes("holds"))
+        throw new Error(`the plan of the restore over a database on ${connectionName} is: ${plan}`);
+      await type(typed, "puricat_e2e_restore");
+      await sleep(100);
+      if (!inRestore("[data-restore-run]").disabled) throw new Error("Replace was enabled with the name mistyped");
+      await type(typed, "puricat_e2e_restored");
+      await waitFor(() => !inRestore("[data-restore-run]").disabled, "Replace enabled once the name is typed");
+      if (shot) await stage("restore-over-plan", { offered, plan });
+      await click(inRestore("[data-restore-run]"), "restore over the database");
+      const result = await waitFor(() => inRestore("[data-restore-result]"), "the restore over the database to end", 60000);
+      const said = result.textContent.replace(/\s+/g, " ").trim();
+      if (result.dataset.restoreResult !== "ok" || !said.includes("Restored over “puricat_e2e_restored”") || backupFirst !== said.includes("was backed up to"))
+        throw new Error(`the restore over a database on ${connectionName} ended with: ${said}`);
+      const back = await ordersIn(connectionName, "puricat_e2e_restored", schema);
+      if (back !== 1250) throw new Error(`after the restore over it, ${connectionName}'s database holds ${back} orders`);
+      const runs = await invoke("list_backup_runs", { id, database: "puricat_e2e_restored", limit: 5 });
+      if (runs.length !== (backupFirst ? 1 : 0) || (backupFirst && (runs[0].status !== "ok" || runs[0].scheduled || !runs[0].file.startsWith("__WORK__/backups/"))))
+        throw new Error(`the backups of the database restored over: ${JSON.stringify(runs)}`);
+      if (shot) await stage("restore-over-done", { said });
+      await click(inRestore("[data-restore-close]"), "close the restore dialog");
+      await waitFor(() => !restoreDialog(), "the restore dialog to close");
+      return { plan, said, orders: back, backup: runs[0]?.file ?? null };
+    };
+
     const mysqlBackup = await backUp("Demo MySQL", "sql.gz");
     await stage("backup-done", { mysqlBackup });
     const mysqlRestore = await restoreInto("Demo MySQL", null, "mysql", true);
+    const mysqlOver = await restoreOver("Demo MySQL", null, true, true);
     // A schedule: every day at 03:15, keeping three. A development build installs no
     // background runner, and the dialog says that the schedule will not run instead of
     // showing a next time.
@@ -980,12 +1035,13 @@
     // PostgreSQL: its own archive by default, into the folder chosen for this database.
     const pgBackup = await backUp("Demo PostgreSQL", "dump");
     const pgRestore = await restoreInto("Demo PostgreSQL", "shop", "pg_restore", false);
+    const pgOver = await restoreOver("Demo PostgreSQL", "shop", false, false);
     await closeBackup();
     // Opened again, the dialog remembers the folder and shows the run.
     await dbMenu("Demo PostgreSQL", "puricat_e2e", "Back up…");
     await waitFor(() => inBackup("[data-backup-folder]")?.textContent.trim() === "__WORK__/backups" && all("[data-backup-run]").length === 1, "the remembered folder and the history", 20000);
     await closeBackup();
-    log.push({ stage: "backups", mysqlBackup, pgBackup, mysqlRestore, pgRestore });
+    log.push({ stage: "backups", mysqlBackup, pgBackup, mysqlRestore, pgRestore, mysqlOver, pgOver });
 
 
     // ---- editing: type, paste from a spreadsheet, undo, review, save ------------------

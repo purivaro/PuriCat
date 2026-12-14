@@ -167,6 +167,8 @@ pub fn run() {
             backups::reveal_backup,
             backups::restore_plan,
             backups::restore_backup,
+            backups::restore_over_plan,
+            backups::restore_over,
             updates::check_update,
             updates::install_update,
             updates::restart_app,

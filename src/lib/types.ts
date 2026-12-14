@@ -850,6 +850,22 @@ export interface BackupRun {
 }
 
 /** What restoring a backup into a new database would do, before anything runs. */
+/** What a restore over a database that exists would do. */
+export interface RestoreOverPlan {
+  /** The program that loads the backup, with its version: `mysql 9.3.0`. */
+  client: string;
+  clientPath: string;
+  /** A failed or stopped load leaves the database as it was (PostgreSQL) or not (MySQL). */
+  allOrNothing: boolean;
+  /** How many tables and views the database holds now, when that could be counted. */
+  tables: number | null;
+  /** Where the backup made first goes. */
+  backupFolder: string;
+}
+
+/** How far a restore over a database is: the backup made first, then the load. */
+export type RestoreStep = { step: "backup"; bytes: number } | { step: "load"; bytes: number };
+
 export interface RestorePlan {
   /** The exact `CREATE DATABASE` statement. */
   statement: string;

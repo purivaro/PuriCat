@@ -1,4 +1,4 @@
-import type { BackupFormat, BackupSchedule } from "../../lib/types";
+import type { BackupFormat, BackupSchedule, Engine } from "../../lib/types";
 
 export type ScheduleKind = BackupSchedule["kind"];
 
@@ -72,4 +72,15 @@ export function fileName(connection: string, database: string, at: Date, format:
   const stamp = `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())}_${two(at.getHours())}${two(at.getMinutes())}${two(at.getSeconds())}`;
   const extension = format === "custom" ? "dump" : compress ? "sql.gz" : "sql";
   return `${clean(connection, "connection")}_${clean(database, "database")}_${stamp}.${extension}`;
+}
+
+/**
+ * The server's own databases, which a backup is never restored over: the same list as the
+ * backend's `ddl::is_protected`. On PostgreSQL the explorer shows `postgres` as an ordinary
+ * database, so the explorer's `system` flag is not enough.
+ */
+export function isServerOwn(engine: Engine, database: string): boolean {
+  if (engine === "mysql") return ["information_schema", "mysql", "performance_schema", "sys"].includes(database.toLowerCase());
+  if (engine === "postgres") return ["postgres", "template0", "template1"].includes(database);
+  return false;
 }

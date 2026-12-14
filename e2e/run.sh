@@ -323,12 +323,15 @@ if [ "$last" = done ]; then
 fi
 if [ "$last" = done ]; then
   # The two backups made through the window are real: MySQL's is a complete gzipped dump of
-  # the demo tables, PostgreSQL's an archive that pg_restore can list. Both are readable by
-  # their owner only, nothing unfinished is left, and no background runner was installed.
-  mysql_backup=$(ls "$WORK"/backups/Demo-MySQL_puricat_e2e_*.sql.gz)
-  pg_backup=$(ls "$WORK"/backups/Demo-PostgreSQL_puricat_e2e_*.dump)
-  [ "$(ls -A "$WORK/backups" | wc -l | tr -d ' ')" = 2 ] || { echo "✗ backup check failed: the folder holds $(ls -A "$WORK/backups")"; exit 1; }
-  for f in "$mysql_backup" "$pg_backup"; do
+  # the demo tables, PostgreSQL's an archive that pg_restore can list. The third is the one
+  # the restore over MySQL's restored database made of it first, into the folder of the
+  # backup it restored. All are readable by their owner only, nothing unfinished is left,
+  # and no background runner was installed.
+  mysql_backup=$(ls "$WORK"/backups/Demo-MySQL_puricat_e2e_2*.sql.gz)
+  pg_backup=$(ls "$WORK"/backups/Demo-PostgreSQL_puricat_e2e_2*.dump)
+  before_over=$(ls "$WORK"/backups/Demo-MySQL_puricat_e2e_restored_2*.sql.gz)
+  [ "$(ls -A "$WORK/backups" | wc -l | tr -d ' ')" = 3 ] || { echo "✗ backup check failed: the folder holds $(ls -A "$WORK/backups")"; exit 1; }
+  for f in "$mysql_backup" "$pg_backup" "$before_over"; do
     [ "$(stat -f %Lp "$f")" = 600 ] || { echo "✗ backup check failed: $f has mode $(stat -f %Lp "$f")"; exit 1; }
   done
   # Into files first: with `pipefail`, a `grep -q` that stops reading early fails the pipe.
@@ -336,6 +339,8 @@ if [ "$last" = done ]; then
   "$(dirname "$PSQL")/pg_restore" --list "$pg_backup" >"$WORK/backup.toc"
   grep -q 'CREATE TABLE `orders`' "$WORK/backup.sql" || { echo "✗ backup check failed: no orders table in the MySQL dump"; exit 1; }
   tail -1 "$WORK/backup.sql" | grep -q '^-- Dump completed' || { echo "✗ backup check failed: the MySQL dump is cut short"; exit 1; }
+  gunzip -c "$before_over" >"$WORK/before-over.sql"
+  grep -q 'CREATE TABLE `orders`' "$WORK/before-over.sql" && tail -1 "$WORK/before-over.sql" | grep -q '^-- Dump completed' || { echo "✗ backup check failed: the backup made before the restore over a database is not a whole dump"; exit 1; }
   grep -q 'TABLE DATA shop orders' "$WORK/backup.toc" || { echo "✗ backup check failed: no orders data in the PostgreSQL archive"; exit 1; }
   [ ! -e "$HOME/Library/LaunchAgents/com.purivaro.puricat.backups.dev.plist" ] || { echo "✗ backup check failed: the test installed a LaunchAgent"; exit 1; }
   echo "  · backups: MySQL dump and PostgreSQL archive verified, no background runner installed"
@@ -343,11 +348,12 @@ fi
 if [ "$last" = done ]; then
   # The two restores made through the window are on the servers: a database of their own,
   # with the orders of the backup, MySQL's view, and — on MySQL — the source's character set.
+  # The restores over those databases brought back the orders deleted from them before.
   restored=$("$MYSQL" -u"$MYSQL_USER" -h127.0.0.1 -Nse "SELECT CONCAT((SELECT COUNT(*) FROM puricat_e2e_restored.orders), ' ', (SELECT COUNT(*) FROM information_schema.VIEWS WHERE TABLE_SCHEMA = 'puricat_e2e_restored' AND TABLE_NAME = 'order_totals'), ' ', (SELECT DEFAULT_CHARACTER_SET_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'puricat_e2e_restored'))")
   [ "$restored" = "1250 1 utf8mb4" ] || { echo "✗ restore check failed: MySQL's restored database has '$restored', expected '1250 1 utf8mb4'"; exit 1; }
   restored=$("$PSQL" -qXAt -h127.0.0.1 -U"$PG_USER" -d puricat_e2e_restored -c 'SELECT COUNT(*) FROM shop.orders')
   [ "$restored" = 1250 ] || { echo "✗ restore check failed: PostgreSQL's restored database has $restored orders, expected 1250"; exit 1; }
-  echo "  · restores: both backups loaded into a database of their own, verified on both servers"
+  echo "  · restores: both backups loaded into a database of their own, then over it again, verified on both servers"
 fi
 if [ "$last" = done ]; then
   # What looking for an update sent: a plain GET of the manifest, with nothing that says who

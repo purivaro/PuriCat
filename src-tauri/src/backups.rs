@@ -1,6 +1,8 @@
 //! Backups: the commands of the backup dialog, the LaunchAgent that starts scheduled
 //! backups while the app is closed, and the runner it starts
-//! ([ADR 0021](../../docs/adr/0021-backups-with-dump-tools.md)).
+//! ([ADR 0021](../../docs/adr/0021-backups-with-dump-tools.md)), and the restores
+//! ([ADR 0022](../../docs/adr/0022-restore-into-a-new-database.md),
+//! [ADR 0049](../../docs/adr/0049-restore-over-a-database.md)).
 //!
 //! The runner is this same executable, started as `puricat --run-backups --data-dir <dir>`:
 //! one program to sign and to find, and the one the Keychain already knows.
@@ -553,7 +555,19 @@ struct Restore {
     statement: String,
 }
 
-async fn prepared_restore(state: &AppState, id: &str, run: i64, database: &str) -> Result<Restore> {
+/// The backup a restore loads, checked: a run of this connection's history whose file is
+/// still what PuriCat wrote, and the client that loads it.
+struct Loadable {
+    profile: ConnectionProfile,
+    session: Arc<Session>,
+    run: BackupRun,
+    tool: backup::DumpTool,
+    client: PathBuf,
+    file: PathBuf,
+    kind: restore::Kind,
+}
+
+async fn loadable(state: &AppState, id: &str, run: i64) -> Result<Loadable> {
     let profile = state.store.get_connection(id).await?;
     let run = state.store.get_backup_run(run).await?;
     // The web view names a run, never a path: only a file the history recorded is loaded.
@@ -591,7 +605,27 @@ async fn prepared_restore(state: &AppState, id: &str, run: i64, database: &str) 
         .ok_or_else(|| Error::Unsupported(choice.problem.unwrap_or_default()))?;
     let client = restore::client_for(&tool, kind)?;
     restore::check_made_by(&run.tool, &tool)?;
+    Ok(Loadable {
+        profile,
+        session,
+        run,
+        tool,
+        client,
+        file,
+        kind,
+    })
+}
 
+async fn prepared_restore(state: &AppState, id: &str, run: i64, database: &str) -> Result<Restore> {
+    let Loadable {
+        profile,
+        session,
+        run,
+        tool,
+        client,
+        file,
+        ..
+    } = loadable(state, id, run).await?;
     let name = database.trim();
     // The new database gets the character set of the one the backup came from, while that
     // one is still there: a MySQL dump of one database does not carry it.
@@ -631,13 +665,12 @@ async fn prepared_restore(state: &AppState, id: &str, run: i64, database: &str) 
     })
 }
 
-fn client_label(prepared: &Restore) -> String {
-    let name = prepared
-        .client
+fn client_label(client: &Path, tool: &backup::DumpTool) -> String {
+    let name = client
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    format!("{name} {}", prepared.tool.version)
+    format!("{name} {}", tool.version)
 }
 
 /// What restoring this backup into a new database named `database` would do. Runs nothing.
@@ -650,7 +683,7 @@ pub async fn restore_plan(
 ) -> Result<RestorePlan> {
     let prepared = prepared_restore(&state, &id, run, &database).await?;
     Ok(RestorePlan {
-        client: client_label(&prepared),
+        client: client_label(&prepared.client, &prepared.tool),
         client_path: prepared.client.to_string_lossy().into_owned(),
         all_or_nothing: restore::all_or_nothing(prepared.profile.engine),
         statement: prepared.statement,
@@ -727,6 +760,255 @@ pub async fn restore_backup(
     }
     .await;
     state.jobs.lock().unwrap().remove(&job);
+    outcome
+}
+
+// ---- restoring a backup over a database that exists (ADR 0049) -------------------------
+
+/// What the restore dialog shows before a restore over a database. Runs nothing.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoreOverPlan {
+    /// The program that loads the backup, with its version.
+    client: String,
+    client_path: String,
+    /// A failed or stopped load leaves the database as it was (PostgreSQL) or not (MySQL).
+    all_or_nothing: bool,
+    /// How many tables and views the database holds now, when that could be counted.
+    tables: Option<u64>,
+    /// Where the backup made first goes: the folder of this database's backups, else the
+    /// folder of the backup being restored.
+    backup_folder: String,
+}
+
+/// What a restore over `target` may not be: the server's own database, one that is not on
+/// the server, or a backup that holds nothing to replace what is there with.
+fn check_over(
+    engine: Engine,
+    kind: restore::Kind,
+    target: &str,
+    existing: &[String],
+) -> Result<()> {
+    restore::can_restore_over(engine, kind)?;
+    if puricat_core::db::ddl::is_protected(engine, target) {
+        return Err(Error::Invalid(format!(
+            "“{target}” is the server's own database: a backup is not restored over it."
+        )));
+    }
+    if !existing.iter().any(|name| name == target) {
+        return Err(Error::NotFound(format!("The database “{target}”")));
+    }
+    Ok(())
+}
+
+/// The typed name is checked here too, so that nothing but that confirmation reaches a load.
+fn confirmed(typed: &str, target: &str) -> Result<()> {
+    if typed != target {
+        return Err(Error::Invalid(
+            "Type the database's name exactly as it is shown to restore the backup over it.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// The backup made before a restore over `target` must have been kept, or nothing loads.
+fn backed_up(run: &BackupRun, target: &str) -> Result<()> {
+    match run.status.as_str() {
+        "ok" => Ok(()),
+        "stopped" => Err(Error::Conflict(format!(
+            "The restore was stopped while “{target}” was being backed up. Nothing was restored."
+        ))),
+        _ => Err(Error::Database(format!(
+            "“{target}” could not be backed up first, so nothing was restored: {}",
+            run.message
+        ))),
+    }
+}
+
+struct RestoreOver {
+    loadable: Loadable,
+    tables: Option<u64>,
+    backup_folder: PathBuf,
+}
+
+async fn prepared_over(state: &AppState, id: &str, run: i64, target: &str) -> Result<RestoreOver> {
+    let loadable = loadable(state, id, run).await?;
+    let existing: Vec<String> = loadable
+        .session
+        .list_databases()
+        .await?
+        .into_iter()
+        .map(|d| d.name)
+        .collect();
+    check_over(loadable.profile.engine, loadable.kind, target, &existing)?;
+    let tables = loadable
+        .session
+        .database_details(target)
+        .await
+        .ok()
+        .and_then(|d| d.tables);
+    let backup_folder = match state.store.backup_job_for(id, target).await? {
+        Some(job) => PathBuf::from(job.destination),
+        None => loadable
+            .file
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default(),
+    };
+    Ok(RestoreOver {
+        loadable,
+        tables,
+        backup_folder,
+    })
+}
+
+/// What restoring this backup over the database `target` would do. Runs nothing.
+#[tauri::command]
+pub async fn restore_over_plan(
+    state: State<'_, AppState>,
+    id: String,
+    run: i64,
+    target: String,
+) -> Result<RestoreOverPlan> {
+    let prepared = prepared_over(&state, &id, run, &target).await?;
+    let l = &prepared.loadable;
+    Ok(RestoreOverPlan {
+        client: client_label(&l.client, &l.tool),
+        client_path: l.client.to_string_lossy().into_owned(),
+        all_or_nothing: restore::all_or_nothing(l.profile.engine),
+        tables: prepared.tables,
+        backup_folder: prepared.backup_folder.to_string_lossy().into_owned(),
+    })
+}
+
+/// How far a restore over a database is: the backup made first, then the load. `bytes` is
+/// the size of the backup so far, then the part of the file loaded (a SQL dump only).
+#[derive(Serialize, Clone)]
+#[serde(tag = "step", rename_all = "camelCase")]
+pub enum RestoreStep {
+    Backup { bytes: u64 },
+    Load { bytes: u64 },
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RestoredOver {
+    database: String,
+    duration_ms: u64,
+    /// The backup of the database made before the load, when one was asked for.
+    backup: Option<BackupRun>,
+}
+
+/// Restore a backup over the database `target`: what the backup holds replaces what has
+/// its name there; what it does not hold stays. `typed` is what the user typed to confirm.
+/// With `backup_first`, `target` is backed up before anything is loaded, and nothing is
+/// loaded unless that backup was kept. `job` names the run for `cancel_job`.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn restore_over(
+    state: State<'_, AppState>,
+    id: String,
+    run: i64,
+    target: String,
+    typed: String,
+    backup_first: bool,
+    job: String,
+    on_progress: Channel<RestoreStep>,
+) -> Result<RestoredOver> {
+    if state.store.get_connection(&id).await?.read_only {
+        return Err(Error::Invalid(
+            "This connection is read-only. Turn off the read-only session in its settings to restore a backup.".into(),
+        ));
+    }
+    confirmed(&typed, &target)?;
+    let prepared = prepared_over(&state, &id, run, &target).await?;
+    let l = &prepared.loadable;
+    let password = stored_password(&state, &l.profile).await?;
+    let stop = Arc::new(AtomicBool::new(false));
+    state.jobs.lock().unwrap().insert(job.clone(), stop.clone());
+
+    let outcome = async {
+        let started = std::time::Instant::now();
+        let backup = if backup_first {
+            let server_version = l.session.server_info().await?.version;
+            let mut reported = 0u64;
+            let made = backup_schedule::perform(
+                &state.store,
+                Subject {
+                    profile: &l.profile,
+                    password: password.as_deref(),
+                    server_version: &server_version,
+                    scheduled: false,
+                    keep: 0,
+                    started_at: now_ms(),
+                },
+                &BackupRequest {
+                    database: target.clone(),
+                    destination: prepared.backup_folder.clone(),
+                    // PostgreSQL's own format, so that this backup can be restored over the
+                    // database in turn; a SQL dump of PostgreSQL could not.
+                    format: match l.profile.engine {
+                        Engine::Postgres => Format::Custom,
+                        _ => Format::Sql,
+                    },
+                    compress: true,
+                },
+                &stop,
+                |bytes| {
+                    if bytes - reported >= 1024 * 1024 || bytes < reported {
+                        reported = bytes;
+                        let _ = on_progress.send(RestoreStep::Backup { bytes });
+                    }
+                },
+            )
+            .await?;
+            backed_up(&made, &target)?;
+            Some(made)
+        } else {
+            None
+        };
+        let _ = on_progress.send(RestoreStep::Load { bytes: 0 });
+        let mut reported = 0u64;
+        restore::run_over(
+            &l.profile,
+            password.as_deref(),
+            &l.tool,
+            &l.file,
+            &target,
+            &stop,
+            |bytes| {
+                if bytes - reported >= 256 * 1024 {
+                    reported = bytes;
+                    let _ = on_progress.send(RestoreStep::Load { bytes });
+                }
+            },
+        )
+        .await
+        .map_err(|e| {
+            // Where to go back to, when it was made.
+            let Some(file) = backup.as_ref().and_then(|b| b.file.as_deref()) else {
+                return e;
+            };
+            let note = format!(
+                "\nThe backup of “{target}” made just before is {file}: restore it over “{target}” to go back."
+            );
+            match e {
+                Error::Database(text) => Error::Database(text + &note),
+                Error::Conflict(text) => Error::Conflict(text + &note),
+                Error::Invalid(text) => Error::Invalid(text + &note),
+                other => other,
+            }
+        })?;
+        Ok(RestoredOver {
+            database: target.clone(),
+            duration_ms: started.elapsed().as_millis() as u64,
+            backup,
+        })
+    }
+    .await;
+    state.jobs.lock().unwrap().remove(&job);
+    // Whatever the outcome, connections that knew the old tables are not used again.
+    l.session.release_database(&target).await;
     outcome
 }
 
@@ -893,6 +1175,75 @@ mod tests {
             ]
         );
         assert!(plist.contains("backup-runner.log</string>"));
+    }
+
+    #[test]
+    fn a_restore_over_a_database_is_refused_before_anything_runs() {
+        use restore::Kind;
+        let on = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let existing = on(&["shop", "mysql", "postgres", "Shop2"]);
+        assert!(check_over(Engine::Mysql, Kind::SqlGz, "shop", &existing).is_ok());
+        assert!(check_over(Engine::Postgres, Kind::Archive, "shop", &existing).is_ok());
+        // The server's own databases.
+        for (engine, kind, name) in [
+            (Engine::Mysql, Kind::SqlGz, "mysql"),
+            (Engine::Postgres, Kind::Archive, "postgres"),
+        ] {
+            let refused = check_over(engine, kind, name, &existing).unwrap_err();
+            assert!(
+                matches!(&refused, Error::Invalid(m) if m.contains("server's own database")),
+                "{refused}"
+            );
+        }
+        // One that is not on the server (gone since the dialog listed it, or another case).
+        for name in ["gone", "shop2", ""] {
+            assert!(matches!(
+                check_over(Engine::Mysql, Kind::SqlGz, name, &existing),
+                Err(Error::NotFound(_))
+            ));
+        }
+        // A PostgreSQL SQL dump holds nothing that replaces.
+        assert!(matches!(
+            check_over(Engine::Postgres, Kind::SqlGz, "shop", &existing),
+            Err(Error::Unsupported(_))
+        ));
+    }
+
+    #[test]
+    fn a_restore_over_a_database_needs_its_name_typed_and_its_backup_kept() {
+        assert!(confirmed("shop", "shop").is_ok());
+        for typed in ["", "Shop", "shop ", " shop", "sho"] {
+            assert!(
+                matches!(confirmed(typed, "shop"), Err(Error::Invalid(_))),
+                "{typed:?}"
+            );
+        }
+        let run = |status: &str, message: &str| BackupRun {
+            id: 1,
+            started_at: 0,
+            finished_at: 0,
+            connection_id: "c".into(),
+            connection_name: "C".into(),
+            database: "shop".into(),
+            scheduled: false,
+            status: status.into(),
+            file: (status == "ok").then(|| "/b/C_shop.sql.gz".into()),
+            bytes: None,
+            tool: "mysqldump 9.3.0".into(),
+            message: message.into(),
+            removed_at: None,
+        };
+        assert!(backed_up(&run("ok", ""), "shop").is_ok());
+        let failed = backed_up(&run("failed", "The folder /b does not exist"), "shop").unwrap_err();
+        assert!(
+            matches!(&failed, Error::Database(m) if m.contains("nothing was restored") && m.contains("/b does not exist")),
+            "{failed}"
+        );
+        let stopped = backed_up(&run("stopped", "stopped"), "shop").unwrap_err();
+        assert!(
+            matches!(&stopped, Error::Conflict(m) if m.contains("Nothing was restored")),
+            "{stopped}"
+        );
     }
 
     #[test]

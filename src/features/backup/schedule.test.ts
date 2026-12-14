@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { fileName, fromTimeInput, restoredName, scheduleOf, sizeText, toTimeInput } from "./schedule";
+import { fileName, fromTimeInput, isServerOwn, restoredName, scheduleOf, sizeText, toTimeInput } from "./schedule";
 
 describe("backup schedule form", () => {
   it("turns the form into the schedule that is saved", () => {
@@ -49,5 +49,17 @@ describe("backup schedule form", () => {
     expect(sizeText(1_572_864)).toBe("1.5 MB");
     expect(sizeText(250 * 1_048_576)).toBe("250 MB");
     expect(sizeText(2.31 * 1024 * 1_048_576)).toBe("2.31 GB");
+  });
+});
+
+describe("databases a backup is restored over", () => {
+  it("leaves out the server's own, as the backend refuses them", () => {
+    for (const name of ["mysql", "sys", "information_schema", "performance_schema", "MySQL"]) expect(isServerOwn("mysql", name)).toBe(true);
+    for (const name of ["postgres", "template0", "template1"]) expect(isServerOwn("postgres", name)).toBe(true);
+    // PostgreSQL's names are exact; a database of the user's may share a MySQL one's name.
+    expect(isServerOwn("postgres", "Postgres")).toBe(false);
+    expect(isServerOwn("postgres", "mysql")).toBe(false);
+    expect(isServerOwn("mysql", "postgres")).toBe(false);
+    expect(isServerOwn("mysql", "shop")).toBe(false);
   });
 });
