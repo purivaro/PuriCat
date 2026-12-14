@@ -1620,11 +1620,15 @@
     // 7c. Several ranges at once (⌘-click): copied when they line up, a filter on the values
     //     of one column, one value pasted into all of them, rows deleted across them.
     const selectedCells = () => all(`${panelSel} [role="gridcell"][aria-selected="true"]`).length;
-    const cmdDown = (el) => el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, metaKey: true }));
+    // One ⌘-click at a time, as a person makes them: the grid renders between two clicks.
+    const cmdDown = async (el) => {
+      el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, metaKey: true }));
+      await sleep(60);
+    };
     const names = [0, 2, 4].map((r) => cellText(r, 1));
     await selectCell(0, 1);
-    cmdDown(cellAt(2, 1));
-    cmdDown(cellAt(4, 1));
+    await cmdDown(cellAt(2, 1));
+    await cmdDown(cellAt(4, 1));
     window.dispatchEvent(new MouseEvent("mouseup"));
     gridEl().focus();
     await waitFor(() => selectedCells() === 3, "three cells of name selected with ⌘");
@@ -1643,9 +1647,9 @@
     await waitFor(() => !document.querySelector(`${panelSel} [data-filter-bar]`), "the filter bar closed");
     // A fourth range in another column: the four do not line up, so nothing is copied.
     await selectCell(0, 1);
-    cmdDown(cellAt(2, 1));
-    cmdDown(cellAt(4, 1));
-    cmdDown(cellAt(1, 2));
+    await cmdDown(cellAt(2, 1));
+    await cmdDown(cellAt(4, 1));
+    await cmdDown(cellAt(1, 2));
     window.dispatchEvent(new MouseEvent("mouseup"));
     gridEl().focus();
     await waitFor(() => selectedCells() === 4, "four ranges");
@@ -1668,7 +1672,8 @@
     await waitFor(() => !document.querySelector(`${panelSel} [data-dirty-bar]`), "nothing staged");
     // Two rows by their numbers, the second with ⌘: both are marked, the one between them not.
     mouse(dataRows()[1].firstElementChild, "mousedown");
-    cmdDown(dataRows()[3].firstElementChild);
+    await sleep(60);
+    await cmdDown(dataRows()[3].firstElementChild);
     await sleep(80);
     await click(panelButton("Delete selected rows"), "delete two rows");
     await waitFor(() => dataRows()[1].dataset.rowState === "deleted" && dataRows()[3].dataset.rowState === "deleted", "rows 2 and 4 marked");
