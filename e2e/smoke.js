@@ -971,8 +971,10 @@
       // Nothing is chosen for the person, and nothing runs until a name is typed.
       if (target.value !== "") throw new Error(`the restore over a database offered ${target.value}`);
       if (!inRestore("[data-restore-run]").disabled) throw new Error("Replace was enabled with no database chosen");
-      const offered = [...target.options].map((o) => o.textContent);
-      if (offered.some((o) => /^(mysql|sys|postgres|information_schema)$/.test(o))) throw new Error(`the server's own databases were offered: ${offered}`);
+      // Only whether they are there: the list holds every database on the test's server.
+      const own = [...target.options].map((o) => o.value).filter((v) => /^(mysql|sys|information_schema|performance_schema|postgres|template[01])$/.test(v));
+      if (own.length) throw new Error(`the server's own databases were offered: ${own}`);
+      const offered = target.options.length - 1;
       await setChoice(target, "puricat_e2e_restored");
       const typed = await waitFor(() => inRestore("[data-restore-typed]"), "the field to type the name", 20000);
       const box = inRestore("[data-restore-backup-first]");

@@ -10,7 +10,7 @@ import { errorMessage, ipc } from "../../lib/ipc";
 import type { BackupRun, ConnectionView, RestoreOverPlan, RestorePlan } from "../../lib/types";
 import { nodeKey, useConnections } from "../../stores/connections";
 import { useWorkspace } from "../../stores/workspace";
-import { restoredName, sizeText } from "./schedule";
+import { isServerOwn, restoredName, sizeText } from "./schedule";
 
 type Mode = "new" | "over";
 
@@ -382,7 +382,7 @@ function OverExisting({ connection, run, onBusy, onClose, mode, onMode }: FormPr
     };
   }, [connection.id, run.id, target]);
 
-  const databases = listed?.status === "ready" ? listed.items.filter((d) => !d.system).map((d) => d.name) : null;
+  const databases = listed?.status === "ready" ? listed.items.filter((d) => !d.system && !isServerOwn(connection.engine, d.name)).map((d) => d.name) : null;
   const current = plan?.target === target ? plan : null;
   const ready = !!current && "plan" in current && typed === target && !connection.readOnly && !blocked && !running && !done;
 
