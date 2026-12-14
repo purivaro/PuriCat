@@ -138,13 +138,18 @@ impl AppState {
         })
     }
 
+    /// The open session of a connection, for a command to use. An SSH tunnel whose `ssh` has
+    /// ended (the network dropped, the Mac slept) is started again first, on the same port.
     pub async fn session(&self, connection_id: &str) -> Result<Arc<Session>> {
-        self.sessions
+        let session = self
+            .sessions
             .read()
             .await
             .get(connection_id)
             .cloned()
-            .ok_or_else(|| Error::Invalid("This connection is not open".into()))
+            .ok_or_else(|| Error::Invalid("This connection is not open".into()))?;
+        session.heal_tunnel().await?;
+        Ok(session)
     }
 
     /// Register a session, closing any previous one for the same connection.

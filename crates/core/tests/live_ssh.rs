@@ -164,6 +164,33 @@ impl Sshd {
         std::fs::read_to_string(&self.log).unwrap_or_default()
     }
 
+    /// The server stops listening (a restart, a server that went away).
+    fn stop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+
+    /// The server listens again, on the same port with the same key.
+    fn start_again(&mut self) {
+        self.log = self.dir.join("sshd3.log");
+        self.child = Self::run(&self.dir.join("sshd_config"), &self.log);
+    }
+
+    /// The tunnels' `ssh` processes end, as when the network drops or the Mac sleeps.
+    fn end_tunnels(&self) {
+        let _ = Command::new("pkill")
+            .args(["-f", "--", &format!("-p {} ", self.port)])
+            .status();
+        let started = Instant::now();
+        while self.tunnels() > 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "the tunnel's ssh did not end"
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// How many connections were forwarded to `host:port` so far.
     fn forwarded_to(&self, host: &str, port: u16) -> usize {
         self.said()
@@ -183,6 +210,25 @@ impl Sshd {
             .unwrap();
         String::from_utf8_lossy(&out.stdout).lines().count()
     }
+}
+
+/// The tunnel's `ssh` ends: the next use of the session starts it again, on the same port,
+/// and a tunnel that runs is left alone.
+async fn ended_and_started_again(session: &Session, sshd: &Sshd) {
+    sshd.end_tunnels();
+    assert!(
+        session
+            .heal_tunnel()
+            .await
+            .expect("the tunnel started again"),
+        "the tunnel was not started again"
+    );
+    assert_eq!(sshd.tunnels(), 1);
+    assert!(
+        !session.heal_tunnel().await.unwrap(),
+        "a running tunnel is left alone"
+    );
+    assert_eq!(sshd.tunnels(), 1);
 }
 
 /// The error of a connect that must fail (a session has no Debug to unwrap_err with).
@@ -390,6 +436,22 @@ async fn through_the_tunnel(t: &Target, sshd: &Sshd, tunnel: &SshTunnel, source:
     // Their tunnels ended with them; the session's is still there.
     assert_eq!(sshd.tunnels(), 1);
 
+    // The tunnel's ssh ends (the network dropped, the Mac slept): started again before the
+    // session is used, the session reads as before, its pooled connections opened anew.
+    ended_and_started_again(&session, sshd).await;
+    let orders = puricat_core::db::TableRef {
+        database: source.to_string(),
+        schema: (t.profile.engine == Engine::Postgres).then(|| "public".to_string()),
+        name: "orders".into(),
+    };
+    let request = serde_json::from_value(json!({ "offset": 0, "limit": 10 })).unwrap();
+    let page = session
+        .fetch_rows(&orders, &request)
+        .await
+        .map_err(|e| e.to_string())
+        .expect("a page through the tunnel started again");
+    assert_eq!(page.rows.len(), 3);
+
     // Closing the session ends its tunnel.
     drop(console);
     session.close().await;
@@ -565,6 +627,14 @@ async fn databases_are_reached_through_an_ssh_tunnel() {
         assert_eq!(info.tls, Some(true));
         let dbs = session.list_databases().await.unwrap();
         assert!(dbs.iter().any(|d| d.name == "master"));
+        // Its own idle connections went through the ssh that ended: let go of, not tried.
+        ended_and_started_again(&session, &sshd).await;
+        let dbs = session
+            .list_databases()
+            .await
+            .map_err(|e| e.to_string())
+            .expect("SQL Server through the tunnel started again");
+        assert!(dbs.iter().any(|d| d.name == "master"));
         session.close().await;
         drop(session);
         let started = Instant::now();
@@ -599,6 +669,51 @@ async fn databases_are_reached_through_an_ssh_tunnel() {
             "{behind}"
         );
         assert_eq!(sshd.tunnels(), 0);
+    }
+
+    // The SSH server is down when the tunnel ends: starting it again fails promptly and says
+    // why. The server is back at once, but asked again at once the same answer comes without
+    // dialling (dialling would now succeed); a little later the next use starts it again.
+    let held = Session::connect(&through(first, &tunnel), first.password.as_deref())
+        .await
+        .map_err(|e| e.to_string())
+        .expect("connects");
+    Arc::get_mut(&mut sshd)
+        .expect("the tunnel tests are done")
+        .stop();
+    sshd.end_tunnels();
+    let started = Instant::now();
+    let down = held.heal_tunnel().await.unwrap_err().to_string();
+    assert!(down.contains("could not be opened again"), "{down}");
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    Arc::get_mut(&mut sshd)
+        .expect("the tunnel tests are done")
+        .start_again();
+    let again = held.heal_tunnel().await.map_err(|e| e.to_string());
+    assert_eq!(again, Err(down), "dialled again at once");
+    assert_eq!(sshd.tunnels(), 0);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(held
+        .heal_tunnel()
+        .await
+        .expect("started again with the server back"));
+    assert_eq!(
+        held.list_databases().await.map(|d| !d.is_empty()).ok(),
+        Some(true)
+    );
+    held.close().await;
+    drop(held);
+    let started = Instant::now();
+    while sshd.tunnels() > 0 {
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the tunnel outlived its session"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 
     // Quitting the app ends the tunnels its sessions still hold (it does not drop them).

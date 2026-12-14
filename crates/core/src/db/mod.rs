@@ -283,6 +283,29 @@ impl Session {
         }
     }
 
+    /// Start the session's SSH tunnel again when its `ssh` has ended ([`crate::ssh::Tunnel::heal`]),
+    /// before the session is used; returns whether it was started again. On SQL Server, whose
+    /// idle connections are used without being tried, those are let go too: they went through
+    /// the `ssh` that ended. (sqlx's pools try an idle connection before handing it out.)
+    pub async fn heal_tunnel(&self) -> Result<bool> {
+        let tunnel = match self {
+            Session::MySql(s) => s.tunnel(),
+            Session::Postgres(s) => s.tunnel(),
+            Session::SqlServer(s) => s.tunnel(),
+            Session::Sqlite(_) => None,
+        };
+        let Some(tunnel) = tunnel else {
+            return Ok(false);
+        };
+        let started = tunnel.heal().await?;
+        if started {
+            if let Session::SqlServer(s) = self {
+                s.forget_idle();
+            }
+        }
+        Ok(started)
+    }
+
     pub fn capabilities(&self) -> Capabilities {
         match self {
             Session::MySql(_) => mysql::CAPABILITIES,
