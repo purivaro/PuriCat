@@ -842,6 +842,14 @@ Columns hidden and moved, in the real window on the MySQL `customers` table (sta
 6. Save. The row is read back by SQL: `name` and `email` hold the pasted values, and `city` is what it was (stage `columns`).
 7. "Choose columns…" in the `id` header's menu opens the chooser, which must still be open 300 ms after the menu closed. "Reset order" brings back every column in the table's order, and the corner button no longer says any are hidden. The row is put back by SQL and the tab refreshed.
 
+Several ranges at once, on the same table (stage `multi-range`, and the `multi-range-rows` log entry, right after the columns; added 2026-12-14, [ADR 0051](docs/adr/0051-several-ranges-selected.md)). ⌘-clicks are mouse-down events with `metaKey`.
+
+1. The first row's `name` is selected, and the third's and fifth's are ⌘-clicked: three cells must be selected. ⌘C must put the three names on the clipboard, one per line, top to bottom.
+2. The menu of one of them must offer "Show rows with these 3 values". Chosen, the footer must say "Rows 1–3" and the grid hold three rows. The filter is cleared and its bar closed.
+3. The three again, and the second row's `city` ⌘-clicked: four cells must be selected. ⌘C must be refused ("cannot be copied together"), and the clipboard must still hold the three names.
+4. `Filled` is pasted: the four cells must hold it, and exactly four cells must be staged. A block of two values is then pasted: it must be refused ("cannot be pasted into several ranges"), with still four cells staged (stage `multi-range`). Discard.
+5. Row 2 is selected by its number and row 4 ⌘-clicked by its number. "Delete selected rows" must mark both and leave row 3 unmarked. Discard.
+
 Row filter, in the real window on the PostgreSQL `orders` table (stages `table-filter`, `table-filter-empty`, `table-filter-cell`): the Filter button opens the bar and a new condition on a number offers the comparisons; a search in an enum column whatever the case, sent with Enter, leaves only matching rows, marks the column header and shows "1 condition applied" in the footer; a second condition on a number, sent with "Apply" after the bar said it was not applied yet, leaves exactly the 4 rows that meet both; a filter nothing matches shows the no-match state, whose button clears it and resets the bar; text in a numeric condition shows the server's own refusal, and "Clear filter" there brings the rows back; "Filter by this value" in a cell's menu adds the condition and shows it in the bar. Before the theme and language stages the bar is opened again with one condition applied and one unwritten, so `dark` and `thai-dark` show it, and the Thai footer is asserted. Not covered: MySQL, ⌘F and Escape, a view, the lock while edits are unsaved, the narrow header (looked at in the screenshots only).
 
 Any of the conditions, a list, a range, a condition switched off, in the real window on the PostgreSQL `orders` table (stage `table-filter-any`, right after `table-filter-cell`; added 2026-11-20). The expected numbers follow from the fixture; the 18 and the 20 below are also compared at run time with `SELECT count(*)` run on a separate console.
@@ -1040,6 +1048,19 @@ For the SQL console it covers MySQL only, with the text set programmatically. No
 - The end-to-end test starts no real AI CLI and sends nothing to an AI provider: `e2e/fixtures/bin` is put first on `PATH` for the app it launches, and the stand-ins only print canned lines and write what they were given into the runner's temporary work directory. In the database-tool stages the stand-in also starts the app's own executable as a relay and calls PuriCat's tools on `puricat_e2e`; what the tools return goes to the stand-in and into that work directory, nowhere else. `PURICAT_STAND_IN_DIR` is read by the stand-in scripts, not by PuriCat.
 - The unit tests of the agent chat use a shell script written to a fresh directory under the system temporary directory as the CLI, and remove it. Only the ignored `real_claude_cli_answers` starts the real Claude Code CLI: it sends one prompt ("Reply with exactly the word: pong") with the `haiku` alias on the account that CLI is signed in to, in a temporary working directory it removes. It sends no schema and touches no database.
 - Never point `PURICAT_TEST_*` at a server that holds real data. The tests need broad privileges and the guarantees above are only as good as the code.
+
+## Results — 2026-12-14 (several ranges selected)
+
+macOS on Apple Silicon; local MySQL 9.3.0, PostgreSQL 16.13 and SQL Server 2022 in a container ([ADR 0051](docs/adr/0051-several-ranges-selected.md)). A front-end change only, on top of the column layout of ADR 0050: no Rust code changed.
+
+| Check | Result |
+|---|---|
+| Unit tests (`ranges.test.ts`) | A copy of one range; ranges over the same columns stacked top to bottom and ranges over the same rows side by side, whatever order they were clicked in; ranges that overlap or line up neither way refused; every cell once; every row once |
+| `pnpm typecheck`, Vitest | Pass; Vitest 167 |
+| End-to-end test (`SHOTS=1 e2e/run.sh`) | Pass on 9b0857a (22:45–22:52, after `cargo clean -p puricat-core -p puricat`), every stage, 156 log entries. Three names ⌘-clicked were copied one per line and became "Show rows with these 3 values" (the same three rows); a fourth range in another column was refused for copy with the clipboard unchanged; `Filled` went into the four cells and nothing else; a block was refused; rows 2 and 4 were marked by their numbers and row 3 was not |
+| The run before it | Failed at "three cells of name selected with ⌘" on 190da80: the test dispatched two ⌘-clicks in one task, so the second reached the grid before it had rendered the first and replaced it. A person's clicks are separate events. The test now lets the grid render after each one (9b0857a) |
+
+Not verified: a real ⌘-click and drag; Ctrl-click off the Mac; Set NULL and clear on several ranges through the UI; ranges side by side copied through the UI; PostgreSQL; Thai.
 
 ## Results — 2026-12-14 (hiding and reordering columns)
 

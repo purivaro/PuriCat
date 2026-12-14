@@ -34,7 +34,7 @@ import { HostKeyButton } from "../connections/HostKeyCheck";
 import { type TableTab, useWorkspace } from "../../stores/workspace";
 import { CellDialog } from "./CellDialog";
 import { type ColumnLayout, layoutFor, shownColumns } from "./columns";
-import { DataGrid, rangeOf, type Selection } from "./DataGrid";
+import { DataGrid, type Selection, selectedRowsOf } from "./DataGrid";
 import { sameFilters } from "./filter";
 import { FilterBar } from "./FilterBar";
 import { FormView } from "./FormView";
@@ -358,8 +358,8 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
   const locked = dirty || saving;
   const lockTitle = (label: string) => (dirty ? t("table.dirtyLocked") : label);
 
-  const range = selection ? rangeOf(selection) : null;
-  const selectedRows = range ? Array.from({ length: range.bottom - range.top + 1 }, (_, i) => range.top + i) : [];
+  // Every row selected, the ⌘-clicked ranges' too: what the delete button marks.
+  const selectedRows = selectedRowsOf(selection);
   const allDeleted = selectedRows.length > 0 && selectedRows.every((r) => pending.deletes[r]);
 
   const addRow = () => {

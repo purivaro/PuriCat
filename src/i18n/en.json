@@ -383,6 +383,8 @@
     }
   },
   "table": {
+    "copyRanges": "These ranges cannot be copied together. Select ranges over the same columns, or over the same rows, that do not overlap.",
+    "pasteRanges": "A block cannot be pasted into several ranges. Select one range, or copy a single value to fill them all.",
     "data": "Data",
     "form": "Form",
     "structure": "Structure",
