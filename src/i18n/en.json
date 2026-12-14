@@ -479,6 +479,26 @@
     "changedDeleted_one": "{{count}} row deleted",
     "changedDeleted_other": "{{count}} rows deleted"
   },
+  "columns": {
+    "button": "Columns",
+    "buttonHidden_one": "Columns: {{count}} hidden",
+    "buttonHidden_other": "Columns: {{count}} hidden",
+    "title": "Columns",
+    "shownOf": "{{shown}} of {{total}} shown",
+    "find": "Find a column",
+    "noMatch": "No column matches “{{text}}”",
+    "lastShown": "One column at least stays shown",
+    "moveUp": "Move up",
+    "moveDown": "Move down",
+    "moveLeft": "Move left",
+    "moveRight": "Move right",
+    "hide": "Hide “{{name}}”",
+    "choose": "Choose columns…",
+    "showAll": "Show all",
+    "showAllCount_one": "Show the hidden column",
+    "showAllCount_other": "Show all columns ({{count}} hidden)",
+    "reset": "Reset order"
+  },
   "filter": {
     "bracket": "In brackets with the condition above: joined the other way",
     "title": "Filter",

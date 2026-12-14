@@ -33,6 +33,7 @@ import { sessionOf, useConnections } from "../../stores/connections";
 import { HostKeyButton } from "../connections/HostKeyCheck";
 import { type TableTab, useWorkspace } from "../../stores/workspace";
 import { CellDialog } from "./CellDialog";
+import { type ColumnLayout, layoutFor, shownColumns } from "./columns";
 import { DataGrid, rangeOf, type Selection } from "./DataGrid";
 import { sameFilters } from "./filter";
 import { FilterBar } from "./FilterBar";
@@ -115,6 +116,9 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
   // Staged edits for the loaded page, with undo history. Nothing reaches the database until Save.
   const [history, setHistory] = useState(NO_HISTORY);
   const [selection, setSelection] = useState<Selection | null>(null);
+  // Columns hidden or moved in the grid: kept while the tab is open, through paging, sorting,
+  // filtering and the form or structure view; a table whose columns change starts afresh.
+  const [columnLayout, setColumnLayout] = useState<ColumnLayout | null>(null);
   const [reviewing, setReviewing] = useState(false);
   const [smartPaste, setSmartPaste] = useState(false);
   const [saving, setSaving] = useState(false);
@@ -361,10 +365,8 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
   const addRow = () => {
     if (!page) return;
     commit(addRows(page, pending));
-    const first = Math.max(
-      0,
-      page.columns.findIndex((c) => c.editable),
-    );
+    const shown = shownColumns(layoutFor(columnLayout, page.columns));
+    const first = shown.find((c) => page.columns[c]!.editable) ?? shown[0] ?? 0;
     const r = page.rows.length + pending.inserts.length;
     setSelection({ anchor: { r, c: first }, focus: { r, c: first } });
     // The new row is shown where the person is: the grid, or the form.
@@ -578,6 +580,8 @@ export function TableTabView({ tab, active }: { tab: TableTab; active: boolean }
               onUndo={() => setHistory(undo)}
               onRedo={() => setHistory(redo)}
               onSave={() => save()}
+              layout={columnLayout}
+              onLayout={setColumnLayout}
             />
             {page.rows.length === 0 &&
               pending.inserts.length === 0 &&

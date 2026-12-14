@@ -194,25 +194,30 @@ export interface PasteResult extends SetResult {
 /**
  * Paste a matrix with its top-left cell at `at`. A single copied cell fills the whole
  * selection `to`. Rows past the end of the table become new rows, like in a spreadsheet.
+ *
+ * `columns` are the columns filled from left to right, `at.c` first and `to.c` among them:
+ * the columns shown on screen from `at.c` on, when some are hidden or moved. Without it,
+ * the page's columns from `at.c` on, in their own order.
  */
-export function pasteMatrix(page: RowPage, p: Pending, matrix: string[][], at: Cell, to: Cell = at): PasteResult {
-  const columns = page.columns.length;
+export function pasteMatrix(page: RowPage, p: Pending, matrix: string[][], at: Cell, to: Cell = at, columns?: readonly number[]): PasteResult {
+  const targets = columns ?? page.columns.map((_, c) => c).slice(at.c);
   const none: PasteResult = { pending: p, applied: 0, skipped: 0, addedRows: 0, droppedColumns: 0 };
-  if (matrix.length === 0 || matrix[0]!.length === 0) return none;
+  if (matrix.length === 0 || matrix[0]!.length === 0 || targets[0] !== at.c) return none;
 
   const single = matrix.length === 1 && matrix[0]!.length === 1;
   const height = single ? to.r - at.r + 1 : matrix.length;
-  const width = single ? to.c - at.c + 1 : matrix[0]!.length;
-  const droppedColumns = Math.max(0, at.c + width - columns);
+  const width = single ? Math.max(1, targets.indexOf(to.c) + 1) : matrix[0]!.length;
+  const droppedColumns = Math.max(0, width - targets.length);
 
   const addedRows = Math.max(0, at.r + height - rowCount(page, p));
   const grown = addedRows ? addRows(page, p, addedRows) : p;
 
   const cells: (Cell & { value: string | null })[] = [];
   for (let i = 0; i < height; i++) {
-    for (let j = 0; j < width && at.c + j < columns; j++) {
+    for (let j = 0; j < width && j < targets.length; j++) {
+      const c = targets[j]!;
       const text = single ? matrix[0]![0]! : matrix[i]![j]!;
-      cells.push({ r: at.r + i, c: at.c + j, value: typedValue(page.columns[at.c + j]!, text) });
+      cells.push({ r: at.r + i, c, value: typedValue(page.columns[c]!, text) });
     }
   }
   return { ...setCells(page, grown, cells), addedRows, droppedColumns };

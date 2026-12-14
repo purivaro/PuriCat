@@ -161,6 +161,34 @@ describe("pasting", () => {
   it("ignores an empty clipboard", () => {
     expect(pasteMatrix(page(), EMPTY, [], { r: 0, c: 0 }).pending).toBe(EMPTY);
   });
+
+  it("fills the columns shown, in the order shown, and never a hidden one", () => {
+    const p = page();
+    // On screen: note, name (qty hidden; id first, not pasted into).
+    const r = pasteMatrix(p, EMPTY, [["n0", "plum"]], { r: 0, c: 3 }, { r: 0, c: 3 }, [3, 1]);
+    expect([r.applied, r.droppedColumns]).toEqual([2, 0]);
+    expect(cellValue(p, r.pending, 0, 3)).toBe("n0");
+    expect(cellValue(p, r.pending, 0, 1)).toBe("plum");
+    expect(cellValue(p, r.pending, 0, 2)).toBe("5"); // the hidden qty is untouched
+
+    // Wider than what is shown from there: the rest is reported, not written to qty.
+    const wide = pasteMatrix(p, EMPTY, [["n0", "plum", "9"]], { r: 0, c: 3 }, { r: 0, c: 3 }, [3, 1]);
+    expect([wide.applied, wide.droppedColumns]).toEqual([2, 1]);
+    expect(cellValue(p, wide.pending, 0, 2)).toBe("5");
+
+    // One copied cell fills the selection between its first and last shown column only.
+    // (Row 1's note is cut for preview, so it is skipped.)
+    const fill = pasteMatrix(p, EMPTY, [["x"]], { r: 0, c: 3 }, { r: 1, c: 1 }, [3, 1]);
+    expect([fill.applied, fill.skipped]).toEqual([3, 1]);
+    expect([0, 1].map((row) => [cellValue(p, fill.pending, row, 3), cellValue(p, fill.pending, row, 1), cellValue(p, fill.pending, row, 2)])).toEqual([
+      ["x", "x", "5"],
+      ["long…", "x", null],
+    ]);
+  });
+
+  it("pastes nothing when the columns given do not start at the pasted cell", () => {
+    expect(pasteMatrix(page(), EMPTY, [["x"]], { r: 0, c: 1 }, { r: 0, c: 1 }, [3, 1]).pending).toBe(EMPTY);
+  });
 });
 
 describe("toChangeSet", () => {

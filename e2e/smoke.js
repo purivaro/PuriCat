@@ -1547,6 +1547,76 @@
     await waitFor(() => !document.querySelector(`${panelSel} [data-dirty-bar]`) && cellText(1, 2) === "Chiang Mai", "discarded");
     log.push({ stage: "dirty-tab-guard", tabDirty, discardText });
 
+    // 7b. Columns hidden and moved: a paste fills what is shown, in the order shown, and the
+    //     hidden column between them keeps its value in the database.
+    const shownHeaders = () => all(`${panelSel} [role="columnheader"] button`).map((b) => b.textContent.trim());
+    const headerEl = (name) => all(`${panelSel} [role="columnheader"]`).find((h) => h.querySelector("button")?.textContent.trim() === name);
+    const columnsButton = () => document.querySelector(`${panelSel} [data-columns-button]`);
+    const chooser = () => document.querySelector(`[data-columns-chooser]${OPEN}`);
+    if (shownHeaders().join() !== "id,name,city,email,created_at") throw new Error(`customers columns: ${shownHeaders().join()}`);
+    const row0 = { id: cellText(0, 0), name: cellText(0, 1), city: cellText(0, 2), email: cellText(0, 3) };
+    await click(columnsButton(), "the columns button");
+    await waitFor(chooser, "the column chooser");
+    await click(chooser().querySelector('[data-column-choice="city"] input[type="checkbox"]'), "hide city");
+    await waitFor(() => shownHeaders().join() === "id,name,email,created_at" && columnsButton().dataset.hiddenColumns === "1", "city hidden");
+    const chooserSays = chooser().querySelector("[data-columns-count]").textContent.trim();
+    await stage("columns-chooser", { chooserSays, corner: columnsButton().getAttribute("aria-label") });
+    await click(columnsButton(), "close the chooser");
+    await waitFor(() => !chooser(), "the chooser closed");
+    // A header dragged before another, as a mouse would: down on it, moved, released.
+    const pointerAt = (target, type, x, y) => target.dispatchEvent(new PointerEvent(type, { bubbles: true, cancelable: true, button: 0, pointerId: 1, clientX: x, clientY: y }));
+    const dragFrom = headerEl("created_at").getBoundingClientRect();
+    const dragOnto = headerEl("name").getBoundingClientRect();
+    pointerAt(headerEl("created_at"), "pointerdown", dragFrom.left + 12, dragFrom.top + 10);
+    pointerAt(window, "pointermove", dragOnto.left + 6, dragOnto.top + 10);
+    await waitFor(() => document.querySelector(`${panelSel} [data-column-drop]`), "the drop mark");
+    pointerAt(window, "pointerup", dragOnto.left + 6, dragOnto.top + 10);
+    await waitFor(() => shownHeaders().join() === "id,created_at,name,email", "created_at dragged before name");
+    await rightClick(headerEl("created_at"));
+    await waitFor(() => document.querySelector(`[data-column-menu="created_at"]${OPEN}`), "the header's menu");
+    await click(menuItem("Move left"), "move created_at left");
+    await waitFor(() => shownHeaders().join() === "created_at,id,name,email", "created_at moved left");
+    // Two values pasted at name: the second goes to email, the next column shown, not to city.
+    await invoke("plugin:clipboard-manager|write_text", { text: "Paste Name\tpaste@example.com\r\n" });
+    await selectCell(0, 2);
+    await gridKey("v", { metaKey: true });
+    await waitFor(() => cellText(0, 2) === "Paste Name" && cellText(0, 3) === "paste@example.com", "the paste in the columns shown");
+    const stagedCells = all(`${panelSel} [data-edited]`).length;
+    if (stagedCells !== 2) throw new Error(`the paste staged ${stagedCells} cells, not 2`);
+    // A copy takes the columns shown, in their order: id, name, email (city left out).
+    await selectCell(0, 1);
+    cellAt(0, 3).dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, shiftKey: true }));
+    window.dispatchEvent(new MouseEvent("mouseup"));
+    await sleep(60);
+    await gridKey("c", { metaKey: true });
+    await sleep(200);
+    const copiedShown = await invoke("plugin:clipboard-manager|read_text");
+    if (copiedShown.replace(/\r?\n$/, "") !== `${row0.id}\tPaste Name\tpaste@example.com`) throw new Error(`copiedShown with columns moved: ${JSON.stringify(copiedShown)}`);
+    await click(panelButton("Save"), "save the paste");
+    await waitFor(() => !document.querySelector(`${panelSel} [data-dirty-bar]`), "the paste saved", 15000);
+    const storedRow = (await scratchSql(`SELECT name, city, email FROM customers WHERE id = ${Number(row0.id)}`)).statements[0].results[0].rows[0];
+    if (storedRow[0] !== "Paste Name" || storedRow[1] !== row0.city || storedRow[2] !== "paste@example.com") {
+      throw new Error(`saved with columns moved: ${JSON.stringify(storedRow)}, city was ${row0.city}`);
+    }
+    await stage("columns", { shown: shownHeaders(), copiedShown, storedRow });
+    // Reset: every column back, in the table's order; the row put back as it was. The chooser
+    // is opened from the header's menu this time.
+    await rightClick(headerEl("id"));
+    await waitFor(() => document.querySelector(`[data-column-menu="id"]${OPEN}`), "the header's menu again");
+    await click(menuItem("Choose columns…"), "choose columns from the menu");
+    await waitFor(chooser, "the column chooser from the menu");
+    await sleep(300); // it must stay open once the menu has handed the focus back
+    if (!chooser()) throw new Error("the column chooser closed as the menu closed");
+    await click(exact("[data-columns-chooser] button", "Reset order"), "reset the columns");
+    await waitFor(() => shownHeaders().join() === "id,name,city,email,created_at" && !columnsButton().dataset.hiddenColumns, "the columns reset");
+    await click(columnsButton(), "close the chooser");
+    await waitFor(() => !chooser(), "the chooser closed again");
+    const sqlText = (v) => (v === "NULL" ? "NULL" : `'${v.replace(/'/g, "''")}'`);
+    await scratchSql(`UPDATE customers SET name = ${sqlText(row0.name)}, email = ${sqlText(row0.email)} WHERE id = ${Number(row0.id)}`);
+    await click(panelButton(`Refresh (⌘R)`), "read the row again");
+    await waitFor(() => cellText(0, 1) === row0.name && cellText(0, 3) === row0.email, "the row as it was");
+    log.push({ stage: "columns-reset", row0 });
+
     // 8. views and keyless tables are read-only, and say why
     await click(treeRow("audit_log"), "keyless table");
     await waitFor(() => document.querySelector(`${panelSel} h1`)?.textContent === "audit_log" && editState(), "audit_log");
