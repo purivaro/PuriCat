@@ -1,14 +1,19 @@
-//! Loading a backup PuriCat made into a database that was created for it ([ADR 0022]).
+//! Loading a backup PuriCat made into a database that was created for it ([ADR 0022]), or
+//! over a database that exists ([ADR 0049]).
 //!
 //! The file is loaded by the vendor's own client, the one installed next to the dump tool:
 //! `mysql` (or `mariadb`) for a MySQL dump, `psql` for a PostgreSQL SQL dump, `pg_restore`
 //! for a PostgreSQL archive. As for a backup, the client runs with a fixed argument vector
 //! and no shell, and the password is never an argument.
 //!
-//! This module only loads. Creating the database, and refusing one that already exists, is
-//! the caller's part: nothing here is told to drop or replace anything.
+//! This module only loads. Creating the database, refusing one that already exists, and
+//! the confirmation and backup before a load over a database, are the caller's part. Over
+//! a database, only the backup's own statements replace anything: a MySQL dump drops each
+//! table, view and routine it holds before it creates it, and `pg_restore --clean` does
+//! the same for an archive, in the load's one transaction.
 //!
 //! [ADR 0022]: ../../../docs/adr/0022-restore-into-a-new-database.md
+//! [ADR 0049]: ../../../docs/adr/0049-restore-over-a-database.md
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -53,6 +58,30 @@ impl Kind {
         } else {
             None
         }
+    }
+}
+
+/// Where a backup is loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    /// Into a database created for it, which is empty.
+    New,
+    /// Over a database that exists: what the backup holds replaces what has its name.
+    Over,
+}
+
+/// Whether a backup of this kind can be loaded over a database that exists. A PostgreSQL
+/// SQL dump cannot: `pg_dump` wrote no statements that remove what it would replace, so it
+/// would stop at the first object that is already there.
+pub fn can_restore_over(engine: Engine, kind: Kind) -> Result<()> {
+    match (engine, kind) {
+        (Engine::Mysql, Kind::Sql | Kind::SqlGz) | (Engine::Postgres, Kind::Archive) => Ok(()),
+        (Engine::Postgres, _) => Err(Error::Unsupported(
+            "This PostgreSQL backup is a SQL dump, which holds no statements that remove what it would replace: it can be restored into a new database only. A backup in PostgreSQL's own format (archive) can be restored over a database.".into(),
+        )),
+        _ => Err(Error::Unsupported(
+            "Backups are restored into MySQL and PostgreSQL connections.".into(),
+        )),
     }
 }
 
@@ -150,10 +179,19 @@ pub fn psql_args(profile: &ConnectionProfile, database: &str) -> Vec<String> {
 }
 
 /// The arguments of `pg_restore` for an archive: one transaction, ended by the first error;
-/// the objects belong to the role that restores them.
-pub fn pg_restore_args(profile: &ConnectionProfile, database: &str, archive: &Path) -> Vec<String> {
+/// the objects belong to the role that restores them. Over a database, each object of the
+/// archive that is there is dropped first, in the same transaction.
+pub fn pg_restore_args(
+    profile: &ConnectionProfile,
+    database: &str,
+    archive: &Path,
+    mode: Mode,
+) -> Vec<String> {
     let mut args = pg_target(profile, database);
     args.extend(["--no-owner", "--single-transaction", "--exit-on-error"].map(String::from));
+    if mode == Mode::Over {
+        args.extend(["--clean", "--if-exists"].map(String::from));
+    }
     args.push(archive.to_string_lossy().into_owned());
     args
 }
@@ -173,16 +211,20 @@ pub fn all_or_nothing(engine: Engine) -> bool {
 }
 
 /// What the database holds after a load that did not reach its end.
-fn left_behind(engine: Engine) -> &'static str {
-    if all_or_nothing(engine) {
-        "Nothing was loaded."
-    } else {
-        "The database holds what was loaded up to then."
+fn left_behind(engine: Engine, mode: Mode) -> &'static str {
+    match (all_or_nothing(engine), mode) {
+        (true, Mode::New) => "Nothing was loaded.",
+        (true, Mode::Over) => "Nothing was changed: the database is as it was before.",
+        (false, Mode::New) => "The database holds what was loaded up to then.",
+        (false, Mode::Over) => "The database holds what was loaded up to then: what the backup holds is replaced up to that point, the rest is as it was.",
     }
 }
 
-fn stopped(engine: Engine) -> Error {
-    Error::Conflict(format!("The restore was stopped. {}", left_behind(engine)))
+fn stopped(engine: Engine, mode: Mode) -> Error {
+    Error::Conflict(format!(
+        "The restore was stopped. {}",
+        left_behind(engine, mode)
+    ))
 }
 
 fn client_name(client: &Path) -> String {
@@ -272,6 +314,58 @@ pub async fn run(
     file: &Path,
     database: &str,
     stop: &Arc<AtomicBool>,
+    on_progress: impl FnMut(u64),
+) -> Result<RestoreOutcome> {
+    load(
+        profile,
+        password,
+        tool,
+        file,
+        database,
+        Mode::New,
+        stop,
+        on_progress,
+    )
+    .await
+}
+
+/// Load `file` over `database`, which exists and may hold anything: each table, view and
+/// routine the backup holds replaces the one of its name; what the backup does not hold is
+/// left as it is. Refused for a PostgreSQL SQL dump ([`can_restore_over`]).
+///
+/// On PostgreSQL a load that fails or is stopped changes nothing, the drops included: they
+/// run in the load's one transaction. On MySQL it leaves what was replaced up to then.
+pub async fn run_over(
+    profile: &ConnectionProfile,
+    password: Option<&str>,
+    tool: &DumpTool,
+    file: &Path,
+    database: &str,
+    stop: &Arc<AtomicBool>,
+    on_progress: impl FnMut(u64),
+) -> Result<RestoreOutcome> {
+    load(
+        profile,
+        password,
+        tool,
+        file,
+        database,
+        Mode::Over,
+        stop,
+        on_progress,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn load(
+    profile: &ConnectionProfile,
+    password: Option<&str>,
+    tool: &DumpTool,
+    file: &Path,
+    database: &str,
+    mode: Mode,
+    stop: &Arc<AtomicBool>,
     mut on_progress: impl FnMut(u64),
 ) -> Result<RestoreOutcome> {
     let engine = profile.engine;
@@ -289,6 +383,9 @@ pub async fn run(
             file.display()
         ))
     })?;
+    if mode == Mode::Over {
+        can_restore_over(engine, kind)?;
+    }
     if !file.is_file() {
         return Err(Error::NotFound(format!(
             "The backup file {}",
@@ -343,7 +440,7 @@ pub async fn run(
         }
         _ => {
             cmd.args(match kind {
-                Kind::Archive => pg_restore_args(profile, database, file),
+                Kind::Archive => pg_restore_args(profile, database, file, mode),
                 _ => psql_args(profile, database),
             });
             cmd.envs(pg_env(profile, password));
@@ -421,7 +518,7 @@ pub async fn run(
                                 _ = tick.tick() => {
                                     if stop.load(Ordering::Relaxed) {
                                         let _ = child.kill().await;
-                                        return Err(stopped(engine));
+                                        return Err(stopped(engine, mode));
                                     }
                                 }
                             }
@@ -438,7 +535,7 @@ pub async fn run(
                     let _ = child.kill().await;
                     return Err(Error::Database(format!(
                         "The backup file could not be read to its end: {text}. {}",
-                        left_behind(engine)
+                        left_behind(engine, mode)
                     )));
                 }
                 // The end of the file: the client is told by closing its input.
@@ -448,7 +545,7 @@ pub async fn run(
             _ = tick.tick() => {
                 if stop.load(Ordering::Relaxed) {
                     let _ = child.kill().await;
-                    return Err(stopped(engine));
+                    return Err(stopped(engine, mode));
                 }
             }
         }
@@ -461,10 +558,10 @@ pub async fn run(
         return Err(Error::Database(if text.is_empty() {
             format!(
                 "{name} ended with {status} and said nothing. {}",
-                left_behind(engine)
+                left_behind(engine, mode)
             )
         } else {
-            format!("{name} failed: {text}\n{}", left_behind(engine))
+            format!("{name} failed: {text}\n{}", left_behind(engine, mode))
         }));
     }
     Ok(RestoreOutcome {
@@ -563,7 +660,7 @@ mod tests {
             ]
         );
         assert_eq!(
-            pg_restore_args(&p, "shop_copy", Path::new("/b/shop.dump")),
+            pg_restore_args(&p, "shop_copy", Path::new("/b/shop.dump"), Mode::New),
             [
                 "--host=pg.example",
                 "--port=5433",
@@ -576,8 +673,48 @@ mod tests {
                 "/b/shop.dump",
             ]
         );
+        // Over a database: the archive's objects are dropped first, in the same transaction.
+        assert_eq!(
+            pg_restore_args(&p, "shop", Path::new("/b/shop.dump"), Mode::Over)[5..],
+            [
+                "--no-owner",
+                "--single-transaction",
+                "--exit-on-error",
+                "--clean",
+                "--if-exists",
+                "/b/shop.dump",
+            ]
+        );
         assert!(all_or_nothing(Engine::Postgres));
         assert!(!all_or_nothing(Engine::Mysql));
+    }
+
+    #[test]
+    fn a_backup_is_restored_over_a_database_only_when_it_replaces_what_it_holds() {
+        // A MySQL dump drops each object before it creates it; a PostgreSQL archive is
+        // restored with --clean. A PostgreSQL SQL dump has nothing that drops.
+        assert!(can_restore_over(Engine::Mysql, Kind::SqlGz).is_ok());
+        assert!(can_restore_over(Engine::Mysql, Kind::Sql).is_ok());
+        assert!(can_restore_over(Engine::Postgres, Kind::Archive).is_ok());
+        for kind in [Kind::Sql, Kind::SqlGz] {
+            let refused = can_restore_over(Engine::Postgres, kind).unwrap_err();
+            assert!(
+                matches!(&refused, Error::Unsupported(m) if m.contains("into a new database only")),
+                "{refused}"
+            );
+        }
+        assert!(can_restore_over(Engine::Sqlite, Kind::Sql).is_err());
+        // What a load that did not finish leaves, in the words of each case.
+        assert_eq!(
+            left_behind(Engine::Postgres, Mode::Over),
+            "Nothing was changed: the database is as it was before."
+        );
+        assert!(left_behind(Engine::Mysql, Mode::Over)
+            .starts_with("The database holds what was loaded up to then: "));
+        assert_eq!(
+            left_behind(Engine::Postgres, Mode::New),
+            "Nothing was loaded."
+        );
     }
 
     #[test]

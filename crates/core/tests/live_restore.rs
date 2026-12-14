@@ -430,3 +430,316 @@ async fn postgres_restore_is_all_or_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
     outcome.unwrap();
 }
+
+/// Refuses to go on unless `database` is one this test made: a restore over a database
+/// replaces what it holds.
+fn ours(database: &str) -> &str {
+    assert!(
+        database.starts_with("puricat_it_"),
+        "not a database of this test: {database}"
+    );
+    database
+}
+
+#[tokio::test]
+async fn mysql_restore_over_replaces_what_the_backup_holds() {
+    let Some(t) = target(Engine::Mysql, "PURICAT_TEST_MYSQL") else {
+        eprintln!("skipped: PURICAT_TEST_MYSQL is not set");
+        return;
+    };
+    let mut opts = sqlx::mysql::MySqlConnectOptions::new()
+        .host(&t.profile.host)
+        .port(t.profile.port)
+        .username(&t.profile.username);
+    if let Some(pw) = &t.password {
+        opts = opts.password(pw);
+    }
+    let mut admin = sqlx::MySqlConnection::connect_with(&opts).await.unwrap();
+    let version: String = sqlx::query("SELECT version()")
+        .fetch_one(&mut admin)
+        .await
+        .unwrap()
+        .get(0);
+    // The source, which the backup is restored over, and a second one for a load that fails.
+    let names: Vec<String> = (0..2).map(|_| scratch_name()).collect();
+    let dir = scratch_dir();
+    let (n, d) = (names.clone(), dir.clone());
+
+    let outcome = tokio::spawn(async move {
+        let (s, broken_db) = (&n[0], &n[1]);
+        let mut admin = sqlx::MySqlConnection::connect_with(&opts).await.unwrap();
+        let schema = "CREATE TABLE orders (id INT PRIMARY KEY, note VARCHAR(200) NOT NULL, amount DECIMAL(12,2));
+             INSERT INTO orders WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 300)
+               SELECT i, CONCAT('ลูกค้า ', i), i * 1.25 FROM n;
+             CREATE TABLE zz_last (id INT PRIMARY KEY, label VARCHAR(20));
+             INSERT INTO zz_last VALUES (1, 'ท้ายสุด');
+             CREATE VIEW big_orders AS SELECT id, amount FROM orders WHERE amount > 100;
+             CREATE FUNCTION with_tax(x DECIMAL(12,2)) RETURNS DECIMAL(12,2) DETERMINISTIC RETURN x * 1.07;";
+        for db in &n {
+            admin
+                .execute(format!("CREATE DATABASE `{db}` CHARACTER SET utf8mb4").as_str())
+                .await
+                .unwrap();
+            admin.execute(format!("USE `{db}`").as_str()).await.unwrap();
+            for statement in schema.split(";\n").map(str::trim).filter(|s| !s.is_empty()) {
+                admin.execute(statement.trim_end_matches(';')).await.unwrap();
+            }
+        }
+        let tool = chosen(&t, &version).await;
+        let made = backup::run(&t.profile, t.password.as_deref(), &tool, &request(s, &d, Format::Sql, true), &AtomicBool::new(false), |_| {})
+            .await
+            .expect("the backup runs");
+
+        let state_of = |db: String| {
+            let opts = opts.clone();
+            async move {
+                let mut c = sqlx::MySqlConnection::connect_with(&opts).await.unwrap();
+                let orders: String = sqlx::query(&format!(
+                    "SELECT CONCAT(COUNT(*), ' ', CAST(SUM(CRC32(CONCAT_WS('|', id, note, amount))) AS CHAR)) FROM `{db}`.orders"
+                ))
+                .fetch_one(&mut c)
+                .await
+                .unwrap()
+                .get(0);
+                let last: String = sqlx::query(&format!("SELECT GROUP_CONCAT(label ORDER BY id) FROM `{db}`.zz_last"))
+                    .fetch_one(&mut c)
+                    .await
+                    .unwrap()
+                    .get(0);
+                let objects: Vec<String> = sqlx::query(
+                    "SELECT CONCAT('table ', TABLE_NAME) FROM information_schema.TABLES WHERE TABLE_SCHEMA = ? AND TABLE_TYPE = 'BASE TABLE'
+                     UNION ALL SELECT CONCAT('view ', TABLE_NAME) FROM information_schema.VIEWS WHERE TABLE_SCHEMA = ?
+                     UNION ALL SELECT CONCAT('routine ', ROUTINE_NAME) FROM information_schema.ROUTINES WHERE ROUTINE_SCHEMA = ?
+                     ORDER BY 1",
+                )
+                .bind(&db)
+                .bind(&db)
+                .bind(&db)
+                .fetch_all(&mut c)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.get::<String, _>(0))
+                .collect();
+                (orders, last, objects)
+            }
+        };
+        let original = state_of(s.clone()).await;
+        assert!(original.0.starts_with("300 "), "{original:?}");
+
+        // ---- the source changed since the backup, then the backup restored over it -------
+        admin.execute(format!("USE `{s}`").as_str()).await.unwrap();
+        for statement in [
+            "UPDATE orders SET note = 'changed' WHERE id <= 10",
+            "DELETE FROM orders WHERE id > 290",
+            "INSERT INTO zz_last VALUES (2, 'added')",
+            "DROP VIEW big_orders",
+            "DROP FUNCTION with_tax",
+            "CREATE TABLE added_later (id INT PRIMARY KEY)",
+            "INSERT INTO added_later VALUES (1)",
+        ] {
+            admin.execute(statement).await.unwrap();
+        }
+        let mut reported = Vec::new();
+        restore::run_over(&t.profile, t.password.as_deref(), &tool, &made.file, ours(s), &going(), |bytes| reported.push(bytes))
+            .await
+            .expect("the restore over the source runs");
+        assert_eq!(reported.last(), Some(&made.bytes), "{reported:?}");
+        let restored = state_of(s.clone()).await;
+        // What the backup holds is as it was; the table made after the backup is still there.
+        assert_eq!((&restored.0, &restored.1), (&original.0, &original.1));
+        let mut expected = original.2.clone();
+        expected.push("table added_later".into());
+        expected.sort();
+        assert_eq!(restored.2, expected);
+        let kept: i64 = sqlx::query(&format!("SELECT COUNT(*) FROM `{s}`.added_later"))
+            .fetch_one(&mut admin)
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(kept, 1);
+
+        // ---- a load that fails half way: what came before the error is replaced ---------
+        let text = {
+            let mut text = String::new();
+            let bytes = std::fs::read(&made.file).unwrap();
+            std::io::Read::read_to_string(&mut flate2::read::GzDecoder::new(&bytes[..]), &mut text).unwrap();
+            text
+        };
+        let at = text.find("DROP TABLE IF EXISTS `zz_last`").expect("the dump drops and creates zz_last");
+        let broken = d.join("broken_2026-12-14_000000.sql");
+        std::fs::write(&broken, format!("{}THIS IS NOT SQL;\n{}", &text[..at], &text[at..])).unwrap();
+        admin.execute(format!("USE `{broken_db}`").as_str()).await.unwrap();
+        admin.execute("UPDATE orders SET note = 'changed'").await.unwrap();
+        admin.execute("INSERT INTO zz_last VALUES (2, 'added')").await.unwrap();
+        let failed = restore::run_over(&t.profile, t.password.as_deref(), &tool, &broken, ours(broken_db), &going(), |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&failed, Error::Database(m) if m.contains("ERROR 1064") && m.contains("replaced up to that point")),
+            "{failed}"
+        );
+        let half = state_of(broken_db.clone()).await;
+        assert_eq!(half.0, original.0, "orders came before the error: replaced");
+        assert_eq!(half.1, "ท้ายสุด,added", "zz_last came after the error: as it was");
+
+        // ---- what must not start ---------------------------------------------------------
+        let halted = restore::run_over(&t.profile, t.password.as_deref(), &tool, &made.file, ours(broken_db), &Arc::new(AtomicBool::new(true)), |_| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(&halted, Error::Conflict(m) if m.contains("Nothing was loaded")), "{halted}");
+    })
+    .await;
+
+    for db in &names {
+        admin
+            .execute(format!("DROP DATABASE IF EXISTS `{db}`").as_str())
+            .await
+            .unwrap();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    outcome.unwrap();
+}
+
+#[tokio::test]
+async fn postgres_restore_over_changes_nothing_unless_it_finishes() {
+    let Some(t) = target(Engine::Postgres, "PURICAT_TEST_POSTGRES") else {
+        eprintln!("skipped: PURICAT_TEST_POSTGRES is not set");
+        return;
+    };
+    let options = |database: &str| {
+        let mut o = sqlx::postgres::PgConnectOptions::new()
+            .host(&t.profile.host)
+            .port(t.profile.port)
+            .username(&t.profile.username)
+            .database(database);
+        if let Some(pw) = &t.password {
+            o = o.password(pw);
+        }
+        o
+    };
+    let mut admin = sqlx::PgConnection::connect_with(&options("postgres"))
+        .await
+        .unwrap();
+    let version: String = sqlx::query("SELECT current_setting('server_version')")
+        .fetch_one(&mut admin)
+        .await
+        .unwrap()
+        .get(0);
+    let name = scratch_name();
+    admin
+        .execute(format!("CREATE DATABASE \"{name}\"").as_str())
+        .await
+        .unwrap();
+    let dir = scratch_dir();
+    let (s, d, o) = (name.clone(), dir.clone(), options(&name));
+
+    let outcome = tokio::spawn(async move {
+        let mut db = sqlx::PgConnection::connect_with(&o).await.unwrap();
+        db.execute(
+            "CREATE SCHEMA shop;
+             CREATE TABLE shop.orders (id INT PRIMARY KEY, note TEXT NOT NULL, amount NUMERIC(12,2));
+             INSERT INTO shop.orders SELECT i, 'ลูกค้า ' || i, i * 1.25 FROM generate_series(1, 300) AS i;
+             CREATE VIEW shop.big_orders AS SELECT id, amount FROM shop.orders WHERE amount > 100;
+             CREATE FUNCTION shop.with_tax(x NUMERIC) RETURNS NUMERIC LANGUAGE sql IMMUTABLE AS 'SELECT x * 1.07';
+             CREATE TABLE public.zz_last (id INT PRIMARY KEY, label TEXT);
+             INSERT INTO public.zz_last VALUES (1, 'ท้ายสุด');",
+        )
+        .await
+        .unwrap();
+        let tool = chosen(&t, &version).await;
+        let archive = backup::run(&t.profile, t.password.as_deref(), &tool, &request(&s, &d, Format::Custom, true), &AtomicBool::new(false), |_| {})
+            .await
+            .expect("the archive is made");
+        let sql = backup::run(&t.profile, t.password.as_deref(), &tool, &request(&s, &d, Format::Sql, true), &AtomicBool::new(false), |_| {})
+            .await
+            .expect("the SQL dump is made");
+
+        // Rows, what zz_last holds, and every relation and function outside the server's own schemas.
+        async fn state_of(db: &mut sqlx::PgConnection) -> (String, String, String) {
+            let row = sqlx::query(
+                "SELECT (SELECT COUNT(*) || ' ' || md5(string_agg(id || '|' || note || '|' || amount, ',' ORDER BY id)) FROM shop.orders),
+                        (SELECT string_agg(label, ',' ORDER BY id) FROM public.zz_last),
+                        (SELECT string_agg(x, ',' ORDER BY x) FROM (
+                           SELECT c.relkind::text || ' ' || n.nspname || '.' || c.relname AS x FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+                            WHERE c.relkind IN ('r', 'v') AND n.nspname IN ('shop', 'public')
+                           UNION ALL SELECT 'f ' || n.nspname || '.' || p.proname FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+                            WHERE n.nspname IN ('shop', 'public')) o)",
+            )
+            .fetch_one(db)
+            .await
+            .unwrap();
+            (row.get::<String, _>(0), row.get::<String, _>(1), row.get::<String, _>(2))
+        }
+        let original = state_of(&mut db).await;
+        assert!(original.0.starts_with("300 "), "{original:?}");
+        assert_eq!(original.2, "f shop.with_tax,r public.zz_last,r shop.orders,v shop.big_orders");
+
+        // ---- a SQL dump is refused before anything runs -----------------------------------
+        let refused = restore::run_over(&t.profile, t.password.as_deref(), &tool, &sql.file, ours(&s), &going(), |_| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(&refused, Error::Unsupported(m) if m.contains("into a new database only")), "{refused}");
+        assert_eq!(state_of(&mut db).await, original);
+
+        // ---- changed since the backup, then the archive restored over it ------------------
+        db.execute(
+            "UPDATE shop.orders SET note = 'changed' WHERE id <= 10;
+             DELETE FROM shop.orders WHERE id > 290;
+             INSERT INTO public.zz_last VALUES (2, 'added');
+             DROP VIEW shop.big_orders;
+             CREATE TABLE public.added_later (id INT PRIMARY KEY);
+             INSERT INTO public.added_later VALUES (1);",
+        )
+        .await
+        .unwrap();
+        restore::run_over(&t.profile, t.password.as_deref(), &tool, &archive.file, ours(&s), &going(), |_| {})
+            .await
+            .expect("the archive is restored over the database");
+        let restored = state_of(&mut db).await;
+        // What the archive holds is as it was; the table made after the backup is still there.
+        assert_eq!((&restored.0, &restored.1), (&original.0, &original.1));
+        assert_eq!(restored.2, "f shop.with_tax,r public.added_later,r public.zz_last,r shop.orders,v shop.big_orders");
+
+        // ---- a load the server refuses half way changes nothing ---------------------------
+        // A view made after the backup reads shop.orders, so the archive cannot drop it: the
+        // drops before it (the view and the key of shop.orders) are undone with the rest.
+        db.execute(
+            "UPDATE shop.orders SET note = 'changed again' WHERE id <= 5;
+             CREATE VIEW public.depends AS SELECT id FROM shop.orders;",
+        )
+        .await
+        .unwrap();
+        let before = state_of(&mut db).await;
+        let failed = restore::run_over(&t.profile, t.password.as_deref(), &tool, &archive.file, ours(&s), &going(), |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&failed, Error::Database(m) if m.contains("pg_restore failed") && m.contains("depends on") && m.contains("Nothing was changed")),
+            "{failed}"
+        );
+        assert_eq!(state_of(&mut db).await, before, "a failed restore over the database changed it");
+        let keys: i64 = sqlx::query("SELECT COUNT(*) FROM pg_constraint WHERE conrelid = 'shop.orders'::regclass AND contype = 'p'")
+            .fetch_one(&mut db)
+            .await
+            .unwrap()
+            .get(0);
+        assert_eq!(keys, 1, "the key of shop.orders was dropped");
+
+        // ---- what must not start -----------------------------------------------------------
+        let halted = restore::run_over(&t.profile, t.password.as_deref(), &tool, &archive.file, ours(&s), &Arc::new(AtomicBool::new(true)), |_| {})
+            .await
+            .unwrap_err();
+        assert!(matches!(&halted, Error::Conflict(m) if m.contains("Nothing was loaded")), "{halted}");
+        assert_eq!(state_of(&mut db).await, before);
+        db.close().await.unwrap();
+    })
+    .await;
+
+    admin
+        .execute(format!("DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)").as_str())
+        .await
+        .unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    outcome.unwrap();
+}

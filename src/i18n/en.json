@@ -378,8 +378,8 @@
       "sqlserver": "SQL Server, directly or through SSH: browse its databases, schemas, tables and views, read and filter rows, and run T-SQL in query tabs with the same row-limit guard (SQL Server 2012 and later)",
       "sqlserverMore": "SQL Server editing, structure, and the other tools it does not have yet",
       "ai": "AI agent through your own Claude Code CLI (Codex not yet verified): it can look things up when you allow it, and every change waits for your approval",
-      "backup": "Backups by hand and on a schedule, into a folder you choose, and a restore into a new database",
-      "restore": "Restoring over an existing database, and encrypted backups"
+      "backup": "Backups by hand and on a schedule, into a folder you choose, and restores into a new database or over one that exists",
+      "restore": "Encrypted backups"
     }
   },
   "table": {
@@ -938,7 +938,35 @@
     "done": "Restored into “{{database}}”",
     "doneHint_one": "It took {{count}} second. The database is in the list on the left: look at it before you rely on it.",
     "doneHint_other": "It took {{count}} seconds. The database is in the list on the left: look at it before you rely on it.",
-    "failed": "The restore did not finish"
+    "failed": "The restore did not finish",
+    "where": "Restore into",
+    "modeNew": "A new database",
+    "modeOver": "A database that exists",
+    "overTitle": "Restore over a database",
+    "target": "Database to replace",
+    "targetPick": "Choose a database",
+    "targetSource": "{{name}} (this backup was made from it)",
+    "overBackupStep": "PuriCat backs up “{{database}}” first, into",
+    "overLoadStep": "Then {{client}} loads the backup into “{{database}}”.",
+    "overWhat": "Each table, view and routine in the backup replaces the one of its name, rows included. What the backup does not hold stays as it is.",
+    "overHolds_one": "“{{database}}” holds {{count}} table or view now.",
+    "overHolds_other": "“{{database}}” holds {{count}} tables and views now.",
+    "overAtomic": "The load is one transaction: if it fails or is stopped, “{{database}}” stays exactly as it was.",
+    "overNotAtomic": "MySQL cannot undo a load: if it fails or is stopped, what was loaded up to then is replaced and the rest is as it was.",
+    "backupFirst": "Back up “{{database}}” first",
+    "backupFirstMysql": "Nothing is loaded unless this backup is made. It is the way back if the restore stops half way, or if it was the wrong backup.",
+    "backupFirstPostgres": "Nothing is loaded unless this backup is made. It is the way back if this was the wrong backup to restore.",
+    "prodNoBackup": "This is a PRODUCTION server, and “{{database}}” will not be backed up first.",
+    "typeName": "Type “{{name}}” to confirm",
+    "prodOverWarning": "You are about to replace data on a PRODUCTION server.",
+    "backingUp": "Backing up “{{database}}”…",
+    "backedUpSoFar": "{{size}} so far",
+    "overDone": "Restored over “{{database}}”",
+    "overDoneHint_one": "It took {{count}} second. Its open tabs were read again: look at it before you rely on it.",
+    "overDoneHint_other": "It took {{count}} seconds. Its open tabs were read again: look at it before you rely on it.",
+    "overBackupMade": "Before the restore, “{{database}}” was backed up to:",
+    "runOver": "Replace “{{database}}”",
+    "runOverAny": "Replace"
   },
   "updates": {
     "check": "Check for updates…",

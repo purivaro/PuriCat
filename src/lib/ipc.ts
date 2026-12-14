@@ -48,7 +48,9 @@ import type {
   Plan,
   PickedFile,
   QueryPreview,
+  RestoreOverPlan,
   RestorePlan,
+  RestoreStep,
   RowCount,
   RowFilter,
   RowPage,
@@ -366,6 +368,25 @@ export const ipc = {
     const channel = new Channel<number>();
     channel.onmessage = onProgress;
     return invoke<{ database: string; statement: string; durationMs: number }>("restore_backup", { id, run, database, job, onProgress: channel });
+  },
+  /** What restoring this backup over the database `target` would do. Runs nothing. */
+  restoreOverPlan: (id: string, run: number, target: string) => invoke<RestoreOverPlan>("restore_over_plan", { id, run, target }),
+  /**
+   * Loads the backup over `target`, after backing it up when `backupFirst`. `typed` is the
+   * name the user typed to confirm; the backend compares it too. `cancelJob(job)` stops it.
+   */
+  restoreOver: (id: string, run: number, target: string, typed: string, backupFirst: boolean, job: string, onProgress: (step: RestoreStep) => void) => {
+    const channel = new Channel<RestoreStep>();
+    channel.onmessage = onProgress;
+    return invoke<{ database: string; durationMs: number; backup: BackupRun | null }>("restore_over", {
+      id,
+      run,
+      target,
+      typed,
+      backupFirst,
+      job,
+      onProgress: channel,
+    });
   },
   /** Asks the release manifest for a newer version. `null`: this is the latest. */
   checkUpdate: () => invoke<UpdateInfo | null>("check_update"),
