@@ -1617,6 +1617,68 @@
     await waitFor(() => cellText(0, 1) === row0.name && cellText(0, 3) === row0.email, "the row as it was");
     log.push({ stage: "columns-reset", row0 });
 
+    // 7c. Several ranges at once (⌘-click): copied when they line up, a filter on the values
+    //     of one column, one value pasted into all of them, rows deleted across them.
+    const selectedCells = () => all(`${panelSel} [role="gridcell"][aria-selected="true"]`).length;
+    const cmdDown = (el) => el.dispatchEvent(new MouseEvent("mousedown", { bubbles: true, cancelable: true, button: 0, metaKey: true }));
+    const names = [0, 2, 4].map((r) => cellText(r, 1));
+    await selectCell(0, 1);
+    cmdDown(cellAt(2, 1));
+    cmdDown(cellAt(4, 1));
+    window.dispatchEvent(new MouseEvent("mouseup"));
+    gridEl().focus();
+    await waitFor(() => selectedCells() === 3, "three cells of name selected with ⌘");
+    await gridKey("c", { metaKey: true });
+    await sleep(200);
+    const copiedRanges = await invoke("plugin:clipboard-manager|read_text");
+    if (copiedRanges.split(/\r?\n/).join("|") !== names.join("|")) throw new Error(`three ranges copied as ${JSON.stringify(copiedRanges)}`);
+    // The three names, as a filter, from the menu of one of them.
+    await rightClick(cellAt(2, 1));
+    await click(await waitFor(() => menuItem("Show rows with these 3 values"), "the list filter for three ranges"), "show rows with these values");
+    await waitFor(() => footer()?.includes("Rows 1–3") && dataRows().length === 3, "the three customers");
+    const filteredNames = dataRows().map((row) => row.querySelectorAll('[role="gridcell"]')[1].textContent);
+    await click(panelButton("Clear filter"), "clear the filter");
+    await waitFor(() => dataRows().length === 7, "every customer again");
+    await click(document.querySelector(`${panelSel} [data-filter-toggle]`), "close the filter bar");
+    await waitFor(() => !document.querySelector(`${panelSel} [data-filter-bar]`), "the filter bar closed");
+    // A fourth range in another column: the four do not line up, so nothing is copied.
+    await selectCell(0, 1);
+    cmdDown(cellAt(2, 1));
+    cmdDown(cellAt(4, 1));
+    cmdDown(cellAt(1, 2));
+    window.dispatchEvent(new MouseEvent("mouseup"));
+    gridEl().focus();
+    await waitFor(() => selectedCells() === 4, "four ranges");
+    await gridKey("c", { metaKey: true });
+    const refusedCopy = (await waitFor(() => withText("[data-sonner-toast]", "cannot be copied together"), "the copy refused")).textContent.replace(/\s+/g, " ").trim();
+    if ((await invoke("plugin:clipboard-manager|read_text")) !== copiedRanges) throw new Error("a refused copy changed the clipboard");
+    // One value fills all four; a block is refused and changes nothing.
+    await invoke("plugin:clipboard-manager|write_text", { text: "Filled" });
+    await gridKey("v", { metaKey: true });
+    await waitFor(() => [cellText(0, 1), cellText(2, 1), cellText(4, 1), cellText(1, 2)].every((v) => v === "Filled"), "one value in four ranges");
+    const filled = all(`${panelSel} [data-edited]`).length;
+    if (filled !== 4) throw new Error(`one value pasted into four ranges staged ${filled} cells`);
+    await invoke("plugin:clipboard-manager|write_text", { text: "a\tb\r\n" });
+    await gridKey("v", { metaKey: true });
+    const refusedPaste = (await waitFor(() => withText("[data-sonner-toast]", "cannot be pasted into several ranges"), "the block refused")).textContent.replace(/\s+/g, " ").trim();
+    await sleep(150);
+    if (all(`${panelSel} [data-edited]`).length !== 4) throw new Error("a refused paste staged cells");
+    await stage("multi-range", { copiedRanges, filteredNames, refusedCopy, refusedPaste, filled });
+    await click(panelButton("Discard"), "discard the filled cells");
+    await waitFor(() => !document.querySelector(`${panelSel} [data-dirty-bar]`), "nothing staged");
+    // Two rows by their numbers, the second with ⌘: both are marked, the one between them not.
+    mouse(dataRows()[1].firstElementChild, "mousedown");
+    cmdDown(dataRows()[3].firstElementChild);
+    await sleep(80);
+    await click(panelButton("Delete selected rows"), "delete two rows");
+    await waitFor(() => dataRows()[1].dataset.rowState === "deleted" && dataRows()[3].dataset.rowState === "deleted", "rows 2 and 4 marked");
+    const between = dataRows()[2].dataset.rowState ?? null;
+    if (between) throw new Error(`the row between the two was marked ${between}`);
+    await click(panelButton("Discard"), "discard the deletions");
+    await waitFor(() => !document.querySelector(`${panelSel} [data-dirty-bar]`), "nothing marked");
+    await selectCell(0, 0);
+    log.push({ stage: "multi-range-rows", marked: [1, 3], between });
+
     // 8. views and keyless tables are read-only, and say why
     await click(treeRow("audit_log"), "keyless table");
     await waitFor(() => document.querySelector(`${panelSel} h1`)?.textContent === "audit_log" && editState(), "audit_log");

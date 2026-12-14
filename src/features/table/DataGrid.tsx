@@ -69,6 +69,7 @@ import {
   setDeleted,
   typedValue,
 } from "./pending";
+import { cellsOf, copyBlock, rowsOf, type ScreenRange } from "./ranges";
 import { nextSort } from "./sort";
 
 const ROW_HEIGHT = 30;
@@ -77,6 +78,9 @@ const GUTTER = 56;
 const MIN_WIDTH = 64;
 /** Values longer than this are edited in the cell dialog, not in the cell. */
 const LONG_VALUE = 1000;
+/** ⌘-click adds a range on a Mac; Ctrl-click elsewhere (on a Mac it is a right-click). */
+const IS_MAC = typeof navigator !== "undefined" && /Mac/.test(navigator.userAgent);
+const addsRange = (e: { metaKey: boolean; ctrlKey: boolean }) => (IS_MAC ? e.metaKey : e.ctrlKey);
 
 const KIND_ICON: Record<ValueKind, typeof Hash> = {
   number: Hash,
@@ -90,8 +94,17 @@ const KIND_ICON: Record<ValueKind, typeof Hash> = {
 
 /** Cells by their column's index in the page, wherever the column is shown. */
 export interface Selection {
+  /** The range being made or extended (Shift, a drag): the keyboard and the form follow it. */
   anchor: Cell;
   focus: Cell;
+  /** Ranges selected before it with ⌘-click, oldest first. */
+  more?: { anchor: Cell; focus: Cell }[];
+}
+
+/** Every row the selection covers, its ⌘-clicked ranges included, each once and in order. */
+export function selectedRowsOf(s: Selection | null): number[] {
+  if (!s) return [];
+  return rowsOf([s, ...(s.more ?? [])].map((x) => ({ top: Math.min(x.anchor.r, x.focus.r), bottom: Math.max(x.anchor.r, x.focus.r) })));
 }
 
 export interface Range {
@@ -215,9 +228,16 @@ export function DataGrid(props: Props) {
   // A column hidden or moved: a selection on a hidden column moves to the nearest one shown.
   useEffect(() => {
     if (!selection) return;
-    const { anchor, focus } = selection;
-    if (!layout.hidden.includes(anchor.c) && !layout.hidden.includes(focus.c)) return;
-    onSelect({ anchor: { r: anchor.r, c: nearestShown(layout, anchor.c) }, focus: { r: focus.r, c: nearestShown(layout, focus.c) } });
+    const { anchor, focus, more } = selection;
+    const hidden = (x: { anchor: Cell; focus: Cell }) => layout.hidden.includes(x.anchor.c) || layout.hidden.includes(x.focus.c);
+    if (!hidden(selection) && !more?.some(hidden)) return;
+    // The ⌘-clicked ranges on a hidden column are let go; the one being made moves over.
+    const kept = more?.filter((x) => !hidden(x));
+    onSelect({
+      anchor: { r: anchor.r, c: nearestShown(layout, anchor.c) },
+      focus: { r: focus.r, c: nearestShown(layout, focus.c) },
+      ...(kept?.length ? { more: kept } : {}),
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [layoutKey]);
 
@@ -256,19 +276,21 @@ export function DataGrid(props: Props) {
   }, [focus?.r, focus?.c]);
 
   // The selection on screen: rows, and the positions (not page indexes) of its columns.
-  const range: Range | null = (() => {
-    if (!selection) return null;
-    const a = pos[selection.anchor.c] ?? -1;
-    const f = pos[selection.focus.c] ?? -1;
+  const onScreen = (s: { anchor: Cell; focus: Cell }): Range | null => {
+    const a = pos[s.anchor.c] ?? -1;
+    const f = pos[s.focus.c] ?? -1;
     if (a < 0 || f < 0) return null; // on a column just hidden, until the effect above moves it
-    const span = rangeOf(selection);
+    const span = rangeOf(s);
     return { top: span.top, bottom: span.bottom, left: Math.min(a, f), right: Math.max(a, f) };
-  })();
-  /** The page indexes of the columns selected, left to right as shown. */
-  const rangeColumns = range ? view.slice(range.left, range.right + 1) : [];
-  const selectedRows = range ? Array.from({ length: range.bottom - range.top + 1 }, (_, i) => range.top + i) : [];
+  };
+  /** The range being made; `ranges` has it last, after the ⌘-clicked ones. */
+  const range = selection ? onScreen(selection) : null;
+  const ranges: ScreenRange[] = selection ? [...(selection.more ?? []), selection].map(onScreen).filter((x): x is Range => x !== null) : [];
+  const several = ranges.length > 1;
+  const selectedRows = rowsOf(ranges);
   const allSelectedDeleted = selectedRows.length > 0 && selectedRows.every((r) => pending.deletes[r]);
-  const oneCellAny: Cell | null = range && range.top === range.bottom && range.left === range.right ? { r: range.top, c: view[range.left]! } : null;
+  const oneCellAny: Cell | null =
+    range && !several && range.top === range.bottom && range.left === range.right ? { r: range.top, c: view[range.left]! } : null;
   // One stored cell, as the server sent it: the only thing "filter by this value" can mean.
   const oneCell = oneCellAny && !isInserted(page, oneCellAny.r) ? oneCellAny : null;
   const filterForCell =
@@ -279,8 +301,10 @@ export function DataGrid(props: Props) {
     oneCell && page.columns[oneCell.c]
       ? cellExclusion(page.columns[oneCell.c]!, page.rows[oneCell.r]?.[oneCell.c] ?? null, isTruncated(page, oneCell.r, oneCell.c))
       : null;
-  // Several stored cells of one column: "show the rows that hold any of these values".
-  const listC = range && range.left === range.right && range.bottom > range.top ? view[range.left] : undefined;
+  // Several stored cells of one column, in one range or ⌘-clicked: "show the rows that hold
+  // any of these values".
+  const oneColumn = ranges.length > 0 && ranges.every((x) => x.left === x.right && x.left === ranges[0]!.left);
+  const listC = oneColumn && selectedRows.length > 1 ? view[ranges[0]!.left] : undefined;
   const listColumn = listC === undefined ? undefined : page.columns[listC];
   const listForCells =
     listColumn && listC !== undefined
@@ -297,8 +321,12 @@ export function DataGrid(props: Props) {
   });
   /** The cell `dr` rows and `dd` shown columns away from `cell`. */
   const step = (cell: Cell, dr: number, dd: number): Cell => cellAt(cell.r + dr, (pos[nearestShown(layout, cell.c)] ?? 0) + dd);
+  /** Select `cell`, or extend the range being made to it; only extending keeps the ⌘-clicked ranges. */
   const moveTo = (cell: Cell, extend = false) =>
-    onSelect({ anchor: extend && selection ? selection.anchor : cell, focus: cell });
+    onSelect(extend && selection ? { ...selection, focus: cell } : { anchor: cell, focus: cell });
+  /** Start a new range at `cell` (⌘-click), keeping what was selected. */
+  const addRange = (anchor: Cell, focus: Cell = anchor) =>
+    onSelect(selection ? { anchor, focus, more: [...(selection.more ?? []), { anchor: selection.anchor, focus: selection.focus }] } : { anchor, focus });
 
   // ---- editing ---------------------------------------------------------------------
 
@@ -328,23 +356,18 @@ export function DataGrid(props: Props) {
     scrollRef.current?.focus({ preventScroll: true });
   };
 
-  // Clearing, Set NULL, copying and pasting touch the columns shown, never a hidden one.
+  // Clearing, Set NULL, copying and pasting touch the columns shown, never a hidden one,
+  // in every range selected.
+  const selectedCells = () => cellsOf(ranges).map(([r, d]) => ({ r, c: view[d]! }));
   const clearSelection = () => {
-    if (!range || !editable) return;
-    const cells = [];
-    for (let r = range.top; r <= range.bottom; r++) {
-      for (const c of rangeColumns) cells.push({ r, c, value: clearedValue(page.columns[c]!) });
-    }
-    onChange(setCells(page, pending, cells).pending);
+    if (!ranges.length || !editable) return;
+    onChange(setCells(page, pending, selectedCells().map(({ r, c }) => ({ r, c, value: clearedValue(page.columns[c]!) }))).pending);
   };
 
   const setNull = () => {
-    if (!range || !editable) return;
-    const cells = [];
-    for (let r = range.top; r <= range.bottom; r++) {
-      for (const c of rangeColumns) if (page.columns[c]!.nullable) cells.push({ r, c, value: null });
-    }
-    onChange(setCells(page, pending, cells).pending);
+    if (!ranges.length || !editable) return;
+    const cells = selectedCells().filter(({ c }) => page.columns[c]!.nullable);
+    onChange(setCells(page, pending, cells.map(({ r, c }) => ({ r, c, value: null }))).pending);
   };
 
   const toggleDeleteRows = () => {
@@ -363,9 +386,13 @@ export function DataGrid(props: Props) {
   // ---- clipboard -------------------------------------------------------------------
 
   const copy = () => {
-    if (!range) return;
-    const matrix = [];
-    for (let r = range.top; r <= range.bottom; r++) matrix.push(rangeColumns.map((c) => cellValue(page, pending, r, c) ?? ""));
+    if (!ranges.length) return;
+    const block = copyBlock(ranges);
+    if (!block) {
+      toast.warning(t("table.copyRanges"), { id: "copied", duration: 5000 });
+      return;
+    }
+    const matrix = block.rows.map((r) => block.columns.map((d) => cellValue(page, pending, r, view[d]!) ?? ""));
     clipboard
       .write(toClipboardTable(matrix))
       .then(() => toast.success(t("common.copied"), { id: "copied", duration: 1200 }))
@@ -382,10 +409,31 @@ export function DataGrid(props: Props) {
     }
     const matrix = parseClipboardTable(text);
     if (matrix.length === 0) return;
+    const single = matrix.length === 1 && matrix[0]!.length === 1;
+    if (several) {
+      // One copied value fills every range; a block has no one place to go.
+      if (!single) {
+        toast.warning(t("table.pasteRanges"), { id: "paste", duration: 5000 });
+        return;
+      }
+      let next = pending;
+      let applied = 0;
+      let skipped = 0;
+      for (const x of ranges) {
+        const result = pasteMatrix(page, next, matrix, { r: x.top, c: view[x.left]! }, { r: x.bottom, c: view[x.right]! }, view.slice(x.left));
+        next = result.pending;
+        applied += result.applied;
+        skipped += result.skipped;
+      }
+      onChange(next);
+      const parts = [t("table.pasted", { count: applied })];
+      if (skipped) parts.push(t("table.pastedSkipped", { count: skipped }));
+      (skipped ? toast.warning : toast.success)(parts.join(" · "), { id: "paste" });
+      return;
+    }
     const at = { r: range.top, c: view[range.left]! };
     const result = pasteMatrix(page, pending, matrix, at, { r: range.bottom, c: view[range.right]! }, view.slice(range.left));
     onChange(result.pending);
-    const single = matrix.length === 1 && matrix[0]!.length === 1;
     onSelect({
       anchor: at,
       // The row as pasted (the paste may have added rows), the column among those shown.
@@ -450,7 +498,7 @@ export function DataGrid(props: Props) {
       e.preventDefault();
       clearSelection();
     } else if (e.key === "Escape") {
-      if (selection) onSelect({ anchor: selection.focus, focus: selection.focus });
+      if (selection) onSelect({ anchor: selection.focus, focus: selection.focus }); // the ⌘-clicked ranges go too
     } else if (e.key.length === 1 && !e.altKey && selection && editable) {
       // Typing replaces the cell, as in a spreadsheet.
       e.preventDefault();
@@ -477,7 +525,7 @@ export function DataGrid(props: Props) {
 
   const inRange = (r: number, c: number) => {
     const d = pos[c] ?? -1;
-    return !!range && d >= 0 && r >= range.top && r <= range.bottom && d >= range.left && d <= range.right;
+    return d >= 0 && ranges.some((x) => r >= x.top && r <= x.bottom && d >= x.left && d <= x.right);
   };
 
   // ---- columns -----------------------------------------------------------------------
@@ -585,7 +633,7 @@ export function DataGrid(props: Props) {
                 const r = v.index;
                 const inserted = isInserted(page, r);
                 const deleted = !!pending.deletes[r];
-                const rowSelected = !!range && r >= range.top && r <= range.bottom;
+                const rowSelected = ranges.some((x) => r >= x.top && r <= x.bottom);
                 const editingHere = editing?.r === r;
                 return (
                   <div
@@ -606,7 +654,9 @@ export function DataGrid(props: Props) {
                       style={{ width: GUTTER }}
                       onMouseDown={(e) => {
                         if (!shown) return;
-                        onSelect({ anchor: cellAt(e.shiftKey && selection ? selection.anchor.r : r, 0), focus: cellAt(r, shown - 1) });
+                        if (addsRange(e)) addRange(cellAt(r, 0), cellAt(r, shown - 1));
+                        else if (e.shiftKey && selection) onSelect({ ...selection, anchor: cellAt(selection.anchor.r, 0), focus: cellAt(r, shown - 1) });
+                        else onSelect({ anchor: cellAt(r, 0), focus: cellAt(r, shown - 1) });
                       }}
                       className={cn(
                         "sticky left-0 z-10 flex shrink-0 items-center justify-end border-r border-border pr-2 font-mono text-[11px] tabular-nums no-underline",
@@ -635,7 +685,8 @@ export function DataGrid(props: Props) {
                           onMouseDown={(e) => {
                             if (e.button !== 0) return;
                             dragging.current = true;
-                            moveTo({ r, c }, e.shiftKey);
+                            if (addsRange(e)) addRange({ r, c });
+                            else moveTo({ r, c }, e.shiftKey);
                           }}
                           onMouseEnter={() => dragging.current && moveTo({ r, c }, true)}
                           onDoubleClick={() => startEdit({ r, c })}
