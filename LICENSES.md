@@ -21,6 +21,7 @@ Status on 2026-11-16. This is a hand-maintained summary of **direct** dependenci
 | `tauri-plugin-updater` | 2 | Apache-2.0 OR MIT | Looking for a newer version, verifying and installing it ([ADR 0020](docs/adr/0020-in-app-updates.md)). Brings in `reqwest` (MIT OR Apache-2.0) with rustls, `minisign-verify` (MIT), `tar`, `flate2` and `zip` (MIT OR Apache-2.0 / MIT) |
 | chrono | 0.4 | MIT OR Apache-2.0 | The local time in a backup's file name and in backup schedules |
 | flate2 | 1 | MIT OR Apache-2.0 | Gzip for SQL backups |
+| age (+ age-core) | 0.13 | MIT OR Apache-2.0 | Encrypted backup files, the age format with a passphrase ([ADR 0052](docs/adr/0052-encrypted-backups.md)). Without default features. It brings 84 more crates (read from their manifests on 2026-12-15): the RustCrypto primitives (`chacha20poly1305`, `scrypt`, `hkdf`, `sha2`, the elliptic curves of its other recipient types), `i18n-embed` and `fluent` for its own messages, `rust-embed`, `cookie-factory` and `bech32`: MIT, or MIT OR Apache-2.0. Exceptions: `curve25519-dalek` and `x25519-dalek` are BSD-3-Clause; `fiat-crypto` is MIT OR Apache-2.0 OR BSD-1-Clause; `self_cell` is Apache-2.0 OR GPL-2.0-only, taken under Apache-2.0 |
 | rust_xlsxwriter | 0.96 | MIT OR Apache-2.0 | Writing XLSX exports |
 | csv (+ csv-core) | 1 | Unlicense OR MIT | Reading CSV and TSV files for Smart Paste |
 | calamine (+ quick-xml, codepage, atoi_simd, fast-float2) | 0.35 | MIT (calamine, quick-xml); MIT OR Apache-2.0 (the others) | Reading Excel and OpenDocument workbooks for Smart Paste |

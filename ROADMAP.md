@@ -10,7 +10,7 @@ Status on 2026-11-17. Phases follow the delivery plan in the [product brief](doc
 | 3 | Flagship editing | Partial (grid editing, the row filter and the Smart Paste wizard done for MySQL and PostgreSQL; the leftovers are listed below) |
 | 4 | SQL and schema | Partial (the SQL console is done for MySQL, PostgreSQL, SQLite and SQL Server; CSV and Excel files open in Smart Paste, and a file of more than 10,000 rows is imported in batches; a first slice of object editing — creating, editing and dropping a database from forms, for a table or a view its definition, rename, empty and drop, and a form that creates a view or changes its query — is done, and so are the accounts of a MySQL or PostgreSQL server with forms for a new user from a template, a password and a drop; the rest of object editing, batched import and the other items are listed below) |
 | 5 | AI agent | Partial (CLI detection, an agent chat, and — off by default — database tools for the model: catalogue lookups, a read-only query, proposals the user approves, an activity log. Verified for Claude Code; no Codex turn with tools has been observed. Redaction, version checks and the gaps listed below remain) |
-| 6 | Backups | Partial (manual and scheduled backups of a MySQL or PostgreSQL database with the vendors' dump tools, into a folder of the user's choice, with retention and a history; a restore of one of them into a new database or over one that exists. No encryption, no SQL Server) |
+| 6 | Backups | Partial (manual and scheduled backups of a MySQL or PostgreSQL database with the vendors' dump tools, into a folder of the user's choice, with retention and a history; a restore of one of them into a new database or over one that exists; encrypted files with a passphrase. No SQL Server) |
 | 7 | Public beta | Not started |
 
 ## Phase 0 — Discovery and decisions: done
@@ -230,11 +230,15 @@ Done (2026-12-14, [ADR 0049](docs/adr/0049-restore-over-a-database.md)):
 
 - Restore over a database that exists: chosen from the list (nothing filled in), its name typed and checked by the command, a backup of it first (ticked by default on every connection, a warning on Production when unticked; nothing loads unless it was kept). The backup's own statements replace: a MySQL dump's `DROP … IF EXISTS`, `pg_restore --clean --if-exists` inside the load's one transaction. What the backup does not hold stays. A PostgreSQL SQL dump is refused. No AI tool reaches a restore.
 
+Done (2026-12-15, [ADR 0052](docs/adr/0052-encrypted-backups.md)):
+
+- Encrypted backup files: the age format with one passphrase in the Keychain, openable by any age tool. A SQL dump is encrypted as it streams; a PostgreSQL archive never reaches the backup folder plain. A restore checks the passphrase first and asks for the one a file was made with when the saved one does not open it; a wrong passphrase or a changed file loads nothing. The method (a passphrase, not a key file or a zip) waits for the owner's review.
+
 Remaining:
 
 1. **Verification beyond one pair of versions**: MariaDB, MySQL 5.7 and 8.x servers, a server that needs a password or enforces TLS, a large database, a scheduled run from an installed release. None of these has been tried, for a backup or for a restore.
 2. The rest of the restore workflow with the safety rules in [BACKUP_RESTORE.md](BACKUP_RESTORE.md): onto another connection, a file PuriCat did not make, a list of what a restore over a database leaves as it is. With it: a checksum of every backup in the history (today a changed file is known by its size only), a record of restores, and a stronger check of a PostgreSQL archive than `pg_restore --list`, which reads the table of contents at the front of the file and so accepts an archive whose data was cut (found while writing the restore tests; a load of such a file fails and loads nothing).
-3. Encryption of backup files.
+3. Encryption, more of it: a key file as another way, a passphrase per database, encrypting a file that was made plain.
 4. An overview of every database's backups and schedules (today each database has its own dialog), a time limit for a scheduled run, several databases in one job.
 5. SQL Server strategy, clearly labelled as server-side; SQLite files.
 

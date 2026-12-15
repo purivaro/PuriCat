@@ -619,7 +619,7 @@ How it is built is in [ADR 0021](docs/adr/0021-backups-with-dump-tools.md); what
 
 **What is on disk afterwards.**
 
-- The backup file, mode 0600, in the folder the user chose. **It is not encrypted**: it holds the database's data in clear, and whoever can read the folder can read it. A folder that syncs to a cloud service sends it there.
+- The backup file, mode 0600, in the folder the user chose. **Unless "Encrypt the file" is on, it is not encrypted**: it holds the database's data in clear, and whoever can read the folder can read it. A folder that syncs to a cloud service sends it there. Encrypted backups are below.
 - A file is written as `.<name>.partial` and renamed only after it was checked. A failed or stopped run removes it.
 - The history (`backup_runs`): connection name, database, time, tool, size, the file's path, the reason of a failure. No data from the database.
 
@@ -632,6 +632,27 @@ How it is built is in [ADR 0021](docs/adr/0021-backups-with-dump-tools.md); what
 - The paths in the property list are escaped as XML text; `launchctl`, `open` and `osascript` are started with fixed argument vectors. The texts of a failure notification are arguments of the AppleScript, never part of it.
 - **A scheduled backup runs with nobody watching.** It uses whatever dump tool is found at that moment, and whatever the connection's profile says at that moment.
 
+**Encrypted backups** ([ADR 0052](docs/adr/0052-encrypted-backups.md)).
+
+- **The format is age v1 with a passphrase**, written by the `age` crate (0.13, the library of the rage project). The passphrase is stretched with scrypt; the work factor is set to about a second on the Mac that encrypts. The payload is ChaCha20-Poly1305 in authenticated 64 KiB chunks, the last one marked, under a header with its own MAC. No cryptography of PuriCat's own. Any age tool opens the file with the passphrase. The live tests decrypt PuriCat's files with the stock `age` command.
+- **The passphrase is in the Keychain** (`PuriCat` / `backup/passphrase`), like the connection passwords, and the scheduled runner reads it the same way.
+  - It is checked when it is set: 12 characters or more, on one line, no space at either end.
+  - `set_backup_passphrase` only writes it. No command returns it to the web view, and `backup_plan` says only whether one is saved.
+  - While a backup or a restore runs, it is held in memory as an ordinary string, as passwords are.
+- **A script in the web view could set its own passphrase.** Later backups would then be encrypted to a passphrase the user does not know. That is the same trust as for the folder (below): the web view is trusted with the connection itself.
+- **Checking a passphrase.** `check_backup_passphrase` names a run of this connection's history, never a path, and answers only whether the passphrase opens the file. Every try costs a second of scrypt, which is what makes guessing slow.
+- **Plain data on disk.**
+  - A SQL dump is encrypted as it leaves the tool, and is never written plain.
+  - A PostgreSQL archive is written plain by `pg_dump` into the private temporary folder (a directory of mode 0700 with a random name, the file mode 0600). It is listed there and encrypted into the backup folder. A restore decrypts it into the same kind of folder for `pg_restore`. The folder is removed when the run ends, also after a failure or a stop. A crash of the app or a power loss can leave it, readable by the user only, on the system disk.
+  - The backup folder never holds the plain archive: the unfinished `.partial` file is ciphertext from its first byte. The live test watches the folder while an archive is made.
+- **A changed file is found.** An encrypted backup that was changed, cut short or cut at a chunk boundary fails to decrypt, and nothing is loaded. The header is checked before any data. The passphrase is checked before a restore creates a database or makes the backup first. This is beyond the size check of plain backups, against anyone who does not have the passphrase.
+- **A backup set to encrypt is never made plain.** With no passphrase saved, it is refused, and a scheduled one is recorded as failed and notified.
+- **Not protected.**
+  - A weak passphrase: the minimum length and scrypt only slow guessing.
+  - Backups made before encryption was switched on.
+  - The plain archive in the temporary folder, while it is there.
+  - The data on the server itself.
+
 **Deleting.** Only files recorded in the history as made by a schedule are ever deleted, only beyond the number to keep, and only after a newer backup was kept. A backup made by hand is never deleted.
 
 **A restore creates a database and replaces nothing** ([ADR 0022](docs/adr/0022-restore-into-a-new-database.md)).
@@ -643,7 +664,20 @@ How it is built is in [ADR 0021](docs/adr/0021-backups-with-dump-tools.md); what
 - After a failed or stopped load PostgreSQL's new database is empty (one transaction); MySQL's holds what was loaded up to then. The message says which, and that the database is still there. PuriCat does not drop it.
 - A read-only connection cannot restore. A Production-labelled one gets a warning and a danger-styled button, as for a new database; there is no typed confirmation, because nothing existing is at stake.
 
-Not done: encryption of backup files; a restore over an existing database and its confirmations; a checksum of a backup; a record of restores; confining the folder; a time limit for a scheduled run; a check of the dump tool's origin.
+**A restore over a database replaces what the backup holds** ([ADR 0049](docs/adr/0049-restore-over-a-database.md)).
+
+- **What the web view names.** It names a run of the history, a target database, the name the user typed, and whether to back up first. `restore_over` checks four things itself:
+  - the typed name equals the target;
+  - the target is on the server;
+  - the target is not one of the server's own databases;
+  - the connection is not read-only.
+
+  The checks on the run's file are those of a restore into a new database.
+- **The backup made first** is ticked by default, and nothing loads unless it was kept. The web view can untick it; on Production the dialog warns.
+- **What replaces anything** is the backup's own statements: a MySQL dump's drops, and `pg_restore --clean --if-exists` in one transaction. PostgreSQL changes nothing when the load fails; MySQL keeps what was replaced up to then, and the dialog says so first.
+- No AI tool reaches a restore.
+
+Not done: a checksum of a plain backup; a record of restores; confining the folder; a time limit for a scheduled run; a check of the dump tool's origin; a key file for encryption.
 
 ## App updates
 
@@ -719,7 +753,7 @@ One hook is not debug-only: a query tab attaches its Monaco editor object to the
 | AI: per-column redaction of the context and of tool results, masking of literals other than passwords in the active query's text, a scope the user can narrow, a policy per connection | 5 |
 | AI: Codex's successful path verified against the real CLI; a way to run Codex without its shell tool; CLI version checks | 5 |
 | AI: backend enforcement of the "Share context" switch and of the tools' access level | Not scheduled |
-| Backups: encryption of the files; restore with its confirmations; a time limit for a scheduled run | 6 |
+| Backups: a time limit for a scheduled run; a checksum of plain backups; the encryption method reviewed by the owner (ADR 0052) | 6 |
 | Updates: a first update of a released build through GitHub; a signed manifest; looking again while the app stays open | 7 |
 | Hardened runtime review | 7 |
 | Dependency audit in CI (`cargo audit` / `cargo deny`, `pnpm audit`) | 7 |

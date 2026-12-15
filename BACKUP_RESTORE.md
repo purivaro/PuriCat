@@ -1,6 +1,6 @@
 # Backup and restore
 
-**Status: backups are built; a restore into a new database and a restore over an existing one are built.** PuriCat makes a backup of one MySQL or PostgreSQL database with the vendor's own dump tool, when you ask and on a schedule, into a folder you choose. It can load one of its backups into a **new** database on the same connection, so that you can look at it beside the original, or **over a database that exists**, after you typed its name and, by default, after a backup of it. The decision records are [ADR 0021](docs/adr/0021-backups-with-dump-tools.md) (backups, which builds on [ADR 0010](docs/adr/0010-backup-scheduler.md)), [ADR 0022](docs/adr/0022-restore-into-a-new-database.md) (restore into a new database) and [ADR 0049](docs/adr/0049-restore-over-a-database.md) (restore over a database).
+**Status: backups are built, plain or encrypted; a restore into a new database and a restore over an existing one are built.** PuriCat makes a backup of one MySQL or PostgreSQL database with the vendor's own dump tool, when you ask and on a schedule, into a folder you choose, and can encrypt it with a passphrase. It can load one of its backups into a **new** database on the same connection, so that you can look at it beside the original, or **over a database that exists**, after you typed its name and, by default, after a backup of it. The decision records are [ADR 0021](docs/adr/0021-backups-with-dump-tools.md) (backups, which builds on [ADR 0010](docs/adr/0010-backup-scheduler.md)), [ADR 0022](docs/adr/0022-restore-into-a-new-database.md) (restore into a new database), [ADR 0049](docs/adr/0049-restore-over-a-database.md) (restore over a database) and [ADR 0052](docs/adr/0052-encrypted-backups.md) (encrypted files).
 
 **Verified on one pair of versions**: `mysqldump` and `mysql` 9.3.0 with MySQL 9.3.0, and `pg_dump`, `pg_restore` and `psql` 16.13 with PostgreSQL 16.13, on macOS. Until you have restored one of your own backups, treat it as untested: only a restore proves a backup. [TESTING.md](TESTING.md) says what was run.
 
@@ -22,11 +22,34 @@ The tools are not shipped with PuriCat. The backup dialog shows which tool it fo
 Right-click a database → **Back up…**
 
 - **Folder.** "Choose…" opens the system's folder dialog. The first offer is `Documents/PuriCat Backups`. The choice is remembered for that database.
-- **File.** `<connection>_<database>_<date>_<time>.sql.gz`, or `.dump` for a PostgreSQL archive. Readable by you only. An existing file is never overwritten.
+- **File.** `<connection>_<database>_<date>_<time>.sql.gz`, or `.dump` for a PostgreSQL archive; `.age` is added when the file is encrypted. Readable by you only. An existing file is never overwritten.
 - **Format.** SQL statements, gzipped unless you switch that off. For PostgreSQL the default is its own archive format, which is compressed and can be restored in parts.
+- **Encrypt the file.** Off unless you switch it on; see "Encrypted backups" below.
 - **Back up now** shows the size so far and can be stopped. A backup that fails or is stopped leaves no file.
 
 A file is given its name only after the tool finished without error and the dump was checked: a SQL dump must end with the tool's closing line, an archive must be listed by `pg_restore`.
+
+## Encrypted backups
+
+Switch on **Encrypt the file** in the backup dialog. The file is then an [age](https://age-encryption.org/v1) file, encrypted with a passphrase: nothing of the database can be read from it without the passphrase.
+
+**The passphrase.**
+- **One for all your backups.** It is set the first time you switch encryption on: typed twice, at least 12 characters, on one line.
+- **Where it is kept.** PuriCat keeps it in the macOS Keychain (item `PuriCat`, account `backup/passphrase`). Scheduled backups read it from there.
+- **Keep a copy somewhere else too**, on paper or in a password manager. The Keychain does not travel with a disk of backups. Without the passphrase, nobody can open these files: not PuriCat, and not you on a new Mac. PuriCat does not show it again; Keychain Access does.
+- **Changing it.** **Change passphrase…** sets a new one for the backups made from then on. A backup made before keeps the passphrase it was made with, and a restore of it asks for that one.
+
+**What changes with encryption.**
+- **The file name** ends in `.age`: `….sql.gz.age`, `….dump.age`.
+- **A SQL dump** is encrypted as it comes from the tool.
+- **A PostgreSQL archive** is first written in PuriCat's private temporary folder on the system disk, then encrypted into your folder, and the plain copy is removed. It needs room on the system disk for one plain copy while it is made. Your backup folder never holds the plain archive.
+- **A backup that is set to be encrypted is never made plain.** If no passphrase is saved, it is refused, and a scheduled one is a failed run with a notification.
+- **Making and opening an encrypted file** takes about a second longer: the passphrase is stretched with scrypt, so that guessing it is slow.
+
+**Restoring an encrypted backup.**
+- **With the saved passphrase.** The restore dialog tries it first. If it opens the file, nothing more is asked.
+- **Otherwise** (no passphrase saved on this Mac, or one changed since), the dialog asks for the passphrase the backup was made with. **Check** tries it before **Restore** or **Replace** can be pressed.
+- **A wrong passphrase, or a file that was changed or cut short, loads nothing.** The passphrase is checked before a database is created or a backup is made first. The whole file is checked before anything is loaded.
 
 ## What a backup contains
 
@@ -116,6 +139,14 @@ What cannot be restored over a database:
 
 For what PuriCat does not do: a file PuriCat did not make, another server, a PostgreSQL SQL dump over a database. Restore into a **new, empty database** first, and look at it, before anything else. Replace the names in capitals.
 
+An encrypted backup (`….age`) is decrypted first with the [age](https://github.com/FiloSottile/age) command (`brew install age`). It asks for the passphrase and gives the file as it was before it was encrypted:
+
+```sh
+age --decrypt -o BACKUP.sql.gz BACKUP.sql.gz.age
+```
+
+Then restore that file as below. Delete the decrypted copy when you are done: it is not encrypted.
+
 MySQL (`.sql.gz`, or `.sql` without the `gunzip`):
 
 ```sh
@@ -146,15 +177,16 @@ These are the commands PuriCat's own tests use to check its backups. A restore i
 | Backup files | The folder you chose. PuriCat keeps no copy |
 | The settings of each database's backups, and the history of runs | PuriCat's settings database (`backup_jobs`, `backup_runs`). The history holds the last 2,000 runs; dropping an entry does not delete its file |
 | Passwords | The macOS Keychain, as for connecting. During a MySQL backup the password is in a file only you can read, in a private temporary folder, and is removed when the run ends |
+| The backup passphrase | The macOS Keychain (`PuriCat` / `backup/passphrase`). While an encrypted PostgreSQL archive is made or restored, a plain copy of it is in the same private temporary folder, and is removed when the run ends |
 
-Backup files are **not encrypted**. Anyone who can read the folder can read the data: choose the folder accordingly, especially on an external disk or in a folder that syncs to a cloud service.
+A backup that is **not encrypted** can be read by anyone who can read the folder: choose the folder accordingly, especially on an external disk or in a folder that syncs to a cloud service, or switch encryption on.
 
 ## Planned, not built
 
 - **A restore of a file PuriCat did not make**, treated as an untrusted SQL script, and **onto another connection**. (Built: into a new database and over an existing one, above, both of PuriCat's own backups on the same connection. No AI tool can start a restore: they look up, read and propose SQL only.)
 - **A list of what stays** before a restore over a database: the tables and views it holds that the backup does not.
 - **A record of restores**, and a checksum of every backup in the history, so that a changed file is known by more than its size.
-- **Encryption** of backup files, with the key in the Keychain.
+- **Encryption, more of it**: a key file instead of a passphrase; a passphrase per database; encrypting a file that was made plain; re-encrypting old files when the passphrase changes. (Built: one passphrase in the Keychain, above.)
 - **A restore test as an action**: restore into a scratch database and compare, as PuriCat's own tests do.
 - **SQL Server**: `BACKUP DATABASE` writes to a path on the server, not on this computer. It will be offered as a separate, clearly labelled strategy.
 - **Windows**: Task Scheduler with the same runner.
