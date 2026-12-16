@@ -19,6 +19,10 @@ pub fn password_key(connection_id: &str) -> String {
     format!("connection/{connection_id}/password")
 }
 
+/// Key under which the passphrase of encrypted backups is stored: one for every backup
+/// PuriCat makes from then on ([ADR 0052](../../../docs/adr/0052-encrypted-backups.md)).
+pub const BACKUP_PASSPHRASE_KEY: &str = "backup/passphrase";
+
 /// macOS Keychain / Windows Credential Manager.
 pub struct OsKeychain;
 

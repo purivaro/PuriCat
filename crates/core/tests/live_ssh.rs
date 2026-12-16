@@ -407,6 +407,7 @@ async fn through_the_tunnel(t: &Target, sshd: &Sshd, tunnel: &SshTunnel, source:
         pw,
         &tool,
         &request,
+        None,
         &AtomicBool::new(false),
         |_| {},
     )
@@ -422,6 +423,7 @@ async fn through_the_tunnel(t: &Target, sshd: &Sshd, tunnel: &SshTunnel, source:
         pw,
         &tool,
         &made.file,
+        None,
         copy,
         &Arc::new(AtomicBool::new(false)),
         |_| {},

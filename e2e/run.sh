@@ -325,13 +325,16 @@ if [ "$last" = done ]; then
   # The two backups made through the window are real: MySQL's is a complete gzipped dump of
   # the demo tables, PostgreSQL's an archive that pg_restore can list. The third is the one
   # the restore over MySQL's restored database made of it first, into the folder of the
-  # backup it restored. All are readable by their owner only, nothing unfinished is left,
-  # and no background runner was installed.
+  # backup it restored. The fourth is PostgreSQL's archive again, encrypted: an age file
+  # with nothing of the archive in clear, and no plain archive left in a temporary folder.
+  # All are readable by their owner only, nothing unfinished is left, and no background
+  # runner was installed.
   mysql_backup=$(ls "$WORK"/backups/Demo-MySQL_puricat_e2e_2*.sql.gz)
   pg_backup=$(ls "$WORK"/backups/Demo-PostgreSQL_puricat_e2e_2*.dump)
   before_over=$(ls "$WORK"/backups/Demo-MySQL_puricat_e2e_restored_2*.sql.gz)
-  [ "$(ls -A "$WORK/backups" | wc -l | tr -d ' ')" = 3 ] || { echo "✗ backup check failed: the folder holds $(ls -A "$WORK/backups")"; exit 1; }
-  for f in "$mysql_backup" "$pg_backup" "$before_over"; do
+  sealed_backup=$(ls "$WORK"/backups/Demo-PostgreSQL_puricat_e2e_2*.dump.age)
+  [ "$(ls -A "$WORK/backups" | wc -l | tr -d ' ')" = 4 ] || { echo "✗ backup check failed: the folder holds $(ls -A "$WORK/backups")"; exit 1; }
+  for f in "$mysql_backup" "$pg_backup" "$before_over" "$sealed_backup"; do
     [ "$(stat -f %Lp "$f")" = 600 ] || { echo "✗ backup check failed: $f has mode $(stat -f %Lp "$f")"; exit 1; }
   done
   # Into files first: with `pipefail`, a `grep -q` that stops reading early fails the pipe.
@@ -342,8 +345,14 @@ if [ "$last" = done ]; then
   gunzip -c "$before_over" >"$WORK/before-over.sql"
   grep -q 'CREATE TABLE `orders`' "$WORK/before-over.sql" && tail -1 "$WORK/before-over.sql" | grep -q '^-- Dump completed' || { echo "✗ backup check failed: the backup made before the restore over a database is not a whole dump"; exit 1; }
   grep -q 'TABLE DATA shop orders' "$WORK/backup.toc" || { echo "✗ backup check failed: no orders data in the PostgreSQL archive"; exit 1; }
+  head -c 32 "$sealed_backup" >"$WORK/sealed.head"
+  [ "$(cat "$WORK/sealed.head")" = "$(printf 'age-encryption.org/v1\n-> scrypt ')" ] || { echo "✗ backup check failed: the encrypted backup is not an age file made with a passphrase"; exit 1; }
+  if LC_ALL=C grep -q -e PGDMP -e 'shop' "$sealed_backup"; then echo "✗ backup check failed: the encrypted backup holds the archive in clear"; exit 1; fi
+  if "$(dirname "$PSQL")/pg_restore" --list "$sealed_backup" >/dev/null 2>&1; then echo "✗ backup check failed: pg_restore read the encrypted backup as an archive"; exit 1; fi
+  leftover=$(find "${TMPDIR:-/tmp}" -maxdepth 1 -name 'puricat-backup-*' 2>/dev/null | wc -l | tr -d ' ')
+  [ "$leftover" = 0 ] || { echo "✗ backup check failed: $leftover private backup folders were left in the temporary folder"; exit 1; }
   [ ! -e "$HOME/Library/LaunchAgents/com.purivaro.puricat.backups.dev.plist" ] || { echo "✗ backup check failed: the test installed a LaunchAgent"; exit 1; }
-  echo "  · backups: MySQL dump and PostgreSQL archive verified, no background runner installed"
+  echo "  · backups: MySQL dump, PostgreSQL archive and its encrypted copy verified, no background runner installed"
 fi
 if [ "$last" = done ]; then
   # The two restores made through the window are on the servers: a database of their own,

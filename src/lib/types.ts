@@ -826,6 +826,8 @@ export interface BackupJob {
   destination: string;
   format: BackupFormat;
   compress: boolean;
+  /** The files are encrypted with the backup passphrase. */
+  encrypt: boolean;
   schedule: BackupSchedule;
   /** Scheduled backups to keep; 0 keeps all. */
   keep: number;
@@ -861,6 +863,10 @@ export interface RestoreOverPlan {
   tables: number | null;
   /** Where the backup made first goes. */
   backupFolder: string;
+  /** The backup made first is encrypted, as this database's backups are set to be. */
+  backupEncrypted: boolean;
+  /** The file to restore is encrypted: it needs its passphrase. */
+  encrypted: boolean;
 }
 
 /** How far a restore over a database is: the backup made first, then the load. */
@@ -874,6 +880,15 @@ export interface RestorePlan {
   clientPath: string;
   /** A failed or stopped load leaves the new database empty (PostgreSQL) or not (MySQL). */
   allOrNothing: boolean;
+  /** The file is encrypted: it needs its passphrase. */
+  encrypted: boolean;
+}
+
+/** Whether an encrypted backup opens: with the passphrase typed, else with the saved one. */
+export interface PassphraseCheck {
+  /** A backup passphrase is saved in the Keychain. */
+  saved: boolean;
+  opens: boolean;
 }
 
 export interface BackupAgent {
@@ -892,12 +907,15 @@ export interface BackupPlan {
   agent: BackupAgent;
   /** Local time `YYYY-MM-DDTHH:MM`, only when the schedule will really run. */
   nextRun: string | null;
+  /** A backup passphrase is saved, so backups can be encrypted. */
+  passphraseSet: boolean;
 }
 
 export interface BackupSettings {
   destination: string;
   format: BackupFormat;
   compress: boolean;
+  encrypt: boolean;
   schedule: BackupSchedule;
   keep: number;
 }

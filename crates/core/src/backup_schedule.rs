@@ -160,6 +160,8 @@ fn local(ms: i64) -> NaiveDateTime {
 pub struct Subject<'a> {
     pub profile: &'a ConnectionProfile,
     pub password: Option<&'a str>,
+    /// The backup passphrase, for a request to encrypt.
+    pub passphrase: Option<&'a str>,
     /// As the server reported it; the dump tool is chosen for it.
     pub server_version: &'a str,
     pub scheduled: bool,
@@ -211,6 +213,7 @@ pub async fn perform(
                 subject.password,
                 &tool,
                 request,
+                subject.passphrase,
                 stop,
                 on_progress,
             )
@@ -254,10 +257,12 @@ pub async fn perform(
 }
 
 /// Run every job whose scheduled time has come. `password_of` reads a connection's password
-/// from the credential store. The runs are returned, newest last; each is in the history.
+/// from the credential store, `passphrase_of` the backup passphrase (asked only for a job
+/// that encrypts). The runs are returned, newest last; each is in the history.
 pub async fn run_due(
     store: &Store,
     password_of: impl Fn(&ConnectionProfile) -> Result<Option<String>>,
+    passphrase_of: impl Fn() -> Result<Option<String>>,
     now_ms: i64,
 ) -> Result<Vec<BackupRun>> {
     let now = local(now_ms);
@@ -275,7 +280,7 @@ pub async fn run_due(
         if !is_due(&job.schedule, local(job.updated_at), last, now) {
             continue;
         }
-        done.push(run_job(store, &job, &password_of, now_ms).await?);
+        done.push(run_job(store, &job, &password_of, &passphrase_of, now_ms).await?);
     }
     Ok(done)
 }
@@ -285,6 +290,7 @@ async fn run_job(
     store: &Store,
     job: &BackupJob,
     password_of: &impl Fn(&ConnectionProfile) -> Result<Option<String>>,
+    passphrase_of: &impl Fn() -> Result<Option<String>>,
     started_at: i64,
 ) -> Result<BackupRun> {
     let request = BackupRequest {
@@ -292,6 +298,7 @@ async fn run_job(
         destination: job.destination.clone().into(),
         format: job.format,
         compress: job.compress,
+        encrypt: job.encrypt,
     };
     // Whatever goes wrong before the dump tool starts is a failed run too, with its reason.
     let failed = |profile: Option<&ConnectionProfile>, message: String| BackupRun {
@@ -333,6 +340,28 @@ async fn run_job(
             .await
         }
     };
+    // Never a plain file in place of an encrypted one: without the passphrase, no backup.
+    let passphrase = if job.encrypt {
+        match passphrase_of() {
+            Ok(Some(passphrase)) => Some(passphrase),
+            Ok(None) => {
+                return record(failed(
+                    Some(&profile),
+                    "This backup is to be encrypted, and no backup passphrase is saved. Set one in the backup dialog. No file was made.".into(),
+                ))
+                .await
+            }
+            Err(e) => {
+                return record(failed(
+                    Some(&profile),
+                    format!("The backup passphrase could not be read from the credential store: {e}"),
+                ))
+                .await
+            }
+        }
+    } else {
+        None
+    };
     let version = match Session::connect(&profile, password.as_deref()).await {
         Ok(session) => {
             let info = session.server_info().await;
@@ -355,6 +384,7 @@ async fn run_job(
         Subject {
             profile: &profile,
             password: password.as_deref(),
+            passphrase: passphrase.as_deref(),
             server_version: &version,
             scheduled: true,
             keep: job.keep,

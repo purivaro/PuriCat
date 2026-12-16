@@ -54,7 +54,7 @@ export function restoredName(database: string, madeAt: Date): string {
  * The name a backup made at `at` gets. It mirrors `backup::file_name` of the backend, which
  * is the one that names the file: this is a preview.
  */
-export function fileName(connection: string, database: string, at: Date, format: BackupFormat, compress: boolean): string {
+export function fileName(connection: string, database: string, at: Date, format: BackupFormat, compress: boolean, encrypt = false): string {
   const clean = (text: string, fallback: string) => {
     let out = "";
     for (const c of text.trim()) {
@@ -70,7 +70,7 @@ export function fileName(connection: string, database: string, at: Date, format:
   };
   const two = (n: number) => String(n).padStart(2, "0");
   const stamp = `${at.getFullYear()}-${two(at.getMonth() + 1)}-${two(at.getDate())}_${two(at.getHours())}${two(at.getMinutes())}${two(at.getSeconds())}`;
-  const extension = format === "custom" ? "dump" : compress ? "sql.gz" : "sql";
+  const extension = (format === "custom" ? "dump" : compress ? "sql.gz" : "sql") + (encrypt ? ".age" : "");
   return `${clean(connection, "connection")}_${clean(database, "database")}_${stamp}.${extension}`;
 }
 

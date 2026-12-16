@@ -48,6 +48,7 @@ import type {
   Plan,
   PickedFile,
   QueryPreview,
+  PassphraseCheck,
   RestoreOverPlan,
   RestorePlan,
   RestoreStep,
@@ -349,7 +350,7 @@ export const ipc = {
   runBackup: (
     id: string,
     database: string,
-    target: { destination: string; format: BackupFormat; compress: boolean },
+    target: { destination: string; format: BackupFormat; compress: boolean; encrypt: boolean },
     job: string,
     onProgress: (bytes: number) => void,
   ) => {
@@ -363,19 +364,36 @@ export const ipc = {
   revealBackup: (run: number) => invoke<void>("reveal_backup", { run }),
   /** What restoring this backup into a new database of that name would do. Runs nothing. */
   restorePlan: (id: string, run: number, database: string) => invoke<RestorePlan>("restore_plan", { id, run, database }),
-  /** Creates the database and loads the backup into it. `cancelJob(job)` stops the load. */
-  restoreBackup: (id: string, run: number, database: string, job: string, onProgress: (bytes: number) => void) => {
+  /**
+   * Creates the database and loads the backup into it. `cancelJob(job)` stops the load. An
+   * encrypted backup opens with `passphrase` when given, else with the saved one.
+   */
+  restoreBackup: (id: string, run: number, database: string, passphrase: string | null, job: string, onProgress: (bytes: number) => void) => {
     const channel = new Channel<number>();
     channel.onmessage = onProgress;
-    return invoke<{ database: string; statement: string; durationMs: number }>("restore_backup", { id, run, database, job, onProgress: channel });
+    return invoke<{ database: string; statement: string; durationMs: number }>("restore_backup", { id, run, database, passphrase, job, onProgress: channel });
   },
+  /** Saves the passphrase new encrypted backups are made with, in the Keychain. It is never read back. */
+  setBackupPassphrase: (passphrase: string) => invoke<void>("set_backup_passphrase", { passphrase }),
+  /** Whether an encrypted backup opens with `passphrase`, or with the saved one when `null`. About a second. */
+  checkBackupPassphrase: (id: string, run: number, passphrase: string | null) =>
+    invoke<PassphraseCheck>("check_backup_passphrase", { id, run, passphrase }),
   /** What restoring this backup over the database `target` would do. Runs nothing. */
   restoreOverPlan: (id: string, run: number, target: string) => invoke<RestoreOverPlan>("restore_over_plan", { id, run, target }),
   /**
    * Loads the backup over `target`, after backing it up when `backupFirst`. `typed` is the
    * name the user typed to confirm; the backend compares it too. `cancelJob(job)` stops it.
    */
-  restoreOver: (id: string, run: number, target: string, typed: string, backupFirst: boolean, job: string, onProgress: (step: RestoreStep) => void) => {
+  restoreOver: (
+    id: string,
+    run: number,
+    target: string,
+    typed: string,
+    backupFirst: boolean,
+    passphrase: string | null,
+    job: string,
+    onProgress: (step: RestoreStep) => void,
+  ) => {
     const channel = new Channel<RestoreStep>();
     channel.onmessage = onProgress;
     return invoke<{ database: string; durationMs: number; backup: BackupRun | null }>("restore_over", {
@@ -384,6 +402,7 @@ export const ipc = {
       target,
       typed,
       backupFirst,
+      passphrase,
       job,
       onProgress: channel,
     });

@@ -91,6 +91,8 @@ const MIGRATIONS: &[&str] = &[
         removed_at      INTEGER
      );
      CREATE INDEX backup_runs_database ON backup_runs (connection_id, database_name, id);",
+    // 6 — encrypted backups (ADR 0052): whether a database's backups are encrypted.
+    "ALTER TABLE backup_jobs ADD COLUMN encrypt INTEGER NOT NULL DEFAULT 0;",
 ];
 
 /// Entries kept; older ones are dropped as new ones arrive.
@@ -144,6 +146,8 @@ pub struct BackupJob {
     pub destination: String,
     pub format: crate::backup::Format,
     pub compress: bool,
+    /// Encrypt the files with the backup passphrase.
+    pub encrypt: bool,
     pub schedule: crate::backup_schedule::Schedule,
     /// How many of the scheduled backups to keep; 0 keeps all.
     pub keep: u32,
@@ -643,11 +647,12 @@ impl Store {
                 .map_err(|e| Error::Store(format!("backup job: {e}")))?,
             keep: r.try_get::<i64, _>(7).map_err(Error::store)?.max(0) as u32,
             updated_at: r.try_get(8).map_err(Error::store)?,
+            encrypt: r.try_get::<i64, _>(9).map_err(Error::store)? != 0,
         })
     }
 
     const BACKUP_JOB_COLUMNS: &'static str =
-        "id, connection_id, database_name, destination, format, compress, schedule, keep, updated_at";
+        "id, connection_id, database_name, destination, format, compress, schedule, keep, updated_at, encrypt";
 
     /// Every job, in a stable order.
     pub async fn list_backup_jobs(&self) -> Result<Vec<BackupJob>> {
@@ -688,11 +693,12 @@ impl Store {
         let schedule =
             serde_json::to_string(&job.schedule).map_err(|e| Error::Store(e.to_string()))?;
         sqlx::query(
-            "INSERT INTO backup_jobs (connection_id, database_name, destination, format, compress, schedule, keep, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            "INSERT INTO backup_jobs (connection_id, database_name, destination, format, compress, schedule, keep, updated_at, encrypt)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT (connection_id, database_name) DO UPDATE SET
                destination = excluded.destination, format = excluded.format, compress = excluded.compress,
-               schedule = excluded.schedule, keep = excluded.keep, updated_at = excluded.updated_at",
+               schedule = excluded.schedule, keep = excluded.keep, updated_at = excluded.updated_at,
+               encrypt = excluded.encrypt",
         )
         .bind(&job.connection_id)
         .bind(&job.database)
@@ -702,6 +708,7 @@ impl Store {
         .bind(schedule)
         .bind(job.keep as i64)
         .bind(now_ms())
+        .bind(job.encrypt as i64)
         .execute(&self.pool)
         .await
         .map_err(Error::store)?;

@@ -138,13 +138,13 @@ async fn mysql_restore_loads_a_backup_into_a_new_database() {
             .unwrap();
 
         let tool = chosen(&t, &version).await;
-        let made = backup::run(&t.profile, t.password.as_deref(), &tool, &request(s, &d, Format::Sql, true), &AtomicBool::new(false), |_| {})
+        let made = backup::run(&t.profile, t.password.as_deref(), &tool, &request(s, &d, Format::Sql, true), None, &AtomicBool::new(false), |_| {})
             .await
             .expect("the backup runs");
 
         // ---- the whole backup, into the database made for it -----------------------------
         let mut reported = Vec::new();
-        restore::run(&t.profile, t.password.as_deref(), &tool, &made.file, copy, &going(), |bytes| reported.push(bytes))
+        restore::run(&t.profile, t.password.as_deref(), &tool, &made.file, None, copy, &going(), |bytes| reported.push(bytes))
             .await
             .expect("the restore runs");
         // Progress is the part of the file that was read: it ends at the file's size.
@@ -194,7 +194,7 @@ async fn mysql_restore_loads_a_backup_into_a_new_database() {
         let bytes = std::fs::read(&made.file).unwrap();
         let cut = d.join("cut_2026-11-19_000000.sql.gz");
         std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
-        let refused = restore::run(&t.profile, t.password.as_deref(), &tool, &cut, untouched, &going(), |_| {})
+        let refused = restore::run(&t.profile, t.password.as_deref(), &tool, &cut, None, untouched, &going(), |_| {})
             .await
             .unwrap_err();
         assert!(matches!(&refused, Error::Invalid(m) if m.contains("Nothing was loaded")), "{refused}");
@@ -202,25 +202,25 @@ async fn mysql_restore_loads_a_backup_into_a_new_database() {
         let other = d.join("notes.txt");
         std::fs::write(&other, "CREATE TABLE sneaked (id INT);").unwrap();
         assert!(matches!(
-            restore::run(&t.profile, t.password.as_deref(), &tool, &other, untouched, &going(), |_| {}).await,
+            restore::run(&t.profile, t.password.as_deref(), &tool, &other, None, untouched, &going(), |_| {}).await,
             Err(Error::Invalid(_))
         ));
         assert!(matches!(
-            restore::run(&t.profile, t.password.as_deref(), &tool, &d.join("gone.sql.gz"), untouched, &going(), |_| {}).await,
+            restore::run(&t.profile, t.password.as_deref(), &tool, &d.join("gone.sql.gz"), None, untouched, &going(), |_| {}).await,
             Err(Error::NotFound(_))
         ));
         // Stopped before it began.
-        let halted = restore::run(&t.profile, t.password.as_deref(), &tool, &made.file, untouched, &Arc::new(AtomicBool::new(true)), |_| {})
+        let halted = restore::run(&t.profile, t.password.as_deref(), &tool, &made.file, None, untouched, &Arc::new(AtomicBool::new(true)), |_| {})
             .await
             .unwrap_err();
         assert!(matches!(&halted, Error::Conflict(m) if m.contains("Nothing was loaded")), "{halted}");
         // A wrong password: the server's refusal, without the password in it.
-        let wrong = restore::run(&t.profile, Some("not-the-p@ssw0rd"), &tool, &made.file, untouched, &going(), |_| {})
+        let wrong = restore::run(&t.profile, Some("not-the-p@ssw0rd"), &tool, &made.file, None, untouched, &going(), |_| {})
             .await
             .unwrap_err();
         assert!(matches!(&wrong, Error::Database(m) if m.contains("Access denied") && !m.contains("not-the-p@ssw0rd")), "{wrong}");
         // A database that does not exist is not created by the load.
-        let missing = restore::run(&t.profile, t.password.as_deref(), &tool, &made.file, "puricat_it_no_such_db", &going(), |_| {})
+        let missing = restore::run(&t.profile, t.password.as_deref(), &tool, &made.file, None, "puricat_it_no_such_db", &going(), |_| {})
             .await
             .unwrap_err();
         assert!(matches!(&missing, Error::Database(m) if m.contains("mysql failed") && m.contains("puricat_it_no_such_db")), "{missing}");
@@ -236,7 +236,7 @@ async fn mysql_restore_loads_a_backup_into_a_new_database() {
         let at = text.find("DROP TABLE IF EXISTS `zz_last`").expect("the dump drops and creates zz_last");
         let broken = d.join("broken_2026-11-19_000000.sql");
         std::fs::write(&broken, format!("{}THIS IS NOT SQL;\n{}", &text[..at], &text[at..])).unwrap();
-        let failed = restore::run(&t.profile, t.password.as_deref(), &tool, &broken, broken_db, &going(), |_| {})
+        let failed = restore::run(&t.profile, t.password.as_deref(), &tool, &broken, None, broken_db, &going(), |_| {})
             .await
             .unwrap_err();
         assert!(matches!(&failed, Error::Database(m) if m.contains("mysql failed") && m.contains("ERROR 1064") && m.contains("holds what was loaded up to then")), "{failed}");
@@ -247,7 +247,7 @@ async fn mysql_restore_loads_a_backup_into_a_new_database() {
         // ---- Stop while the client loads -------------------------------------------------
         let stop = going();
         let flag = stop.clone();
-        let stopped = restore::run(&t.profile, t.password.as_deref(), &tool, &made.file, halted_db, &stop, move |_| {
+        let stopped = restore::run(&t.profile, t.password.as_deref(), &tool, &made.file, None, halted_db, &stop, move |_| {
             flag.store(true, std::sync::atomic::Ordering::Relaxed)
         })
         .await;
@@ -357,7 +357,7 @@ async fn postgres_restore_is_all_or_nothing() {
         let mut backups = Vec::new();
         for format in [Format::Custom, Format::Sql] {
             backups.push(
-                backup::run(&t.profile, t.password.as_deref(), &tool, &request(&n[0], &d, format, true), &AtomicBool::new(false), |_| {})
+                backup::run(&t.profile, t.password.as_deref(), &tool, &request(&n[0], &d, format, true), None, &AtomicBool::new(false), |_| {})
                     .await
                     .expect("the backup runs"),
             );
@@ -370,7 +370,7 @@ async fn postgres_restore_is_all_or_nothing() {
 
             // ---- the whole backup, into the database made for it -------------------------
             let mut reported = Vec::new();
-            restore::run(&t.profile, t.password.as_deref(), &tool, &made.file, &n[copy], &going(), |bytes| reported.push(bytes))
+            restore::run(&t.profile, t.password.as_deref(), &tool, &made.file, None, &n[copy], &going(), |bytes| reported.push(bytes))
                 .await
                 .unwrap_or_else(|e| panic!("the restore of {format:?} runs: {e}"));
             // A SQL dump is fed by PuriCat, which knows how far it is; an archive is read by pg_restore.
@@ -386,7 +386,7 @@ async fn postgres_restore_is_all_or_nothing() {
             let mut db = sqlx::PgConnection::connect_with(&all[blocked]).await.unwrap();
             db.execute("CREATE TABLE public.zz_last (already_here INT)").await.unwrap();
             db.close().await.unwrap();
-            let failed = restore::run(&t.profile, t.password.as_deref(), &tool, &made.file, &n[blocked], &going(), |_| {})
+            let failed = restore::run(&t.profile, t.password.as_deref(), &tool, &made.file, None, &n[blocked], &going(), |_| {})
                 .await
                 .unwrap_err();
             assert!(matches!(&failed, Error::Database(m) if m.contains("failed") && m.contains("zz_last") && m.contains("already exists") && m.contains("Nothing was loaded")), "{failed}");
@@ -396,14 +396,14 @@ async fn postgres_restore_is_all_or_nothing() {
             db.close().await.unwrap();
 
             // ---- what must not start -----------------------------------------------------
-            let halted = restore::run(&t.profile, t.password.as_deref(), &tool, &made.file, &n[blocked], &Arc::new(AtomicBool::new(true)), |_| {})
+            let halted = restore::run(&t.profile, t.password.as_deref(), &tool, &made.file, None, &n[blocked], &Arc::new(AtomicBool::new(true)), |_| {})
                 .await
                 .unwrap_err();
             assert!(matches!(&halted, Error::Conflict(m) if m.contains("Nothing was loaded")), "{halted}");
             let bytes = std::fs::read(&made.file).unwrap();
             let cut = d.join(if format == Format::Sql { "cut_2026-11-19_000000.sql.gz" } else { "cut_2026-11-19_000000.dump" });
             std::fs::write(&cut, &bytes[..bytes.len() / 2]).unwrap();
-            let refused = restore::run(&t.profile, t.password.as_deref(), &tool, &cut, &n[blocked], &going(), |_| {})
+            let refused = restore::run(&t.profile, t.password.as_deref(), &tool, &cut, None, &n[blocked], &going(), |_| {})
                 .await
                 .unwrap_err();
             // A cut SQL dump is refused before the client starts. A cut archive still lists
@@ -486,7 +486,7 @@ async fn mysql_restore_over_replaces_what_the_backup_holds() {
             }
         }
         let tool = chosen(&t, &version).await;
-        let made = backup::run(&t.profile, t.password.as_deref(), &tool, &request(s, &d, Format::Sql, true), &AtomicBool::new(false), |_| {})
+        let made = backup::run(&t.profile, t.password.as_deref(), &tool, &request(s, &d, Format::Sql, true), None, &AtomicBool::new(false), |_| {})
             .await
             .expect("the backup runs");
 
@@ -541,7 +541,7 @@ async fn mysql_restore_over_replaces_what_the_backup_holds() {
             admin.execute(statement).await.unwrap();
         }
         let mut reported = Vec::new();
-        restore::run_over(&t.profile, t.password.as_deref(), &tool, &made.file, ours(s), &going(), |bytes| reported.push(bytes))
+        restore::run_over(&t.profile, t.password.as_deref(), &tool, &made.file, None, ours(s), &going(), |bytes| reported.push(bytes))
             .await
             .expect("the restore over the source runs");
         assert_eq!(reported.last(), Some(&made.bytes), "{reported:?}");
@@ -572,7 +572,7 @@ async fn mysql_restore_over_replaces_what_the_backup_holds() {
         admin.execute(format!("USE `{broken_db}`").as_str()).await.unwrap();
         admin.execute("UPDATE orders SET note = 'changed'").await.unwrap();
         admin.execute("INSERT INTO zz_last VALUES (2, 'added')").await.unwrap();
-        let failed = restore::run_over(&t.profile, t.password.as_deref(), &tool, &broken, ours(broken_db), &going(), |_| {})
+        let failed = restore::run_over(&t.profile, t.password.as_deref(), &tool, &broken, None, ours(broken_db), &going(), |_| {})
             .await
             .unwrap_err();
         assert!(
@@ -584,7 +584,7 @@ async fn mysql_restore_over_replaces_what_the_backup_holds() {
         assert_eq!(half.1, "ท้ายสุด,added", "zz_last came after the error: as it was");
 
         // ---- what must not start ---------------------------------------------------------
-        let halted = restore::run_over(&t.profile, t.password.as_deref(), &tool, &made.file, ours(broken_db), &Arc::new(AtomicBool::new(true)), |_| {})
+        let halted = restore::run_over(&t.profile, t.password.as_deref(), &tool, &made.file, None, ours(broken_db), &Arc::new(AtomicBool::new(true)), |_| {})
             .await
             .unwrap_err();
         assert!(matches!(&halted, Error::Conflict(m) if m.contains("Nothing was loaded")), "{halted}");
@@ -648,10 +648,10 @@ async fn postgres_restore_over_changes_nothing_unless_it_finishes() {
         .await
         .unwrap();
         let tool = chosen(&t, &version).await;
-        let archive = backup::run(&t.profile, t.password.as_deref(), &tool, &request(&s, &d, Format::Custom, true), &AtomicBool::new(false), |_| {})
+        let archive = backup::run(&t.profile, t.password.as_deref(), &tool, &request(&s, &d, Format::Custom, true), None, &AtomicBool::new(false), |_| {})
             .await
             .expect("the archive is made");
-        let sql = backup::run(&t.profile, t.password.as_deref(), &tool, &request(&s, &d, Format::Sql, true), &AtomicBool::new(false), |_| {})
+        let sql = backup::run(&t.profile, t.password.as_deref(), &tool, &request(&s, &d, Format::Sql, true), None, &AtomicBool::new(false), |_| {})
             .await
             .expect("the SQL dump is made");
 
@@ -676,7 +676,7 @@ async fn postgres_restore_over_changes_nothing_unless_it_finishes() {
         assert_eq!(original.2, "f shop.with_tax,r public.zz_last,r shop.orders,v shop.big_orders");
 
         // ---- a SQL dump is refused before anything runs -----------------------------------
-        let refused = restore::run_over(&t.profile, t.password.as_deref(), &tool, &sql.file, ours(&s), &going(), |_| {})
+        let refused = restore::run_over(&t.profile, t.password.as_deref(), &tool, &sql.file, None, ours(&s), &going(), |_| {})
             .await
             .unwrap_err();
         assert!(matches!(&refused, Error::Unsupported(m) if m.contains("into a new database only")), "{refused}");
@@ -693,7 +693,7 @@ async fn postgres_restore_over_changes_nothing_unless_it_finishes() {
         )
         .await
         .unwrap();
-        restore::run_over(&t.profile, t.password.as_deref(), &tool, &archive.file, ours(&s), &going(), |_| {})
+        restore::run_over(&t.profile, t.password.as_deref(), &tool, &archive.file, None, ours(&s), &going(), |_| {})
             .await
             .expect("the archive is restored over the database");
         let restored = state_of(&mut db).await;
@@ -711,7 +711,7 @@ async fn postgres_restore_over_changes_nothing_unless_it_finishes() {
         .await
         .unwrap();
         let before = state_of(&mut db).await;
-        let failed = restore::run_over(&t.profile, t.password.as_deref(), &tool, &archive.file, ours(&s), &going(), |_| {})
+        let failed = restore::run_over(&t.profile, t.password.as_deref(), &tool, &archive.file, None, ours(&s), &going(), |_| {})
             .await
             .unwrap_err();
         assert!(
@@ -727,7 +727,7 @@ async fn postgres_restore_over_changes_nothing_unless_it_finishes() {
         assert_eq!(keys, 1, "the key of shop.orders was dropped");
 
         // ---- what must not start -----------------------------------------------------------
-        let halted = restore::run_over(&t.profile, t.password.as_deref(), &tool, &archive.file, ours(&s), &Arc::new(AtomicBool::new(true)), |_| {})
+        let halted = restore::run_over(&t.profile, t.password.as_deref(), &tool, &archive.file, None, ours(&s), &Arc::new(AtomicBool::new(true)), |_| {})
             .await
             .unwrap_err();
         assert!(matches!(&halted, Error::Conflict(m) if m.contains("Nothing was loaded")), "{halted}");

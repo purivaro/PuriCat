@@ -1,4 +1,4 @@
-import { CircleAlert, CircleCheck, Clock, FolderOpen, HardDriveDownload, Square, TriangleAlert, X } from "lucide-react";
+import { CircleAlert, CircleCheck, Clock, FolderOpen, HardDriveDownload, LockKeyhole, Square, TriangleAlert, X } from "lucide-react";
 import { Dialog } from "radix-ui";
 import { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
@@ -9,6 +9,7 @@ import { cn } from "../../lib/cn";
 import { errorMessage, ipc } from "../../lib/ipc";
 import type { BackupAgent, BackupFormat, BackupPlan, BackupRun, BackupSchedule, ConnectionView } from "../../lib/types";
 import { useUi } from "../../stores/ui";
+import { isEncrypted, PassphraseSetter } from "./Passphrase";
 import { RestoreDialog } from "./RestoreDialog";
 import { fileName, scheduleOf, sizeText, type ScheduleKind, toTimeInput } from "./schedule";
 
@@ -45,6 +46,14 @@ export function BackupDialog() {
 
 const sectionTitle = "text-[11px] font-semibold tracking-wider text-fg-subtle uppercase";
 
+/** The settings a scheduled run uses. Encryption counts only while there is a schedule. */
+interface Saved {
+  schedule: BackupSchedule;
+  keep: number;
+  encrypt: boolean;
+}
+const snapshot = (s: Saved) => JSON.stringify({ schedule: s.schedule, keep: s.keep, encrypt: s.schedule.kind !== "off" && s.encrypt });
+
 function Body({ connection, database, onBusy }: { connection: ConnectionView; database: string; onBusy: (busy: boolean) => void }) {
   const { t, i18n } = useTranslation();
   const postgres = connection.engine === "postgres";
@@ -54,12 +63,16 @@ function Body({ connection, database, onBusy }: { connection: ConnectionView; da
   const [destination, setDestination] = useState("");
   const [format, setFormat] = useState<BackupFormat>("sql");
   const [compress, setCompress] = useState(true);
+  const [encrypt, setEncrypt] = useState(false);
+  // Whether a backup passphrase is in the Keychain; the form to change it is open.
+  const [passphraseSet, setPassphraseSet] = useState(false);
+  const [changingPassphrase, setChangingPassphrase] = useState(false);
   const [kind, setKind] = useState<ScheduleKind>("off");
   const [time, setTime] = useState("02:00");
   const [days, setDays] = useState<number[]>([1]);
   const [keep, setKeep] = useState(7);
   // What is saved, to tell whether the schedule on screen differs from it.
-  const [saved, setSaved] = useState<{ schedule: BackupSchedule; keep: number } | null>(null);
+  const [saved, setSaved] = useState<Saved | null>(null);
   const [agent, setAgent] = useState<BackupAgent | null>(null);
   const [nextRun, setNextRun] = useState<string | null>(null);
   const [runs, setRuns] = useState<BackupRun[]>([]);
@@ -92,12 +105,14 @@ function Body({ connection, database, onBusy }: { connection: ConnectionView; da
         // PostgreSQL's own archive is the better default there: compressed, and restorable in parts.
         setFormat(p.job?.format ?? (postgres ? "custom" : "sql"));
         setCompress(p.job?.compress ?? true);
+        setEncrypt(p.job?.encrypt ?? false);
+        setPassphraseSet(p.passphraseSet);
         const schedule = p.job?.schedule ?? { kind: "off" };
         setKind(schedule.kind);
         if (schedule.kind !== "off") setTime(toTimeInput(schedule.hour, schedule.minute));
         if (schedule.kind === "weekly") setDays(schedule.days);
         setKeep(p.job?.keep ?? 7);
-        setSaved(p.job ? { schedule, keep: p.job.keep } : null);
+        setSaved(p.job ? { schedule, keep: p.job.keep, encrypt: p.job.encrypt } : null);
         setAgent(p.agent);
         setNextRun(p.nextRun);
         setRuns(p.runs);
@@ -117,7 +132,9 @@ function Body({ connection, database, onBusy }: { connection: ConnectionView; da
 
   const schedule = scheduleOf(kind, time, days);
   const scheduleValid = kind !== "weekly" || days.length > 0;
-  const scheduleChanged = JSON.stringify({ schedule, keep }) !== JSON.stringify(saved ?? { schedule: { kind: "off" }, keep: 7 });
+  const scheduleChanged = snapshot({ schedule, keep, encrypt }) !== snapshot(saved ?? { schedule: { kind: "off" }, keep: 7, encrypt: false });
+  // Never a plain file in place of an encrypted one: no passphrase, no encrypted backup.
+  const needsPassphrase = encrypt && !passphraseSet;
 
   const refreshRuns = () =>
     ipc.listBackupRuns(connection.id, database, 20).then((list) => {
@@ -131,11 +148,13 @@ function Body({ connection, database, onBusy }: { connection: ConnectionView; da
     setRunning({ job, bytes: 0, since: Date.now() });
     onBusy(true);
     try {
-      const run = await ipc.runBackup(connection.id, database, { destination, format, compress }, job, (bytes) =>
+      const run = await ipc.runBackup(connection.id, database, { destination, format, compress, encrypt }, job, (bytes) =>
         setRunning((r) => (r ? { ...r, bytes } : r)),
       );
       if (!alive.current) return;
       setLast(run);
+      // The backup remembered these settings for the schedule too.
+      setSaved((s) => (s ? { ...s, encrypt } : s));
       await refreshRuns();
     } catch (e) {
       if (alive.current) setProblem(errorMessage(e));
@@ -158,9 +177,9 @@ function Body({ connection, database, onBusy }: { connection: ConnectionView; da
     setSaving(true);
     setProblem(null);
     try {
-      const done = await ipc.saveBackupJob(connection.id, database, { destination, format, compress, schedule, keep });
+      const done = await ipc.saveBackupJob(connection.id, database, { destination, format, compress, encrypt, schedule, keep });
       if (!alive.current) return;
-      setSaved({ schedule: done.job.schedule, keep: done.job.keep });
+      setSaved({ schedule: done.job.schedule, keep: done.job.keep, encrypt: done.job.encrypt });
       setAgent(done.agent);
       setNextRun(done.nextRun);
     } catch (e) {
@@ -265,7 +284,7 @@ function Body({ connection, database, onBusy }: { connection: ConnectionView; da
             <div className="mt-1.5 text-xs leading-snug break-all text-fg-subtle">
               {t("backup.fileName")}{" "}
               <span data-backup-file-name className="font-mono text-fg-muted">
-                {fileName(connection.name, database, new Date(), format, compress)}
+                {fileName(connection.name, database, new Date(), format, compress, encrypt)}
               </span>
             </div>
           </div>
@@ -292,6 +311,43 @@ function Body({ connection, database, onBusy }: { connection: ConnectionView; da
             )}
           </div>
 
+          {/* ---- encryption: with the backup passphrase, which the Keychain keeps ---- */}
+          <div data-backup-encrypt className="flex flex-col gap-2">
+            <label className="flex items-center gap-2 text-[13px]">
+              <Switch checked={encrypt} onChange={setEncrypt} disabled={!!running} label={t("backup.encrypt")} />
+              {t("backup.encrypt")}
+              <span className="text-xs text-fg-subtle">{t("backup.encryptNote")}</span>
+            </label>
+            {encrypt &&
+              (passphraseSet && !changingPassphrase ? (
+                <div data-backup-encrypt-on className="flex items-start gap-2 text-xs leading-relaxed text-fg-muted">
+                  <LockKeyhole className="mt-0.5 size-3.5 shrink-0 text-accent-text" />
+                  <span className="min-w-0 flex-1">
+                    {t("backup.encryptOn")}{" "}
+                    <button
+                      type="button"
+                      data-backup-passphrase-change
+                      disabled={!!running}
+                      onClick={() => setChangingPassphrase(true)}
+                      className="font-medium text-accent-text underline-offset-2 hover:underline disabled:opacity-50"
+                    >
+                      {t("backup.passphraseChangeLink")}
+                    </button>
+                  </span>
+                </div>
+              ) : (
+                <PassphraseSetter
+                  changing={passphraseSet}
+                  disabled={!!running}
+                  onSaved={() => {
+                    setPassphraseSet(true);
+                    setChangingPassphrase(false);
+                  }}
+                  onCancel={passphraseSet ? () => setChangingPassphrase(false) : undefined}
+                />
+              ))}
+          </div>
+
           {running ? (
             <div data-backup-running className="flex items-center gap-3 rounded-xl bg-sunken px-3.5 py-2.5">
               <Spinner className="size-4 text-accent-text" />
@@ -307,10 +363,10 @@ function Body({ connection, database, onBusy }: { connection: ConnectionView; da
             </div>
           ) : (
             <div className="flex items-center gap-3">
-              <Button variant="primary" data-backup-now icon={<HardDriveDownload className="size-3.5" />} disabled={!tool} onClick={() => void backUpNow()}>
+              <Button variant="primary" data-backup-now icon={<HardDriveDownload className="size-3.5" />} disabled={!tool || needsPassphrase} onClick={() => void backUpNow()}>
                 {t("backup.now")}
               </Button>
-              <span className="text-xs leading-snug text-fg-subtle">{t("backup.contains")}</span>
+              <span className="text-xs leading-snug text-fg-subtle">{t(needsPassphrase ? "backup.needPassphrase" : "backup.contains")}</span>
             </div>
           )}
 
@@ -427,7 +483,7 @@ function Body({ connection, database, onBusy }: { connection: ConnectionView; da
             </>
           )}
           <div className="flex items-center gap-3">
-            <Button data-backup-save disabled={!scheduleChanged || !scheduleValid || saving || !!running} loading={saving} onClick={() => void saveSchedule()}>
+            <Button data-backup-save disabled={!scheduleChanged || !scheduleValid || needsPassphrase || saving || !!running} loading={saving} onClick={() => void saveSchedule()}>
               {t(kind === "off" && saved?.schedule.kind !== "off" && saved ? "backup.removeSchedule" : "backup.saveSchedule")}
             </Button>
             <div data-backup-schedule-status className="min-w-0 flex-1 text-xs leading-snug">
@@ -478,6 +534,9 @@ function Body({ connection, database, onBusy }: { connection: ConnectionView; da
                       {run.bytes !== null && <span className="text-fg-subtle"> · {sizeText(run.bytes)}</span>}
                     </div>
                     <div className={cn("font-mono text-[11px] break-all", run.removedAt ? "text-fg-subtle line-through" : "text-fg-muted")}>
+                      {run.status === "ok" && isEncrypted(run.file) && (
+                        <LockKeyhole data-backup-run-encrypted aria-label={t("backup.encrypted")} className="mr-1 inline size-3 align-[-2px] text-accent-text" />
+                      )}
                       {run.status === "ok" ? run.file?.split("/").pop() : <span className="font-sans">{run.message}</span>}
                     </div>
                     {run.removedAt !== null && <div className="text-fg-subtle">{t("backup.removed")}</div>}

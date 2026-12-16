@@ -40,6 +40,9 @@ describe("backup schedule form", () => {
     expect(fileName("Main Shop", "shopdb", at, "sql", true)).toBe("Main-Shop_shopdb_2026-11-19_140509.sql.gz");
     expect(fileName("ฐานข้อมูล วัด", "../etc/passwd", at, "custom", true)).toBe("ฐานข้อมูล-วัด_etc-passwd_2026-11-19_140509.dump");
     expect(fileName("  ", "...", at, "sql", false)).toBe("connection_database_2026-11-19_140509.sql");
+    // Encrypted: the plain file's ending, then .age.
+    expect(fileName("Main Shop", "shopdb", at, "sql", true, true)).toBe("Main-Shop_shopdb_2026-11-19_140509.sql.gz.age");
+    expect(fileName("Main Shop", "shopdb", at, "custom", true, true)).toBe("Main-Shop_shopdb_2026-11-19_140509.dump.age");
   });
 
   it("shows a size with the unit that reads best", () => {

@@ -1,8 +1,9 @@
 //! Backups: the commands of the backup dialog, the LaunchAgent that starts scheduled
 //! backups while the app is closed, and the runner it starts
-//! ([ADR 0021](../../docs/adr/0021-backups-with-dump-tools.md)), and the restores
+//! ([ADR 0021](../../docs/adr/0021-backups-with-dump-tools.md)), the restores
 //! ([ADR 0022](../../docs/adr/0022-restore-into-a-new-database.md),
-//! [ADR 0049](../../docs/adr/0049-restore-over-a-database.md)).
+//! [ADR 0049](../../docs/adr/0049-restore-over-a-database.md)), and the passphrase of
+//! encrypted backups ([ADR 0052](../../docs/adr/0052-encrypted-backups.md)).
 //!
 //! The runner is this same executable, started as `puricat --run-backups --data-dir <dir>`:
 //! one program to sign and to find, and the one the Keychain already knows.
@@ -13,11 +14,12 @@ use std::sync::Arc;
 
 use puricat_core::backup::{self, BackupRequest, Choice, Format};
 use puricat_core::backup_schedule::{self, Schedule, Subject};
+use puricat_core::crypt;
 use puricat_core::db::ddl::NewDatabase;
 use puricat_core::db::Session;
 use puricat_core::model::{ConnectionProfile, Engine};
 use puricat_core::restore;
-use puricat_core::secrets::password_key;
+use puricat_core::secrets::{password_key, BACKUP_PASSPHRASE_KEY};
 use puricat_core::store::{now_ms, BackupJob, BackupRun, Store};
 use puricat_core::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -223,6 +225,104 @@ pub async fn sync_agent(state: &AppState) -> Result<AgentStatus> {
         .map_err(|e| Error::Unsupported(e.to_string()))?
 }
 
+// ---- the backup passphrase (ADR 0052) -------------------------------------------------
+
+/// The passphrase encrypted backups are made with, from the credential store.
+async fn saved_passphrase(state: &AppState) -> Result<Option<String>> {
+    state
+        .with_secrets(|s| s.get(BACKUP_PASSPHRASE_KEY))
+        .await
+        .map(|p| p.filter(|p| !p.is_empty()))
+}
+
+/// The saved passphrase, which a backup to encrypt cannot be made without.
+async fn passphrase_to_encrypt(state: &AppState) -> Result<String> {
+    saved_passphrase(state).await?.ok_or_else(|| {
+        Error::Invalid(
+            "No backup passphrase is saved: set one before turning encryption on.".into(),
+        )
+    })
+}
+
+/// Save the passphrase that backups are encrypted with from now on, in the credential store.
+/// Backups made before keep the passphrase they were made with. It never comes back to the
+/// web view.
+#[tauri::command]
+pub async fn set_backup_passphrase(state: State<'_, AppState>, passphrase: String) -> Result<()> {
+    crypt::check_new_passphrase(&passphrase)?;
+    state
+        .with_secrets(move |s| s.set(BACKUP_PASSPHRASE_KEY, &passphrase))
+        .await
+}
+
+/// Whether an encrypted backup opens: with `passphrase` when one is typed, else with the
+/// saved one. `saved` says whether a passphrase is saved at all.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PassphraseCheck {
+    saved: bool,
+    opens: bool,
+}
+
+#[tauri::command]
+pub async fn check_backup_passphrase(
+    state: State<'_, AppState>,
+    id: String,
+    run: i64,
+    passphrase: Option<String>,
+) -> Result<PassphraseCheck> {
+    let file = backup_file(&state, &id, run).await?.0;
+    let saved = saved_passphrase(&state).await?;
+    let key = match passphrase.filter(|p| !p.is_empty()).or(saved.clone()) {
+        Some(key) => key,
+        None => {
+            return Ok(PassphraseCheck {
+                saved: false,
+                opens: false,
+            })
+        }
+    };
+    let opens = match opens_with(&file, &key).await {
+        Ok(()) => true,
+        Err(Error::Passphrase(_)) => false,
+        Err(e) => return Err(e),
+    };
+    Ok(PassphraseCheck {
+        saved: saved.is_some(),
+        opens,
+    })
+}
+
+/// Read the header of `file` with `key`: about a second of work, off the async threads.
+async fn opens_with(file: &Path, key: &str) -> Result<()> {
+    let (file, key) = (file.to_path_buf(), key.to_string());
+    tokio::task::spawn_blocking(move || crypt::check(&file, &key))
+        .await
+        .map_err(|e| Error::Unsupported(e.to_string()))?
+}
+
+/// The passphrase a restore of `file` uses, checked against the file before anything is
+/// created, replaced or backed up: the one typed, else the saved one. `None` for a plain file.
+async fn passphrase_for(
+    state: &AppState,
+    file: &Path,
+    typed: Option<String>,
+) -> Result<Option<String>> {
+    if !crypt::is_encrypted(file) {
+        return Ok(None);
+    }
+    let key = match typed.filter(|p| !p.is_empty()) {
+        Some(key) => key,
+        None => saved_passphrase(state).await?.ok_or_else(|| {
+            Error::Passphrase(
+                "This backup is encrypted, and no backup passphrase is saved: type its passphrase to restore it.".into(),
+            )
+        })?,
+    };
+    opens_with(file, &key).await?;
+    Ok(Some(key))
+}
+
 // ---- commands --------------------------------------------------------------------------
 
 /// Everything the backup dialog of one database shows when it opens.
@@ -240,6 +340,8 @@ pub struct BackupPlan {
     agent: AgentStatus,
     /// The next time the schedule runs, as local time `YYYY-MM-DDTHH:MM`, when it will.
     next_run: Option<String>,
+    /// A backup passphrase is saved, so backups can be encrypted.
+    passphrase_set: bool,
 }
 
 fn default_destination() -> String {
@@ -282,7 +384,9 @@ pub async fn backup_plan(
     let tools = backup::find_tools(profile.engine).await;
     let job = state.store.backup_job_for(&id, &database).await?;
     let agent = agent_status(&state).await?;
+    let passphrase_set = saved_passphrase(&state).await?.is_some();
     Ok(BackupPlan {
+        passphrase_set,
         choice: backup::choose(profile.engine, &server_version, &tools),
         server_version,
         next_run: next_run(job.as_ref(), &agent),
@@ -335,6 +439,8 @@ pub struct BackupSettings {
     destination: String,
     format: Format,
     compress: bool,
+    #[serde(default)]
+    encrypt: bool,
     schedule: Schedule,
     keep: u32,
 }
@@ -377,6 +483,9 @@ async fn save_job(
         ));
     }
     let destination = prepared_destination(&settings.destination)?;
+    if settings.encrypt {
+        passphrase_to_encrypt(state).await?;
+    }
     state
         .store
         .save_backup_job(&BackupJob {
@@ -386,6 +495,7 @@ async fn save_job(
             destination: destination.to_string_lossy().into_owned(),
             format: settings.format,
             compress: settings.compress,
+            encrypt: settings.encrypt,
             schedule: settings.schedule.validated()?,
             keep: settings.keep.min(1000),
             updated_at: 0,
@@ -419,6 +529,8 @@ pub struct BackupTarget {
     destination: String,
     format: Format,
     compress: bool,
+    #[serde(default)]
+    encrypt: bool,
 }
 
 /// Back the database up now, with these settings, which are remembered for the next time
@@ -437,6 +549,7 @@ pub async fn run_backup(
         destination,
         format,
         compress,
+        encrypt,
     } = target;
     let profile = state.store.get_connection(&id).await?;
     let server_version = state.session(&id).await?.server_info().await?.version;
@@ -448,11 +561,16 @@ pub async fn run_backup(
         destination,
         format,
         compress,
+        encrypt,
         schedule,
         keep,
     };
     let remembered = save_job(&state, &id, &database, settings).await?;
     let password = stored_password(&state, &profile).await?;
+    let passphrase = match encrypt {
+        true => Some(passphrase_to_encrypt(&state).await?),
+        false => None,
+    };
 
     let stop = Arc::new(AtomicBool::new(false));
     state.jobs.lock().unwrap().insert(job.clone(), stop.clone());
@@ -462,6 +580,7 @@ pub async fn run_backup(
         Subject {
             profile: &profile,
             password: password.as_deref(),
+            passphrase: passphrase.as_deref(),
             server_version: &server_version,
             scheduled: false,
             keep: 0,
@@ -472,6 +591,7 @@ pub async fn run_backup(
             destination: remembered.destination.into(),
             format,
             compress,
+            encrypt,
         },
         &stop,
         |bytes| {
@@ -540,6 +660,8 @@ pub struct RestorePlan {
     client_path: String,
     /// A failed or stopped load leaves the new database empty (PostgreSQL) or not (MySQL).
     all_or_nothing: bool,
+    /// The file is encrypted: it needs its passphrase ([`check_backup_passphrase`]).
+    encrypted: bool,
 }
 
 /// Everything a restore needs, checked: the run is a backup of this connection whose file
@@ -567,8 +689,8 @@ struct Loadable {
     kind: restore::Kind,
 }
 
-async fn loadable(state: &AppState, id: &str, run: i64) -> Result<Loadable> {
-    let profile = state.store.get_connection(id).await?;
+/// The file of a run of this connection's history, still as PuriCat wrote it.
+async fn backup_file(state: &AppState, id: &str, run: i64) -> Result<(PathBuf, BackupRun)> {
     let run = state.store.get_backup_run(run).await?;
     // The web view names a run, never a path: only a file the history recorded is loaded.
     if run.connection_id != id {
@@ -593,6 +715,12 @@ async fn loadable(state: &AppState, id: &str, run: i64) -> Result<Loadable> {
             run.bytes.unwrap_or(0)
         )));
     }
+    Ok((file, run))
+}
+
+async fn loadable(state: &AppState, id: &str, run: i64) -> Result<Loadable> {
+    let profile = state.store.get_connection(id).await?;
+    let (file, run) = backup_file(state, id, run).await?;
     let kind = restore::Kind::of(&file)
         .ok_or_else(|| Error::Invalid(format!("{} is not a backup file.", file.display())))?;
 
@@ -686,6 +814,7 @@ pub async fn restore_plan(
         client: client_label(&prepared.client, &prepared.tool),
         client_path: prepared.client.to_string_lossy().into_owned(),
         all_or_nothing: restore::all_or_nothing(prepared.profile.engine),
+        encrypted: crypt::is_encrypted(&prepared.file),
         statement: prepared.statement,
     })
 }
@@ -700,16 +829,20 @@ pub struct Restored {
 }
 
 /// Create the database and load the backup into it. `job` names the run for `cancel_job`;
-/// progress is the number of bytes of the file read so far (a SQL dump only).
+/// progress is the number of bytes of the file read so far (a SQL dump only). An encrypted
+/// backup is opened with `passphrase` when one is typed, else with the saved one; a
+/// passphrase that does not open it stops the restore before the database is created.
 ///
 /// A load that fails or is stopped leaves the database it was going into: empty on
 /// PostgreSQL, with what was loaded up to then on MySQL. PuriCat does not drop it by itself.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn restore_backup(
     state: State<'_, AppState>,
     id: String,
     run: i64,
     database: String,
+    passphrase: Option<String>,
     job: String,
     on_progress: Channel<u64>,
 ) -> Result<Restored> {
@@ -719,6 +852,7 @@ pub async fn restore_backup(
         ));
     }
     let prepared = prepared_restore(&state, &id, run, &database).await?;
+    let passphrase = passphrase_for(&state, &prepared.file, passphrase).await?;
     let password = stored_password(&state, &prepared.profile).await?;
     let stop = Arc::new(AtomicBool::new(false));
     state.jobs.lock().unwrap().insert(job.clone(), stop.clone());
@@ -733,6 +867,7 @@ pub async fn restore_backup(
             password.as_deref(),
             &prepared.tool,
             &prepared.file,
+            passphrase.as_deref(),
             &name,
             &stop,
             |bytes| {
@@ -779,6 +914,10 @@ pub struct RestoreOverPlan {
     /// Where the backup made first goes: the folder of this database's backups, else the
     /// folder of the backup being restored.
     backup_folder: String,
+    /// The backup made first is encrypted, as this database's backups are set to be.
+    backup_encrypted: bool,
+    /// The file to restore is encrypted: it needs its passphrase.
+    encrypted: bool,
 }
 
 /// What a restore over `target` may not be: the server's own database, one that is not on
@@ -829,6 +968,7 @@ struct RestoreOver {
     loadable: Loadable,
     tables: Option<u64>,
     backup_folder: PathBuf,
+    backup_encrypted: bool,
 }
 
 async fn prepared_over(state: &AppState, id: &str, run: i64, target: &str) -> Result<RestoreOver> {
@@ -847,7 +987,9 @@ async fn prepared_over(state: &AppState, id: &str, run: i64, target: &str) -> Re
         .await
         .ok()
         .and_then(|d| d.tables);
-    let backup_folder = match state.store.backup_job_for(id, target).await? {
+    let job = state.store.backup_job_for(id, target).await?;
+    let backup_encrypted = job.as_ref().is_some_and(|j| j.encrypt);
+    let backup_folder = match job {
         Some(job) => PathBuf::from(job.destination),
         None => loadable
             .file
@@ -859,6 +1001,7 @@ async fn prepared_over(state: &AppState, id: &str, run: i64, target: &str) -> Re
         loadable,
         tables,
         backup_folder,
+        backup_encrypted,
     })
 }
 
@@ -878,6 +1021,8 @@ pub async fn restore_over_plan(
         all_or_nothing: restore::all_or_nothing(l.profile.engine),
         tables: prepared.tables,
         backup_folder: prepared.backup_folder.to_string_lossy().into_owned(),
+        backup_encrypted: prepared.backup_encrypted,
+        encrypted: crypt::is_encrypted(&l.file),
     })
 }
 
@@ -912,6 +1057,7 @@ pub async fn restore_over(
     target: String,
     typed: String,
     backup_first: bool,
+    passphrase: Option<String>,
     job: String,
     on_progress: Channel<RestoreStep>,
 ) -> Result<RestoredOver> {
@@ -923,6 +1069,12 @@ pub async fn restore_over(
     confirmed(&typed, &target)?;
     let prepared = prepared_over(&state, &id, run, &target).await?;
     let l = &prepared.loadable;
+    // Both checked before anything is backed up or replaced.
+    let passphrase = passphrase_for(&state, &l.file, passphrase).await?;
+    let backup_passphrase = match backup_first && prepared.backup_encrypted {
+        true => Some(passphrase_to_encrypt(&state).await?),
+        false => None,
+    };
     let password = stored_password(&state, &l.profile).await?;
     let stop = Arc::new(AtomicBool::new(false));
     state.jobs.lock().unwrap().insert(job.clone(), stop.clone());
@@ -937,6 +1089,7 @@ pub async fn restore_over(
                 Subject {
                     profile: &l.profile,
                     password: password.as_deref(),
+                    passphrase: backup_passphrase.as_deref(),
                     server_version: &server_version,
                     scheduled: false,
                     keep: 0,
@@ -952,6 +1105,7 @@ pub async fn restore_over(
                         _ => Format::Sql,
                     },
                     compress: true,
+                    encrypt: prepared.backup_encrypted,
                 },
                 &stop,
                 |bytes| {
@@ -974,6 +1128,7 @@ pub async fn restore_over(
             password.as_deref(),
             &l.tool,
             &l.file,
+            passphrase.as_deref(),
             &target,
             &stop,
             |bytes| {
@@ -1075,7 +1230,8 @@ pub fn run_backups(data_dir: &Path) -> std::result::Result<(), String> {
             }
             secrets.get(&password_key(&profile.id))
         };
-        let runs = backup_schedule::run_due(&store, password_of, now_ms())
+        let passphrase_of = || secrets.get(BACKUP_PASSPHRASE_KEY);
+        let runs = backup_schedule::run_due(&store, password_of, passphrase_of, now_ms())
             .await
             .map_err(|e| e.to_string())?;
         for run in &runs {
@@ -1130,6 +1286,7 @@ mod tests {
             destination: "/b".into(),
             format: Format::Sql,
             compress: true,
+            encrypt: false,
             schedule,
             keep: 7,
             updated_at: 0,
