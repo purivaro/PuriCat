@@ -6,7 +6,7 @@ exclude = ["vendor"]
 resolver = "2"
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.89"
 publish = false
