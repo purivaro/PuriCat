@@ -753,7 +753,7 @@ One hook is not debug-only: a query tab attaches its Monaco editor object to the
 | AI: per-column redaction of the context and of tool results, masking of literals other than passwords in the active query's text, a scope the user can narrow, a policy per connection | 5 |
 | AI: Codex's successful path verified against the real CLI; a way to run Codex without its shell tool; CLI version checks | 5 |
 | AI: backend enforcement of the "Share context" switch and of the tools' access level | Not scheduled |
-| Backups: a time limit for a scheduled run; a checksum of plain backups; the encryption method reviewed by the owner (ADR 0052) | 6 |
+| Backups: a time limit for a scheduled run; a checksum of plain backups | 6 |
 | Updates: a first update of a released build through GitHub; a signed manifest; looking again while the app stays open | 7 |
 | Hardened runtime review | 7 |
 | Dependency audit in CI (`cargo audit` / `cargo deny`, `pnpm audit`) | 7 |

@@ -232,7 +232,7 @@ Done (2026-12-14, [ADR 0049](docs/adr/0049-restore-over-a-database.md)):
 
 Done (2026-12-15, [ADR 0052](docs/adr/0052-encrypted-backups.md)):
 
-- Encrypted backup files: the age format with one passphrase in the Keychain, openable by any age tool. A SQL dump is encrypted as it streams; a PostgreSQL archive never reaches the backup folder plain. A restore checks the passphrase first and asks for the one a file was made with when the saved one does not open it; a wrong passphrase or a changed file loads nothing. The method (a passphrase, not a key file or a zip) waits for the owner's review.
+- Encrypted backup files: the age format with one passphrase in the Keychain, openable by any age tool. A SQL dump is encrypted as it streams; a PostgreSQL archive never reaches the backup folder plain. A restore checks the passphrase first and asks for the one a file was made with when the saved one does not open it; a wrong passphrase or a changed file loads nothing. The owner accepted the method (a passphrase, not a key file or a zip) on 2026-12-16.
 
 Remaining:
 

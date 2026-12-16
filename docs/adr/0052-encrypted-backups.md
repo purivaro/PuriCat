@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted, pending the owner's review of the method. The owner chose "encrypted backup files" on 2026-12-12, from the gap list against Navicat ("Backups: restore over an existing database; encrypted backup files"). The restore half is [ADR 0049](0049-restore-over-a-database.md).
+Accepted. The owner accepted the method, `age` with a passphrase, on 2026-12-16. The owner chose "encrypted backup files" on 2026-12-12, from the gap list against Navicat ("Backups: restore over an existing database; encrypted backup files"). The restore half is [ADR 0049](0049-restore-over-a-database.md).
 
 Three methods were put to the owner on 2026-12-14:
 
@@ -10,7 +10,7 @@ Three methods were put to the owner on 2026-12-14:
 2. `age` with a key file;
 3. a password-protected zip.
 
-On 2026-12-15 the owner said "ทำต่อ" ("carry on") without choosing. This record builds the recommended method, so that it can be looked at. Only this module knows the method, so changing it later changes one module (see "Consequences"). Verification is recorded in [TESTING.md](../../TESTING.md), "Results — 2026-12-15 (encrypted backups)".
+On 2026-12-15 the owner said "ทำต่อ" ("carry on") without choosing. This record built the recommended method, so that it could be looked at; the owner accepted it on 2026-12-16 ("ตกลงใช้ age ครับ", "agreed, use age"). Only this module knows the method, so changing it later changes one module (see "Consequences"). Verification is recorded in [TESTING.md](../../TESTING.md), "Results — 2026-12-15 (encrypted backups)".
 
 ## Context
 
