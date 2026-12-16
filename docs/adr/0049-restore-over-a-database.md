@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted. The owner chose this on 2026-12-12, from the gap list against Navicat ("Backups: restore over an existing database; encrypted backup files"). It was started on 2026-12-14 ("ทำต่อ"). The second half of that item, encryption, waits for the owner to choose a method. This ADR builds on [ADR 0022](0022-restore-into-a-new-database.md), the restore into a new database, and follows the rules [BACKUP_RESTORE.md](../../BACKUP_RESTORE.md) set for this case. Verification is recorded in [TESTING.md](../../TESTING.md), "Results — 2026-12-14 (restore over a database)".
+Accepted. The owner chose this on 2026-12-12, from the gap list against Navicat ("Backups: restore over an existing database; encrypted backup files"). It was started on 2026-12-14 ("ทำต่อ"). The second half of that item, encryption, is [ADR 0052](0052-encrypted-backups.md). This ADR builds on [ADR 0022](0022-restore-into-a-new-database.md), the restore into a new database, and follows the rules [BACKUP_RESTORE.md](../../BACKUP_RESTORE.md) set for this case. Verification is recorded in [TESTING.md](../../TESTING.md), "Results — 2026-12-14 (restore over a database)".
 
 ## Context
 
